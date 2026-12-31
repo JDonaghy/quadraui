@@ -15,6 +15,8 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+
+## [0.27.0] - 2026-12-31
 ### Added
 
 - `Table`'s `editing`/`TableOptions.editing` and `onEditRequest`/

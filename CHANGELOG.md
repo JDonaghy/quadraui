@@ -61,6 +61,549 @@ only a push to `main` runs this workflow.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-31
+### Added
+- `quadraui::shell_adapter::ShellHost` adds `shell_view(&self) -> &ShellView`,
+  for a host that needs the chrome's panels/bottom items and active-panel
+  state without reaching into backend-specific layout. `quadraui-node`'s
+  `QuiApp` uses it for two new napi methods: `activityBarWire()` (a
+  wire-shaped JSON snapshot of the activity bar's items, each carrying its
+  panel `id`, `tooltip`, `title` and active/keyboard-selected state) and
+  `activityBarItemRect(id)` (that item's painted rect, by panel id). The
+  Node test harness (`js/testing.ts`) folds the activity bar into the same
+  widget tree a sidebar/bottom-panel region already gets, so
+  `find`/`findAll({ id: "panel:..." })` locates a panel's activity-bar row
+  the same way a sidebar tab already is, and `Harness.clickPanel(id)`
+  switches to it through a real click instead of only the single-cell
+  glyph `clickText` could reach (#3750).
+- `EditorWidget` now paints the `quadraui_editor::decorations` layers
+  (diagnostics, gutter signs, spell errors, ghost text, semantic tokens,
+  blame annotations, search matches), plus the bracket-match highlight and
+  indent guides, through its own descriptor — all shifting correctly with
+  edits made above them (#3786). `EditorWidget::decorations`/
+  `decorations_mut()` expose the layer set to host apps, and
+  `with_indent_width` turns indent guides on. `EditorWidget::set_read_only`
+  refuses edits (delete, paste, undo/redo, `:`-command edits) while still
+  allowing navigation, selection, search and copy, and sets a
+  `"Cannot edit: read-only"` message that clears on the next key — needed by
+  viewers and diff panes built on top of the widget.
+- `EditorWidget::take_last_edits`/`take_last_edits_overflowed` drain the
+  edits the widget's session made since the last call. The widget drains the
+  session's own buffer after every input to shift its decorations, so a host
+  mirroring the document reads the edits from the widget (#3786).
+- `EditorWidget::handle_ui_event`/`handle_ui_event_at` route one `UiEvent`
+  plus the rect it was painted at straight to effects, for a host with no
+  `View`/`FrameTree` of its own — a key, paste or pointer/wheel gesture
+  alike, the same translation `EditorWidget::node` otherwise builds for a
+  `View` host (#3793). `EditorWidget::find`/`find_next`/`find_prev`/
+  `replace`/`replace_all`/`insert_at_cursor`/`reveal` drive find/replace
+  directly against the document, independent of the active keymap, and
+  `EditorWidget::run_command` dispatches an id (`undo`, `cut`, `find.next`,
+  `keymap.toggle`, …) for a menu or palette to bind with no glue of its own.
+- Pixel backends (GTK/macOS/Windows) now paint a `ButtonSize::Large` toolbar `Action` — top-level or inside a `ToolbarButton::Group` — with its icon stacked over its label, sized to the wider of the two; `Toolbar::measure` grows the pixel row by a line for a `Group` with a `Large` child (and one more when it also carries a `caption`, which paints below the stack). New `gtk_toolbar_button_size` example (#3928).
+- `Toolbar`'s per-group degrade tiers (`Full` → `IconOnly` → `Flat`) now
+  apply on GTK, macOS and Win-GUI, not just the TUI cell grid: a
+  `Clip`/`Horizontal` bar with a `ToolbarButton::Group` too wide for its
+  pixel-surface slot drops the group's child labels (keeping icons) before
+  flattening it into standalone items, mirroring the cell-grid rasteriser's
+  existing ladder at the backend's own glyph widths (#3929).
+- `Icon::from_image` builds an icon backed by a decoded image
+  (`ImageSource::Bytes`/`ImageSource::Path`) instead of a font glyph, for
+  an icon outside the bundled codicon font's coverage (#3930). A
+  `ButtonSpec`-backed `Button`/`ToolbarButton::Action` paints it through
+  `PaintSurface::surface_draw_image` on GTK/macOS/Win.
+- `quadraui-vim`: `gq`/`gw` reflow text to `'textwidth'` — with any
+  motion or text object (`gqip`, `gqj`, `gqw`), in their line forms
+  (`gqq`, `gqgq`, `gww`, `gwgw`, with a count) and from Visual mode
+  (`Vgq`, `vjgq`). Lines are joined the way `J` joins them and broken at
+  whitespace, blank lines separate paragraphs, and wrapped lines take the
+  first line's `'autoindent'` indent. `gq` leaves the cursor on the last
+  formatted line; `gw` keeps it where it was. New
+  `HostContext::textwidth` (default `0`: the window width less one,
+  capped at 79).
+- `quadraui-vim`: `]p`/`[p` paste a linewise register reindented to the
+  current line (`:h ]p`), `]P`/`[P` the same with `P`'s before-cursor
+  landing; a non-linewise register pastes unchanged, same as plain `p`/`P`.
+  `gR` enters Virtual Replace mode (`:h gR`): overwriting a `<Tab>`
+  expands it to the screen width it occupies at that column first, the
+  same way Insert mode's own `<Tab>` does, and `<BS>` collapses the
+  expansion back into the `<Tab>` it came from. `r<Tab>` now does the
+  same expansion instead of inserting a literal `<Tab>` character.
+- `quadraui-vim`: Insert mode's `Ctrl-E`/`Ctrl-Y` copy the character below/
+  above the cursor's display column into the buffer (`:h i_CTRL-E`/
+  `i_CTRL-Y`); `Ctrl-G u` ends the session's current undo group early and
+  reopens a fresh one without leaving Insert mode (`:h i_CTRL-G_u`). New
+  `HostContext::smarttab`/`HostContext::softtabstop` fields: with
+  `'smarttab'` on, `<Tab>`/`<BS>` round to a `'shiftwidth'` stop while
+  every character before the cursor on the line is blank; a non-zero
+  `'softtabstop'` rounds to its own stop instead, anywhere on the line,
+  taking priority over both `'smarttab'` and `'tabstop'`.
+- `quadraui-vim`: horizontal scroll `zh`/`zl` (`count` display columns),
+  `zH`/`zL` (half a screen width), and `zs`/`ze` (put the cursor's display
+  column at the window's left/right edge), tracked in a new
+  `VimEngine::scroll_left` the same way `VimEngine::scroll_top` tracks the
+  vertical scroll. Normal mode also binds `<PageUp>`/`<PageDown>` as
+  aliases for `Ctrl-B`/`Ctrl-F` and `<Del>` as an alias for `x`.
+- `App.showPopover(content, options)`/`App.closePopover()` (`@quadraui/node/app`)
+  float any `Node`/`Component` tree with no dialog chrome — a `TextField`
+  over a `List`, say — walking `content` on every render like `showDialog`
+  does, so its typed nodes' callbacks dispatch and closures over app state
+  repaint. `options` takes the size and anchor `Float` already supports.
+  Escape and a click outside close it and call `options.onClose`, reported
+  by the new `UiEvent::PopoverDismissed(WidgetId)` a binding's engine now
+  dispatches when a content-bearing float dismisses itself this way (never
+  for a plain chrome-only float, nor an explicit `dismissOverlay` call).
+- `DataTable`: `Column::detail` — an optional second, muted part painted
+  after a column's `title` with a space between (e.g. "id INTEGER", with
+  "INTEGER" dimmed), measured alongside `title` for
+  `ColumnWidth::Content` and truncated before `title` when the column is
+  too narrow for both. Painted by the shared TUI and pixel-backend
+  header painters, and decoded from the Node/Python wire's `Column`
+  dict through the same generic `detail` key (#3954).
+- `quadraui-vim`: Normal-mode `&` (`[count]&`) and `g&` repeat the last
+  substitution by handing `s` / `%s//~/&` to the host as
+  `Effect::ExCommand`, and `VimEngine::note_host_undo_step` lets a host
+  report an undo step it committed itself so `u` lands where Vim's does.
+  `quadraui-editor` runs both through its ex layer as one undo step, with
+  a new `Keymap::note_host_undo_step` hook (default no-op) that
+  `Editor::run_command_line` calls after a `:` line changes the document
+  (#3955).
+- Bindings: `Scroll` takes `show_scrollbar` (`showScrollbar` in Node) on
+  either axis (#3999). `True` keeps the bar along the scrolling edge and
+  makes the pane itself a Tab stop (and click-to-focus target) that the
+  arrow keys along its axis, PageUp/PageDown and Home/End scroll, as
+  `TextDisplay`'s `show_scrollbar` does; `False` paints no bar and gives its
+  gutter back to the content; omitted keeps today's automatic bar.
+- `quadraui-editor`'s `ex` layer gains `:k{x}`/`:ma[rk] {x}`, setting a
+  named mark on the addressed line (default: the current line) as a
+  zero-width `Document::MarkSet` entry; a later `'x` range address
+  resolves it back (#4005).
+- `quadraui-editor`'s `ex` layer gains `|`-separated command chaining
+  (`:s/a/x/|s/b/y/`, each half running as its own command rather than one
+  swallowing the rest as literal args — `:g`/`:v`, `:norm[al]` and `:sort`
+  still read to the end of the line unsplit, matching vim's own `:h :bar`
+  exceptions), `:u[ndo]`/`:red[o]` (a plain `Document::undo`/`Document::redo`
+  step), and `:&[&]` (repeats the last `:s`, `&&` also keeping its flags)
+  (#4006). `ExState::last_command_line` records the most recently run `:`
+  line, and `VimKeymap` now recognizes `@:` as a Normal-mode key, replaying
+  it as an `Effect::ExCommand`.
+- `EditorWidget`'s built-in `:` command line now supports `Left`/`Right`/
+  `Home`/`End` cursor movement, `Ctrl-U` (clear to start) and `Ctrl-W`
+  (delete word back), and `Up`/`Down` command/search history (#4008).
+  Pressing `:` from Visual mode now opens the prompt pre-filled with
+  `'<,'>`, leaving Visual mode once the prompt closes — the same way real
+  vim's `:h v_:` does.
+- `quadraui-editor`: `Document::close_pending_undo_group()` (#4015) lets a
+  host driving a bare `Document` directly, with no `Editor`/`View` of its
+  own, flush whatever undo group is currently open before its own
+  `begin_undo_group()` call. Without it, that call reused whatever group
+  `Document`'s current edit owner was last left pointing at by an `Editor`
+  driving the same document elsewhere — a vim Insert session, or a VS Code
+  typing burst not yet closed — so undoing the host's own edit afterwards
+  could discard more than the host ever wrote.
+- `quadraui-py`'s and `quadraui-node`'s `CodeEditorHandle`/`CodeEditor` take
+  mouse press, drag, double-click and wheel scroll, alongside the keys they
+  already handled (#4023): the `"editor"` wire leaf's own generic
+  native-leaf pointer routing resolves a gesture into an `Editor`-tagged
+  event, and `EditorWidget::translate_input` turns it into the same
+  `EditorInput` a `View`/`FrameTree` host already builds. `CodeEditor`'s
+  Python and Node demos show a click/drag-driven selection in their status
+  line.
+- `quadraui-py`'s and `quadraui-node`'s `CodeEditorHandle`/`CodeEditor` gain
+  line wrap and folds (#4024): `get_wrap`/`set_wrap` (`getWrap`/`setWrap`)
+  and `define_fold`/`close_fold`/`open_fold`/`open_all_folds`/`fold_at`/
+  `toggle_fold` (camelCase on the Node side) reach `quadraui_editor::View`'s
+  own wrap and fold state, with a declarative `wrap=`/`wrap` kwarg/option on
+  `CodeEditor`. `CodeEditor`'s Python and Node demos pre-fold a function
+  body and bind Alt-W/Alt-F to toggle wrap and the fold under the cursor.
+- `quadraui-py`'s and `quadraui-node`'s `CodeEditorHandle`/`CodeEditor` gain
+  decorations (#4025): `set_diagnostic`/`remove_diagnostic`/`clear_diagnostics`/
+  `get_diagnostics`, `set_annotation`/`remove_annotation`/`clear_annotations`/
+  `get_annotations`, `get_bracket_match`, and `get_indent_width`/
+  `set_indent_width` (camelCase on the Node side, with a declarative
+  `indent_width=`/`indentWidth` kwarg/option on `CodeEditor`) reach
+  `EditorWidget::decorations`/`decorations_mut`, `bracket_match::find_match`
+  and the per-widget indent-guide width. `CodeEditor`'s Python and Node
+  demos show a diagnostic, an inline annotation and indent guides.
+- `EditorWidget::set_annotation` (replaces a line's existing inline
+  annotation), `EditorWidget::bracket_match` (the cursor's bracket pair in
+  buffer positions), `EditorWidget::indent_width`/`set_indent_width`,
+  `DiagnosticSeverity::name`/`from_name`/`ALL` and
+  `DecorationId::into_raw`/`from_raw` (#4025).
+- `quadraui-py`'s and `quadraui-node`'s `CodeEditorHandle`/`CodeEditor` gain
+  structured find/search and prompt control (#4026): `open_search`/
+  `cancel_prompt`/`get_prompt_kind`/`get_prompt_input`/`get_prompt_cursor`
+  (`openSearch`/`cancelPrompt`/`getPromptKind`/`getPromptInput`/
+  `getPromptCursor` on the Node side) reach
+  `EditorWidget::open_search`/`cancel_prompt`/`prompt_kind`/`prompt_input`/
+  `prompt_cursor`, so a host can open/close the built-in `:`/`/`/`?` prompt
+  and paint its own typed-so-far text and cursor without synthesizing a
+  trigger key. `CodeEditor`'s Python and Node demos show a Ctrl-F-triggered
+  forward search and the prompt's own line in the status bar.
+- `quadraui-py`/`quadraui-node` `CodeEditor`: shared documents and read-only
+  mode. `Document.share()` returns a second `Document` on the same buffer
+  (its own cursor, mode, folds and decorations; one text and one undo
+  history), with `shares_document_with`/`sharesDocumentWith` to test it;
+  `get_read_only`/`set_read_only` (`getReadOnly`/`setReadOnly`) and
+  `CodeEditor(read_only=)` (`{ readOnly }`) refuse edits while keeping
+  navigation, selection, search and copy working. The parity table in
+  `docs/CODE_EDITOR_BINDING_PARITY.md` lists these, and a test in each
+  binding now also fails when a public `Document` method has no row there
+  (#4027).
+- `ToolbarButton::Stack { items, rows }`: a `ToolbarButton::Group` child that stacks small buttons into columns of `rows` (2 or 3), so a stack spans exactly the height of a `ButtonSize::Large` button beside it — the Excel ribbon's Cut/Copy/Format Painter column. Each inner button is its own group child (own `ToolbarHit::Button` id, hover/press/focus/active paint, column-major `group_leaves` index order) on TUI and pixel backends; `Toolbar::measure` grows a row per stacked button, and the group degrade ladder applies (icon-only drops the stack's labels, flat splices its buttons into one row). New `group_leaves`, `group_content_rows` and `stack_row_span` helpers, and `tui_toolbar_stack` / `gtk_toolbar_stack` examples (#4029).
+- `ToolbarButton::SplitButton` — a ribbon split button (Excel's Paste,
+  Sum, Sort & Filter) whose body runs an action and whose `▾` chevron
+  opens a menu, sharing one pill, one hover/pressed look and one focus
+  stop (#4030). Clicks hit-test to the new `ToolbarHit::SplitButton { id,
+  part }` with `ToolbarSplitPart::{Primary, Menu}`; the body reports
+  `ToolbarEvent::ButtonClicked` and the chevron `ToolbarEvent::MenuRequested`
+  (Alt+Down from the keyboard). Same `Large`/Normal sizes (via `spec`)
+  and `Group`/`Stack` placement as an `Action`; paints `[ Paste │▾]` on
+  TUI and a pill with a divided trailing `▾` on GTK/macOS/Win-GUI. Also
+  adds `ToolbarItemKind::SplitButton`, `split_primary_action`,
+  `ToolbarLayout::split_chevron_extent`, and the `tui_toolbar_split` /
+  `gtk_toolbar_split` demo.
+- `ToolbarButton::Combo` — a dropdown combo toolbar item (Excel's Font,
+  Size and Number Format boxes) holding a `ComboBox`, with a fixed or
+  flex `width`, the current value, a `▾` chevron, optional typing
+  (`editable`), and a popup list opened through the bar's own
+  `Interactive::popups`, so it paints and routes on every backend. TUI
+  paints it as a bracketed `[Calibri ▾]` cell. New `ToolbarEvent`
+  variants `ComboOpened`, `ComboChanged`, `ComboHighlighted`,
+  `ComboCommitted` and `ComboCancelled` name the item's id, and
+  `Toolbar::apply_combo_event` applies them. New `ToolbarHit::Combo` and
+  `ToolbarItemKind::Combo`. Demo: `tui_toolbar_combo` / `gtk_toolbar_combo`
+  (#4031).
+- `ButtonSpec::indicator` / `Button::indicator`: an optional `Color`
+  swatch painted under the icon (#4032) — the Excel-style font-colour/
+  fill-colour toolbar button that shows the colour a click would apply.
+  On a pixel surface it fills a thin bar flush with the button's bottom
+  edge (or, on a stacked `ButtonSize::Large` action, in the reserved gap
+  between the icon and label rows); on a cell grid it tints the icon
+  glyph's own cell background, since a terminal row has no spare row to
+  paint a bar into. `None` by default and suppressed while `disabled`.
+  A `ToolbarButton::SplitButton`'s own `spec.indicator` — the colour
+  buttons' own shape, since Font colour and Fill colour are split
+  buttons with a swatch popup — paints the same way at every size,
+  top-level or as a `Group` child, not just the `Large`-stacked form.
+- `quadraui-text` adds typed ids beside `Effect`'s string payloads:
+  `ModeId` (`Normal`, `Insert`, `Replace`, `Visual`, `VisualLine`,
+  `VisualBlock`) and the `CommandId` newtype (with constants for the
+  commands the engines emit: `GO_TO_DEFINITION`, `GO_TO_REFERENCES`,
+  `WINDOW`, `OPERATOR_FUNC`, `INDENT`, `GO_TO_LINE`, `WRITE`). The
+  `Effect::mode_changed`/`Effect::host_command` constructors build the
+  existing `ModeChanged`/`HostCommand` variants from them, and
+  `Effect::mode_id`/`command_id`/`command_args` read them back. The
+  string variants are unchanged. `quadraui-vim` adds `Mode::id` (and
+  `From<Mode> for ModeId`), `quadraui-editor` adds
+  `KeymapCommand::command_id`/`to_effect`, and the vim, VS Code and ex
+  emitters now build their effects through the typed constructors (#4046).
+- `DataTable`'s `ColumnFocused` is now reported for a body-cell press (left,
+  right or any other button) and a double-click, not just Left/Right —
+  resolved from the same `DataTableLayout` paint uses, ahead of the row
+  event (`RowSelected`/`RowDoubleClicked`/`ContextMenuRequested`/`RowClicked`)
+  so an app can drive a per-cell action without re-deriving the column from
+  `position` and the column widths. `@quadraui/node`'s `Table`/`TableBody`
+  gained `onColumnFocus(col)`, and `onContextMenu`/`onActivate`/`onClick`
+  gained a trailing `col` argument; `quadraui.app.Table`/`TableBody` gained
+  the matching `on_column_focus`, with `on_context_menu`/`on_activate`/
+  `on_click`'s own trailing `col` accepted only by a callback whose
+  signature declares it (#4062).
+- `DataTable::editing: Option<Box<CellEditState>>` and five new
+  `DataTableEvent` variants (`CellEditRequested`, `CellEditStarted`,
+  `CellEditChanged`, `CellEditCommitted`, `CellEditCancelled`) add
+  keyboard-triggered inline cell editing to `DataTable`: F2 at the
+  keyboard column cursor requests an edit, typing edits the buffer
+  through the shared single-line edit session, Enter/Tab commit it,
+  Escape cancels. TUI paints the active edit's buffer and caret over the
+  cursor cell through the same overlay `CellGrid::editing` uses. A mouse
+  double-click into edit, and GTK's own paint, follow in later issues
+  (#4063). `DataTableEvent` is now `#[non_exhaustive]`.
+- `DataTable`'s inline cell edit (`DataTable::editing`) now paints on GTK/macOS/Win:
+  the active edit's buffer, caret and selection paint over the cursor cell,
+  clipped to it, through the same pixel overlay `CellGrid::editing` paints
+  through. `CellGrid`'s own GTK/macOS/Win paint now shows its inline editor
+  too, which had no pixel paint of its own until now (#4064).
+- `quadraui_editor::Editor` gained `mappings`/`set_mappings`/`mappings_text`
+  accessors for its live `:map`/`:unmap`-maintained `MappingTable`, and
+  `app::editor::EditorWidget` gained `mappings_text`/`set_mappings_text`
+  mirroring them through the session, so a host can serve `:Keymaps`'
+  `KEYMAPS_EDIT_COMMAND` `HostCommand` effect as an editable buffer and
+  persist/reload the table across restarts (#4068).
+- `DataTable` now opens its inline cell edit on a double-click, not just
+  F2: a double-click self-seeds `DataTableEvent::CellEditStarted` with
+  the clicked cell's own text and the caret under the pointer, resolved
+  through the column `#4062` added to pointer presses — the same mouse
+  behaviour `CellGrid`'s own click-to-edit already has. Reported
+  alongside the existing `DataTableEvent::RowDoubleClicked`, so a host
+  that only listens for "open this row" keeps working unchanged.
+- `app::editor::EditorWidget` gained `take_unhandled_keys`, draining every key chord the active keymap declined (vim's `ZZ`/`ZQ`, an unbound key, …) since the last call, the same way `take_host_commands` drains unknown `:`-style commands — an app can now bind `ZZ`/`ZQ` (or any other chord this crate reports no binding for) to its own save/close behaviour (#4089).
+- `show_overlay`/`showOverlay`/`show_overlay`'s `"context_menu"` anchor
+  argument now also accepts a trigger rect (`{x, y, width, height}` with a
+  positive `width`/`height`, or a `(f32, f32, f32, f32)` tuple with a
+  positive third/fourth component in Python) in addition to the existing
+  point shape (#4093): the menu opens flush against the rect's bottom
+  edge, auto-flipping above it when there's no room, via
+  `ContextMenuController::open_at`/`InteractionEngine::open_context_menu_at`.
+  A point anchor keeps opening unchanged.
+- `Syntax` now runs every parse — including the first parse of a new
+  buffer — under a time budget (#4115): `Syntax::parse_budget`/
+  `set_parse_budget` (`Some(DEFAULT_PARSE_BUDGET)` by default, `None` to
+  disable), `Syntax::set_parse_clock` to inject a `ParseClock` (mainly for
+  tests, which need a deterministic step count rather than wall time —
+  the default `SystemParseClock` works under `wasm32-unknown-unknown` too).
+  A parse that runs out of budget is cancelled: `Syntax::text` already
+  reflects the edit, `Syntax::tree` stays the previous tree (`tree.edit()`-ed
+  for it, not reparsed), `Syntax::is_stale` reports `true`, and
+  `SyntaxReparseOutcome::Stale` is returned instead of `Full`/`Incremental`.
+  `Syntax::continue_parse` gives a stale parse one more bounded slice,
+  resuming exactly where tree-sitter left off, until it finishes with the
+  same outcome a fresh unbounded parse would have produced. A further edit
+  arriving before that happens folds into the pending parse rather than
+  losing the first edit's effect.
+- `:set number`/`:set nu`/`:set nonumber`/`:set number!`/`:set number?` and
+  the same forms for `:set wrap` no longer answer `E518: Unknown option` —
+  `quadraui_editor::ex::execute_line` surfaces each as an
+  `quadraui_editor::view_option::ViewOptionCommand`, the same
+  `Effect::HostCommand` shape `keymap` already gets (#4116). `EditorWidget`
+  applies the change straight to its own line-number gutter and
+  `quadraui_editor::View::wrap` (which resets horizontal scroll when wrap
+  turns on) through the new `EditorWidget::apply_view_option_command`,
+  answers `:set number?`/`:set wrap?` with `number`/`nonumber` or
+  `wrap`/`nowrap` as vim does, and still reports every change through
+  `EditorWidget::take_host_commands`, so a host with more than one
+  `EditorWidget` can mirror the setting onto its other editors or persist
+  it. A host using `quadraui-editor` without `EditorWidget` parses the
+  `view.number`/`view.wrap` command ids itself with
+  `ViewOptionCommand::from_command`.
+- `quadraui::Container`: a generic widget holding any `DynWidget` children,
+  laid out as a `Row`/`Column` (reusing `layout::stack::stack_rects`) or a
+  `Grid` (reusing `layout::resolve_grid_tracks`), nesting to any depth
+  (#4118). `Primitive::children`/`DynWidget::children` (defaulted to empty)
+  let a caller walk the resolved tree — each child paired with its own
+  rect and layout — without a second layout pass.
+- `RowActionTree` (`quadraui::compose::row_action_tree`, wire kind
+  `row_action_tree`) paints a `TreeView` with per-row `RowAction` buttons
+  (an id, an `Icon`, an optional tooltip, and a `RowActionVisibility` of
+  `OnHover` or `Always`), keyed by row path in `TreeRowActions` and drawn at
+  the row's right edge, before the badge (#4139). A click on one reports
+  `TreeEvent::RowAction { path, action_id }` instead of activating,
+  selecting, or expanding/collapsing the row, and the row text truncates
+  before the reserved action columns. `TreeView` and `TreeRow` are
+  unchanged. TUI paints and hit-tests the buttons (`tui_tree_row_actions`
+  example). The Node/Python `Tree` nodes take `rowActions`/`row_actions`
+  and expose `onRowAction`/`on_row_action`.
+
+### Changed
+- `Chat` on a pixel backend now insets its transcript rows by `Style::row_padding_x`, indents turn bodies two columns (`2 × char_width`, not 2px) past their role header, and leaves half of `Style::padding` between the transcript and the hint/input block. TUI layout is unchanged.
+- `quadraui` now depends on the 0.2.0 editor-layer crates (`quadraui-text`,
+  `quadraui-vim`, `quadraui-edit`, `quadraui-editor`, `quadraui-syntax`),
+  their one breaking batch, so `quadraui::app::quadraui_editor` re-exports
+  the 0.2 API: `quadraui_text::Modifiers` and `quadraui_editor::ExState`
+  are `#[non_exhaustive]` (build them with `Modifiers::CTRL | …`/the
+  `with_*` builders and `ExState::new().with_*`), `quadraui_vim::HostContext`
+  drops the deprecated `fold_query`/`abbrev_lookup` function pointers (use
+  `HostContext::hooks`) and its `autoindent` becomes the `'autoindent'`
+  `bool`. Each crate's own `CHANGELOG.md` carries the migration note
+  (#4048).
+- `CellGrid`'s edit-cell paint helper now takes text, caret and style parameters instead of `&CellGrid`, so other widgets (`DataTable`) can paint an inline edit cell through the same code. No behaviour change for `CellGrid`.
+- `Chat` on a pixel backend now leaves half of `Style::padding` between the hint line and the input box below it, and insets the hint text to line up with the input box's own content edge instead of the panel edge. TUI layout is unchanged.
+- The markdown renderer (`compose::markdown::render_markdown_to_styled`) now
+  renders nested lists (indent + marker per level) and pipe tables (aligned
+  columns, bold header row, malformed tables left as text) (#4096). A new
+  `wrap_rendered_markdown` re-wraps an already-parsed `RenderedMarkdown`
+  without re-parsing its source, and `markdown_rows` wraps it into
+  `MarkdownRow`s (spans/scale/indent) for a widget to paint — the shared
+  word-wrap seam the TUI and GTK `Markdown` widgets both build on.
+- `Markdown`'s TUI story now wraps body text at word boundaries to the
+  widget's own width (re-wrapping on resize), renders nested bullet/ordered
+  lists and pipe tables in cells instead of raw source, keeps a heading to
+  one bold row, and scrolls to the last line of a document that mixes
+  headings with wrapped text (#4097). `scroll_offset`, link hits and the
+  a11y tree stay in agreement with what's painted; `RenderedMarkdown::links`
+  (via `wrap_rendered_markdown`/`render_markdown_to_styled_wrapped`) is now
+  remapped onto the wrapped row that still holds each link's text, instead
+  of being dropped by wrapping.
+- `Markdown`'s GTK story (and, through the same shared painter, macOS and
+  Win) now paints headings at their scaled size in rows tall enough for
+  them instead of squeezing bigger glyphs into a body-sized row, body text
+  in the proportional UI font, and fenced-code-block lines in the editor
+  font, with padding between the widget's edge and its text (#4098).
+  `MessageList` gained `layout_scaled` (variable row heights) and a
+  `MessageRow::font_role` field; its shared pixel painter is the one
+  implementation both `Markdown` and `Chat`'s transcript paint scaled rows
+  through.
+
+### Fixed
+- `quadraui-binding-core`'s `natural_size` now reports a `Tabs` layout
+  node's strip height plus its selected tab's own content height instead
+  of `NaturalSize::NONE` (#3684), so a `Tabs` with `size: "content"` no
+  longer collapses to zero rows.
+- `ShellConfig::title` is no longer silently inert on TUI (#3749):
+  `has_title_bar: true` with no app-painted title-bar content now shows the
+  configured title in the band by default, since TUI has no native window
+  to carry it the way GTK/macOS/Win's `RunConfig` does. An app that paints
+  its own content into `ShellLayout::title_bar_bounds` (a `render_content`
+  override, or `quadraui-node`'s `titleBarView`) still overrides the
+  default, as before.
+- `quadraui-syntax` highlighting for an `EditorWidget` with
+  `with_language` no longer costs `O(document size)` per frame or per
+  edit (#3781): `Syntax::visible_line_highlights` queries and caches
+  (by edit version) only the buffer lines a frame's own row plan shows,
+  instead of `line_highlights` re-extracting captures over the whole
+  document on every call; `Syntax::apply_edit`/`reparse_with_edit` no
+  longer copy the whole document's text twice per edit; undo/redo feed
+  `Document::restore`'s own already-owned text straight into
+  `Syntax::reparse_incremental_owned` instead of making a second copy of
+  it; and `Document::attach_syntax` leaves a document past
+  `Document::SYNTAX_MAX_BYTES` as plain text instead of running a first
+  full parse on it.
+- `quadraui-editor`'s `:` command line, `:map`/`:unmap` mappings and the
+  `/`/`?`/`*`/`#`/`n`/`N`/`gn` search state now live on
+  `quadraui_editor::Editor` itself (#3784), reachable through
+  `Editor::run_command_line`/`Editor::submit_search`/`Editor::dispatch_key`
+  from any L2-only host, not just `quadraui::app::EditorWidget`. This also
+  fixes two bugs in the widget: `n`/`N` no longer repeat a stale,
+  widget-only copy of the last `/`/`?` search instead of whatever `*`/`#`/
+  `gn` last searched for, and `:set sw=2`/`:set ic` and the other options
+  the vim and VS Code engines already read now reach the active keymap
+  immediately instead of only taking effect after the next keymap swap.
+- `EditorWidget` now reads and writes the real Windows clipboard by
+  default on a `win` build (#3886): `default_os_clipboard` picks
+  `crate::win::services::WinClipboard`, the same way `tui`, `gtk` and
+  `macos` already default to their own backend's clipboard, so copy, cut,
+  paste and vim's `"+`/`"*` reach the system clipboard on Windows with no
+  `install_os_clipboard` call from the host required.
+- `runtime::focused_stop_rect` now returns `None` while
+  `FocusTree::is_focus_visible` is `false` (#3952): a mouse click focuses a
+  widget without showing the ring, matching the VS Code convention
+  `FocusTree::set_focus` already documents, but every run loop
+  (`tui::run`, `gtk::run`, `win::run`, `macos::run`) painted the ring
+  around the whole focused widget anyway. Tab/Shift-Tab still shows the
+  ring, and an explicit `set_focus_visible(true)` still forces it.
+- New `Backend::set_focus_visible` method, delegating to
+  `FocusTree::set_focus_visible` on every backend: the way a host outside
+  this crate (the Node/Python bindings' `InteractionEngine`) shows the
+  ring again after moving focus by keyboard through `Backend::set_focus`
+  alone, which always hides it. `quadraui-binding-core`'s own Tab/Shift-Tab
+  out of a per-child-stop widget (`List`, `RadioGroup`, `Form`, …) now
+  calls it, so the ring still shows on the stop that move lands on.
+  A host's programmatic `focus(id)` (binding-core's deferred `SetFocus`) and
+  a directly dispatched `FocusChanged(Some(id))` still go through
+  `Backend::set_focus` alone, so they focus without showing the ring, the
+  same as a click.
+- `quadraui-editor`'s `:s` now records its replacement with `~` already
+  expanded (Vim's `regtilde`), so a later `~` or `g&` reuses the text that
+  was substituted, and a `&` inside the previous replacement still means
+  the new match. The `&` flag with no previous substitution runs with no
+  flags, as Vim does, instead of failing with a made-up E35. `:s` also
+  reports the cursor's landing spot on the last substituted line's first
+  non-blank as a jump, so an `Editor` view's cursor follows it (#3955).
+- A binding `Tabs` layout node (`@quadraui/node` `Tabs(...)`, Python `Tabs`)
+  sizes its tab strip through the same `Workspace::strip_height` every
+  in-tree tab strip (`compose::TabGroup`) sizes against, instead of a
+  hard-coded `3.0 * line_height` (#3958): a TUI strip is one row, not
+  three, and a pixel backend's strip follows `Style::tab_height` (and a
+  `set_style` override) rather than three editor line heights.
+- On TUI, the theme now owns the whole frame by default (#3959): any cell no
+  widget painted, and any cell painted with `CellStyle { bg: None, .. }`/
+  `fg: None`, now shows `Theme::background`/`Theme::foreground` instead of
+  the terminal's own default background/foreground (`RatatuiColor::Reset`,
+  SGR `49`/`39`). An app that wants the terminal's own default background on
+  purpose (e.g. a transparent terminal window) opts out via
+  `tui::run::RunConfig::fill_theme_background` (or
+  `RunConfig::transparent_background()`), or
+  `tui::backend::TuiBackend::set_fill_theme_background` directly.
+- `ShellView`'s title bar no longer reserves a blank row under a one-row
+  `titleBarView` (e.g. a `MenuBar`) on TUI (#3960): `ShellConfig`'s/
+  `ShellView`'s default `title_bar_height_lh` (`1.5`, a pixel-backend value)
+  now floors to whole rows on a cell grid instead of rounding, so the
+  default lands on one row instead of snapping up to two. Pixel backends
+  are unaffected.
+- `quadraui-syntax` parses from a chunked text source through
+  tree-sitter's own `parse_with` callback (#3972) —
+  `Syntax::reparse_with_edits_from_chunks`, fed `RopeBuffer::chunk_at_byte`
+  — instead of requiring a `String` already assembled whole; and
+  `Document::undo`/`Document::redo` feed the exact `InputEdit`s an undo
+  group's own edits recorded (inverted and reversed for undo,
+  `Syntax::invert_edit`) straight to the tree, instead of
+  `Document::restore` rebuilding the whole document's text and diffing it
+  against the previous one. A single-edit or grouped undo/redo on a
+  100k-line file no longer costs `O(document size)`.
+- `TextDisplay` (and the bindings' `Text`, which paints through it) no
+  longer wraps a line that fits its slot (#3977): `content_budget_cols`
+  only reserves the wrap-continuation-marker gutter when the line's
+  timestamp-less span text doesn't already fit the raw column budget — a
+  line narrower than or exactly as wide as its slot renders on one row,
+  with no `↳` marker reserved for a continuation row it never draws.
+- A hover tooltip for a `Toolbar` button now anchors to what the bar paints
+  for that button — its pill on a pixel backend, its label row on a
+  terminal — instead of the button's whole hit slot, so a toolbar filling a
+  taller band (a `title_bar` leaf in the window's title band) shows the
+  tooltip directly below the button, or directly above it when there is no
+  room below, wherever in the button the pointer rests. New defaulted
+  `Interactive::sub_region_anchor` (and its `DynWidget` counterpart) lets
+  any widget name the painted rect a sub-part's popup anchors against.
+- `:s` now matches a pattern that spans lines (a literal `\n`, or a
+  `\_`-prefixed atom/class) against a multi-line window instead of one
+  document line at a time, so `:s/foo\nbar/baz/` and `:s/foo\_sbar/baz/`
+  can match and merge the lines they cross (#4007).
+- `TextDisplay::measure` reports the row pitch widened for a style
+  override's `font_size` (`resolved_row_pitch`), the same pitch
+  `Primitive::layout` and the pixel paint path already use (#4012), so a
+  display vertically centred in a taller slot is given a box tall enough
+  for the row it actually paints, instead of one row silently dropping as
+  an overflow of a too-short box.
+- A `ToolbarButton::MenuButton` nested in a `Group` paints its label and
+  `▾` on every backend and is clickable — reporting
+  `ToolbarEvent::MenuRequested` anchored at its own slot — instead of
+  painting a blank, inert slot (#3894, #4030). Its a11y node reads as a
+  button instead of presentation.
+- A `Large` `ToolbarButton::SplitButton` whose slot is only one row tall
+  (a 1-row TUI bar, a vertical rail, or a `Group` child with no spare
+  row) now still hit-tests its own body as `ToolbarSplitPart::Primary`,
+  with only the trailing chevron strip as `ToolbarSplitPart::Menu` —
+  every click used to land on `Menu`, so the primary action was
+  unreachable by pointer whenever the slot fell back to its single-row
+  `[ … ▾]` shape (#4030).
+- `RopeBuffer::apply` no longer panics on an `Edit` variant it hasn't been
+  taught yet (`Edit` is `#[non_exhaustive]`): it now leaves the buffer
+  untouched and returns success instead of hitting `unreachable!` (#4047).
+  `EditorWidget::try_set_text` reports a failed whole-buffer replace as a
+  `Result` instead of silently dropping it; `EditorWidget::set_text` keeps
+  its existing infallible signature and discards the same `Result` itself.
+- `DataTable`'s TUI cell painter honours a cell span's `bg`: a cell whose spans all share one `bg` tints its whole column width (padding included, separators excluded), mixed `bg`s tint each span's own glyphs, and selection/hover still win over a cell's `bg`.
+- `DataTable`'s pixel cell painter (GTK, macOS, Win) honours a cell span's `bg`: a cell whose spans all share one `bg` tints its whole rect (padding included, separator excluded), mixed `bg`s tint each span's own run, and a selected or hovered row keeps its own row colour instead.
+- `app::editor::EditorWidget`'s built-in `/`/`?` search prompt now opens in vim's Visual/VisualLine/VisualBlock modes, not just Normal: typing shows the pattern live, Enter extends the selection to the match and stays in the same Visual mode, and Escape leaves the selection exactly as it was — matching the `:` prompt's own Visual-mode support (#4089).
+- `quadraui-syntax` no longer freezes the thread handling a key while
+  tree-sitter's error recovery chews on briefly invalid text (#4115): every
+  parse, including the first parse of a new buffer, is cancelled once it
+  exceeds `Syntax::parse_budget` (8 ms by default), leaving the text current
+  and the previous tree's colours moved with the edit until
+  `Syntax::continue_parse` finishes it.
+- `Syntax::node_at`, `enclosing_scopes`, `children_of_scope`,
+  `top_level_scopes` and `fold_range_at` no longer read a stale tree's
+  positions against newly edited text while a budgeted parse is still
+  pending (#4115): each returns its "nothing parsed yet" value
+  (`Err`/empty `Vec`/`None`) until `Syntax::continue_parse` catches the
+  tree back up, and highlight spans taken from a stale tree are clamped to
+  the current text and to char boundaries, so slicing with them never
+  panics.
+- `compose::markdown::wrap_rendered_markdown` no longer panics on a wrapped line whose rows aren't verbatim slices of its text (a collapsed whitespace run next to multibyte chars), and a link on such a line maps to a byte range inside its row's own text.
+- `Markdown` on a pixel backend (GTK, and through the same shared painter
+  macOS and Win) now word-wraps long paragraphs, headings and list items to
+  the widget's own padded width, measured through the real font and weight
+  instead of a character count (#4140) — a heading or `**bold**` run
+  measures wider than its regular weight, so a bold row wraps before it
+  would overflow the widget, and a wrapped heading's continuation rows
+  keep its own scale instead of shrinking to body size; a pipe table now
+  paints in the editor (monospace) font so its columns line up in every
+  row, including a bold header, instead of drifting out of alignment on
+  the proportional UI font. Fixes a latent `MessageList` bug where an
+  editor-role row's cursor advanced by its chrome-font measured width
+  instead of its editor-font one, the root cause of the table
+  misalignment.
+
 ## [0.26.0] - 2026-12-28
 ### Added
 - `ToolbarEvent::MenuRequested`/`OverflowRequested` now carry `rect` — the

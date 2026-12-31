@@ -9,6 +9,8 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 `[Unreleased]` is where changelog discipline begins for this package.
 
 ## [Unreleased]
+
+## [0.27.0] - 2026-12-31
 ### Added
 
 - `QuiAppActions.clipboard_read_text()`, `clipboard_read_primary_selection()`
