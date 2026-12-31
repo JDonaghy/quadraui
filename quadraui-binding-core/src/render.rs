@@ -3536,6 +3536,7 @@ mod tests {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             };
             let node = LayoutNode::Scroll(LayoutScroll {
                 id: "scroll".to_string(),

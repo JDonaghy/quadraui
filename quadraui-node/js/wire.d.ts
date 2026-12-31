@@ -546,6 +546,7 @@ export interface DataTable {
   cell_padding_x?: number | null; // Horizontal padding inside every header, body and footer cell, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell).
   column_overrides?: (number | null)[]; // Per-column width overrides from user drag.
   columns: Column[];
+  editing?: CellEditState | null; // Active inline edit of the keyboard column cursor's cell, if any — F2 requests it (`DataTableEvent::CellEditRequested`), typing edits it through `DataTableEvent::CellEditChanged`, Enter/Tab commit (`DataTableEvent::CellEditCommitted`), Escape cancels (`DataTableEvent::CellEditCancelled`).
   footer?: DataRow | null; // Optional pinned summary/totals row, laid out against the same resolved columns as the body.
   glyphs?: DataTableGlyphs | null; // Sort-direction glyph overrides for the header — see `DataTableGlyphs`.
   h_scroll?: number; // Horizontal scroll offset in surface-native units (pixels for GTK, cells for TUI).
@@ -566,7 +567,7 @@ export interface DataTable {
 }
 
 /** Events a `DataTable` emits back to the app. */
-export type DataTableEvent = { HeaderClicked: _DataTableEventHeaderClicked; } | { RowActivated: _DataTableEventRowActivated; } | { RowSelected: _DataTableEventRowSelected; } | { RowDoubleClicked: _DataTableEventRowDoubleClicked; } | { Scroll: _DataTableEventScroll; } | { ColumnResized: _DataTableEventColumnResized; } | { SelectionSet: _DataTableEventSelectionSet; } | { ScrollChanged: _DataTableEventScrollChanged; } | { ColumnFocused: _DataTableEventColumnFocused; } | { ContextMenuRequested: _DataTableEventContextMenuRequested; } | { HeaderContextMenuRequested: _DataTableEventHeaderContextMenuRequested; } | { RowClicked: _DataTableEventRowClicked; } | { KeyPressed: _DataTableEventKeyPressed; };
+export type DataTableEvent = { HeaderClicked: _DataTableEventHeaderClicked; } | { RowActivated: _DataTableEventRowActivated; } | { RowSelected: _DataTableEventRowSelected; } | { RowDoubleClicked: _DataTableEventRowDoubleClicked; } | { Scroll: _DataTableEventScroll; } | { ColumnResized: _DataTableEventColumnResized; } | { SelectionSet: _DataTableEventSelectionSet; } | { ScrollChanged: _DataTableEventScrollChanged; } | { ColumnFocused: _DataTableEventColumnFocused; } | { ContextMenuRequested: _DataTableEventContextMenuRequested; } | { HeaderContextMenuRequested: _DataTableEventHeaderContextMenuRequested; } | { RowClicked: _DataTableEventRowClicked; } | { KeyPressed: _DataTableEventKeyPressed; } | { CellEditRequested: _DataTableEventCellEditRequested; } | { CellEditStarted: _DataTableEventCellEditStarted; } | { CellEditChanged: _DataTableEventCellEditChanged; } | { CellEditCommitted: _DataTableEventCellEditCommitted; } | { CellEditCancelled: _DataTableEventCellEditCancelled; };
 
 /** Optional app-supplied override for the sort-direction glyphs `native_surface_paint` appends to a sorted column's header title. */
 export interface DataTableGlyphs {
@@ -2514,6 +2515,34 @@ export interface _ColumnWidthContent {
 }
 
 export type _ControlWidthDict = { Fixed: number; };
+
+export interface _DataTableEventCellEditCancelled {
+  col: number;
+  row: number;
+}
+
+export interface _DataTableEventCellEditChanged {
+  col: number;
+  edit: CellEditState;
+  row: number;
+}
+
+export interface _DataTableEventCellEditCommitted {
+  col: number;
+  row: number;
+  text: string;
+}
+
+export interface _DataTableEventCellEditRequested {
+  col: number;
+  row: number;
+}
+
+export interface _DataTableEventCellEditStarted {
+  col: number;
+  edit: CellEditState;
+  row: number;
+}
 
 export interface _DataTableEventColumnFocused {
   col: number;

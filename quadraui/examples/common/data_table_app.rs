@@ -275,6 +275,7 @@ impl DataTableApp {
             glyphs: None,
             row_height: self.row_height,
             cell_padding_x: self.padding_x,
+            editing: None,
         }
     }
 

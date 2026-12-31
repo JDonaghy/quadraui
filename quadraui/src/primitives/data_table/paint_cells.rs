@@ -11,6 +11,7 @@
 use ratatui::layout::Rect;
 
 use crate::cell_surface::{solid_style, CellStyle, CellSurface};
+use crate::primitives::cell_grid::paint_cells::paint_edit_cell;
 use crate::primitives::data_table::{
     Column, ColumnAlign, ColumnMeasure, DataRow, DataTable, DataTableGlyphs, DataTableLayout,
     DataTablePaintState, ResolvedColumn, SortDirection,
@@ -538,6 +539,72 @@ pub(crate) fn draw_data_table_inner(
     )
 }
 
+/// [`draw_data_table_inner`], with `editing`'s `(row, col)` cell painting
+/// its edit buffer and caret — through
+/// [`crate::primitives::cell_grid::paint_cells::paint_edit_cell`], the
+/// same overlay [`crate::CellGrid::editing`] paints over its own cursor
+/// cell — in place of its plain text. Every other row and column paints
+/// exactly as [`draw_data_table_inner`] would.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_data_table_inner_editing(
+    surface: &mut dyn CellSurface,
+    area: Rect,
+    table: &DataTable,
+    theme: &Theme,
+    style: &Style,
+    state: &DataTablePaintState,
+    nerd_fonts_enabled: bool,
+    editing: (usize, usize, &crate::primitives::cell_grid::CellEditState),
+) -> DataTableLayout {
+    let (edit_row, edit_col, edit) = editing;
+    let layout = cell_data_table_layout(area, table);
+    draw_data_table_body(
+        surface,
+        area,
+        table,
+        theme,
+        style,
+        state,
+        None,
+        nerd_fonts_enabled,
+        layout,
+        |surface, y, ctx, idx, hovered, striped| {
+            if idx != edit_row {
+                draw_row(surface, y, ctx, idx, hovered, striped, None);
+                return;
+            }
+            let mut hook = |surface: &mut dyn CellSurface, col_idx: usize, _rect: Rect| -> bool {
+                if col_idx != edit_col {
+                    return false;
+                }
+                let Some(rc) = ctx.layout.columns.get(col_idx) else {
+                    return false;
+                };
+                let Some((col_x, col_w)) = ctx.column(rc) else {
+                    return false;
+                };
+                let (pad, usable) = padded_usable(ctx, col_idx, col_w);
+                let cx = (col_x + pad).max(0) as u16;
+                paint_edit_cell(
+                    surface,
+                    y,
+                    cx,
+                    usable,
+                    &edit.text,
+                    edit.placeholder.as_deref().unwrap_or(""),
+                    edit.cursor,
+                    edit.selection_anchor,
+                    theme.foreground,
+                    theme.muted_fg,
+                    theme.selection_bg,
+                );
+                true
+            };
+            draw_row(surface, y, ctx, idx, hovered, striped, Some(&mut hook));
+        },
+    )
+}
+
 /// [`draw_data_table_inner`]'s header/body/scrollbar/footer skeleton,
 /// generalised over how a body row paints: `body_row(surface, y, ctx, abs_idx,
 /// hovered_idx, striped)` stands in for [`draw_row`]'s own default call,
@@ -808,6 +875,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -1287,6 +1355,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let area = Rect::new(0, 0, 30, 10);
         let mut buf = Buffer::empty(area);
@@ -1371,6 +1440,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let area = Rect::new(0, 0, 10, 10);
         let mut buf = Buffer::empty(area);
@@ -1967,6 +2037,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -2118,6 +2189,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -2558,6 +2630,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -2735,6 +2808,7 @@ mod multi_select_driver_tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 

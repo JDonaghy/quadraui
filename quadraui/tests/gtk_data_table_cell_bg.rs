@@ -88,6 +88,7 @@ fn table(rows: Vec<DataRow>, selected_idx: Option<usize>) -> DataTable {
         glyphs: None,
         row_height: None,
         cell_padding_x: Some(PAD),
+        editing: None,
     }
 }
 

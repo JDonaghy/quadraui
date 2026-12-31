@@ -129,6 +129,7 @@ mod tests {
                     glyphs: None,
                     row_height: None,
                     cell_padding_x: None,
+                    editing: None,
                 };
                 let _ = crate::backend::DrawsPrimitives::draw_dyn(
                     backend,

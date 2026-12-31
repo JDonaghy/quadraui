@@ -131,6 +131,9 @@ mod context_menu_style_demo;
 mod controls;
 #[path = "../examples/common/data_table_app.rs"]
 mod data_table_app;
+#[path = "../examples/common/data_table_editing_demo.rs"]
+mod data_table_editing_demo;
+use data_table_editing_demo::DataTableEditingApp;
 #[path = "../examples/common/data_table_text_transform_demo.rs"]
 mod data_table_text_transform_demo;
 #[path = "../examples/common/db_client_app.rs"]
@@ -5337,6 +5340,66 @@ fn data_table_h_scrolled_body_click_selects_the_row_under_the_cursor() {
         after.contains(&format!("row {expected_row} / 20")),
         "a body click while h-scrolled should select the row it landed on \
          (expected row {expected_row}):\n{after}"
+    );
+}
+
+// ─── DataTableEditingApp: keyboard-triggered inline cell edit ──────────────
+//
+// `DataTableEditingApp` seeds `DataTable::editing` itself in answer to
+// `CellEditRequested`, the same `CellGrid::editing` request/seed handshake:
+// F2 at the keyboard cursor requests an edit, typing edits the buffer,
+// Enter/Tab commit it into the table's own rows, Escape cancels.
+
+#[test]
+fn data_table_editing_f2_edits_and_enter_commits_the_cell() {
+    let mut driver = TuiDriver::new(DataTableEditingApp::new(), 40, 8);
+    let (x, y) = driver
+        .find("Ada")
+        .unwrap_or_else(|| panic!("Ada Lovelace row not painted:\n{}", driver.screen()));
+    driver.click(x, y);
+
+    driver.press_named(NamedKey::F(2));
+    assert!(
+        driver.screen_contains("editing"),
+        "the status bar should say an edit is in progress once F2 seeds it:\n{}",
+        driver.screen()
+    );
+
+    driver.type_char('!');
+    driver.press_named(NamedKey::Enter);
+
+    let after = driver.screen();
+    assert!(
+        after.contains("!Ada Lovelace"),
+        "Enter should commit the edited text (typed at the seeded caret, \
+         byte offset 0) into the cell:\n{after}"
+    );
+    assert!(
+        after.contains("committed"),
+        "the status bar should confirm the commit:\n{after}"
+    );
+}
+
+#[test]
+fn data_table_editing_escape_cancels_leaving_the_cell_unchanged() {
+    let mut driver = TuiDriver::new(DataTableEditingApp::new(), 40, 8);
+    let (x, y) = driver
+        .find("Ada")
+        .unwrap_or_else(|| panic!("Ada Lovelace row not painted:\n{}", driver.screen()));
+    driver.click(x, y);
+    driver.press_named(NamedKey::F(2));
+    driver.type_char('!');
+
+    driver.press_named(NamedKey::Escape);
+
+    let after = driver.screen();
+    assert!(
+        after.contains("Ada Lovelace") && !after.contains("!Ada"),
+        "Escape should cancel the edit, leaving the cell's text untouched:\n{after}"
+    );
+    assert!(
+        after.contains("cancelled"),
+        "the status bar should confirm the cancel:\n{after}"
     );
 }
 

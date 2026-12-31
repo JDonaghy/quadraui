@@ -808,6 +808,11 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_ChatEventTurnCollapsed`](#wire-_chateventturncollapsed)
 - [`_ColumnWidthContent`](#wire-_columnwidthcontent)
 - [`_ControlWidthDict`](#wire-_controlwidthdict)
+- [`_DataTableEventCellEditCancelled`](#wire-_datatableeventcelleditcancelled)
+- [`_DataTableEventCellEditChanged`](#wire-_datatableeventcelleditchanged)
+- [`_DataTableEventCellEditCommitted`](#wire-_datatableeventcelleditcommitted)
+- [`_DataTableEventCellEditRequested`](#wire-_datatableeventcelleditrequested)
+- [`_DataTableEventCellEditStarted`](#wire-_datatableeventcelleditstarted)
 - [`_DataTableEventColumnFocused`](#wire-_datatableeventcolumnfocused)
 - [`_DataTableEventColumnResized`](#wire-_datatableeventcolumnresized)
 - [`_DataTableEventContextMenuRequested`](#wire-_datatableeventcontextmenurequested)
@@ -2014,6 +2019,7 @@ Declarative description of a `DataTable` widget.
 | `cell_padding_x` | `number \| null` | no | Horizontal padding inside every header, body and footer cell, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell). |
 | `column_overrides` | `(number \| null)[]` | no | Per-column width overrides from user drag. |
 | `columns` | `Column[]` | yes |  |
+| `editing` | `CellEditState \| null` | no | Active inline edit of the keyboard column cursor's cell, if any — F2 requests it (`DataTableEvent::CellEditRequested`), typing edits it through `DataTableEvent::CellEditChanged`, Enter/Tab commit (`DataTableEvent::CellEditCommitted`), Escape cancels (`DataTableEvent::CellEditCancelled`). |
 | `footer` | `DataRow \| null` | no | Optional pinned summary/totals row, laid out against the same resolved columns as the body. |
 | `glyphs` | `DataTableGlyphs \| null` | no | Sort-direction glyph overrides for the header — see `DataTableGlyphs`. |
 | `h_scroll` | `number` | no | Horizontal scroll offset in surface-native units (pixels for GTK, cells for TUI). |
@@ -2054,6 +2060,11 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `HeaderContextMenuRequested` | `_DataTableEventHeaderContextMenuRequested` | The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer, `position` is where, in the same coordinates the table was laid out in. |
 | `RowClicked` | `_DataTableEventRowClicked` | Row `idx` was pressed with a button other than the primary and secondary ones — middle (open in a new tab), `X1`/`X2` (back / forward) or a backend-specific button. |
 | `KeyPressed` | `_DataTableEventKeyPressed` | A key was pressed while the table had focus. |
+| `CellEditRequested` | `_DataTableEventCellEditRequested` | F2 at the keyboard cursor `(row, col)` with no edit already active. |
+| `CellEditStarted` | `_DataTableEventCellEditStarted` | An inline edit began at `(row, col)`, self-seeded with that cell's own current text — a mouse gesture that already knows which cell and needs no `Self::CellEditRequested` round trip, the way `crate::CellGrid`'s own click-to-edit works. |
+| `CellEditChanged` | `_DataTableEventCellEditChanged` | The in-progress edit's text buffer changed (insert/delete/select) — `edit` is what the host sets `DataTable::editing` to. |
+| `CellEditCommitted` | `_DataTableEventCellEditCommitted` | The user confirmed the in-progress edit — Enter or Tab. |
+| `CellEditCancelled` | `_DataTableEventCellEditCancelled` | The user cancelled the in-progress edit (Escape) — the cell's value is unchanged; the host clears `DataTable::editing`. |
 
 <a id="wire-datatableglyphs"></a>
 #### `DataTableGlyphs`
@@ -5336,6 +5347,49 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Tag | Payload type | Description |
 | --- | --- | --- |
 | `Fixed` | `number` | An exact width: cells for TUI, device pixels for GTK / macOS / Win (the same dual-unit convention as `Form::label_width`/`FormField::label_width`). |
+
+<a id="wire-_datatableeventcelleditcancelled"></a>
+#### `_DataTableEventCellEditCancelled`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `row` | `number` | yes |  |
+
+<a id="wire-_datatableeventcelleditchanged"></a>
+#### `_DataTableEventCellEditChanged`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `edit` | `CellEditState` | yes |  |
+| `row` | `number` | yes |  |
+
+<a id="wire-_datatableeventcelleditcommitted"></a>
+#### `_DataTableEventCellEditCommitted`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `row` | `number` | yes |  |
+| `text` | `string` | yes |  |
+
+<a id="wire-_datatableeventcelleditrequested"></a>
+#### `_DataTableEventCellEditRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `row` | `number` | yes |  |
+
+<a id="wire-_datatableeventcelleditstarted"></a>
+#### `_DataTableEventCellEditStarted`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `edit` | `CellEditState` | yes |  |
+| `row` | `number` | yes |  |
 
 <a id="wire-_datatableeventcolumnfocused"></a>
 #### `_DataTableEventColumnFocused`
