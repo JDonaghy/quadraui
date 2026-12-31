@@ -5687,18 +5687,24 @@ impl QuiApp {
     /// `"tooltip"`, `"completions"`, `"float"`, `"rich_text_popup"`, the
     /// matching `quadraui` primitive's own `Deserialize` shape (plus an
     /// extra `"corner"` key for `"toast"`, the stacking corner); for
-    /// `"context_menu"`, a single `"items"` key wrapping a list of
+    /// `"context_menu"`, an `"items"` key wrapping a list of
     /// `ContextMenuItem` dicts; for `"message_dialog"`,
     /// `"title"`/`"body"`/`"buttons"`/`"severity"` keys.
     ///
     /// `anchor` reshapes each kind's own position/size into one
     /// `(f32, f32, f32, f32)` tuple: the first two components are the
-    /// `(x, y)` pair `"context_menu"`/`"completions"`/`"rich_text_popup"`
-    /// each take, all four are `"tooltip"`'s own `(x, y, width, height)`
-    /// anchor rect, the first two double as `"float"`'s own
-    /// `width`/`height`, and `"message_dialog"`/`"toast"` ignore it
-    /// entirely (`None` is fine for both; every other kind raises
-    /// `InvalidDescriptorError` if `anchor` is `None`).
+    /// `(x, y)` pair `"completions"`/`"rich_text_popup"` take, all four
+    /// are `"tooltip"`'s own `(x, y, width, height)` anchor rect, the
+    /// first two double as `"float"`'s own `width`/`height`, and
+    /// `"message_dialog"`/`"toast"` ignore it entirely (`None` is fine
+    /// for both; every other kind raises `InvalidDescriptorError` if
+    /// `anchor` is `None`). `"context_menu"` takes either shape: `(x, y,
+    /// 0.0, 0.0)` (or any anchor with `width`/`height` both `0.0`) opens
+    /// at that point, anchor-style (right-click conventions, no
+    /// flipping); `(x, y, width, height)` with a positive `width` and
+    /// `height` is the trigger element's own rect, and the menu opens
+    /// flush against its bottom edge, auto-flipping above when there's
+    /// no room -- see `quadraui::ContextMenu::layout_at`.
     ///
     /// Each kind's own event-routing contract: `"context_menu"` is routed
     /// through the same `compose::ContextMenuController` every in-window
