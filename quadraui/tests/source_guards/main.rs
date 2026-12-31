@@ -12,6 +12,7 @@ mod syn_source;
 mod backend_method_ratchet;
 mod backend_module_doc_hidden;
 mod backend_todo_gate;
+mod container_variant_ratchet;
 mod downstream_struct_literals;
 mod duplicate_symbols_deny_list;
 mod macos_appkit_features;

@@ -33,7 +33,8 @@ before queuing anything from milestones #19 or #20.**
 
 Already landed on `develop` ahead of the train: `step()`/`pump()` non-blocking
 runner (#1100), one unit contract for `Rect` (#1098), split `Backend` with a
-public paint seam (#1101), optional flex/grid layout (#1103), proportional-font
+public paint seam (#1101), the flex/grid layout module (#1103, `quadraui::layout`
+— opt in to use, not a Cargo feature), proportional-font
 metrics (#1132), styling beyond colours (#1133), `Canvas` (#1102), and the
 first half of #1099 — every primitive now has a `Surface`/`FrameZone`
 variant and `FrameHitMap` is serializable (#1298, additive).
@@ -60,7 +61,7 @@ What must be true before recommending quadraui to an outside developer
 | 1 | Published on crates.io with hosted docs; one minor release with no breaking change to primitive descriptors | Published (v0.1.0, docs.rs); stability release is v0.3 at the earliest |
 | 2 | AccessKit on GTK, macOS and Windows with a screen-reader smoke test in CI | Epic #1309 |
 | 3 | IME composition on all three GUI backends | #900 — design written, backends unbuilt |
-| 4 | A public drawing surface and a layout module | ✅ `Canvas` (#1102), `layout` feature (#1103) |
+| 4 | A public drawing surface and a layout module | ✅ `Canvas` (#1102), `quadraui::layout` (#1103) — an ordinary module, not a Cargo feature |
 | 5 | `Rect` in one documented unit on every backend | ✅ #1098 (D-016) |
 | 6 | Windows gating in conformance, and one shipped app on it | Gating ✅ (#784); no shipped Windows app yet |
 | 7 | Two production consumers not owned by the maintainer, or one with real end users | Not yet — vimcode and coord-tui are both maintainer-owned |
