@@ -475,6 +475,7 @@ widget's own input handling lives in its `Interactive` impl, not here:
 | `ContextMenuController` | One call for a context menu, native or painted per platform. |
 | `Sidebar` | Multi-section sidebar widget: per-section scroll and selection, Tab cycling, scrollbar drag. |
 | `SidebarPanelBody` | The standard layers of a sidebar panel body, composed. |
+| `RowActionTree` | A `TreeView` with per-row action buttons (pin/unpin, inline Git actions), shown on hover or always; a click reports `TreeEvent::RowAction`. |
 | `TreeTableController` | A `TreeTable` driven from a hierarchical node model: expand/collapse, sibling-scoped column sort, and lazy child loading. |
 | `FormDialog` | A modal dialog hosting a multi-field form (laid out as a `ScrolledForm`): field editing plus Tab from the fields onto the dialog's buttons. |
 | `DualModePalette` | A command palette that switches between modes. |
