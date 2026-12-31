@@ -135,7 +135,14 @@ exemption:
   for one widget instead of using `Surface::Widget`;
 - adds a second implementation of logic that already exists elsewhere —
   navigation, scroll-into-view, hit-testing, focus, hover tracking, or
-  painting the same widget twice via two different call paths.
+  painting the same widget twice via two different call paths;
+- adds a child-kind variant to `ToolbarButton`, `FieldKind`, `SectionBody` or
+  `SidebarBody`, or a re-wrapped child-event variant to a host's event enum
+  (the `ToolbarEvent::Combo*` shape), instead of hosting the existing widget
+  through its `Primitive`/`Interactive` impl. Raising the pinned baseline in
+  `quadraui/tests/source_guards/container_variant_ratchet.rs` is the visible
+  half of this; the exemption line in the issue is what makes it acceptable
+  (D-040).
 
 **Reviewers: grep the diff for `fn draw_` / `fn *_layout` inside `impl Backend`
 or `trait Backend`, and for new files under the four backend directories.** A
@@ -215,6 +222,12 @@ Mechanics and shim patterns: `quadraui/docs/PRIMITIVE_RULES.md` rule 8.
   ask the user before pushing or merging.
 - Label issues blocked on another repo `blocked` and reference the prereq as
   `<owner>/<repo>#<N>`.
+- Label an issue `needs-design` when it touches `primitive.rs`,
+  `interactive.rs`, `popup.rs`, `frame_tree.rs` or anything under `layout/`.
+  It is not queued for dispatch until an entry in
+  `quadraui/docs/decisions/DECISIONS.md` covers the change it proposes
+  (D-040). A worker briefed on such an issue with no covering entry should say
+  so and stop rather than design the change in its diff.
 
 ## Quality Gate
 
