@@ -37,9 +37,17 @@ drag-to-split panes, trees, forms, modals, a command palette and dialogs.
 ## 2. Non-goals
 
 - **Not a general-purpose GUI framework** like GTK, Qt, Iced, Slint or
-  egui. quadraui is biased toward keyboard-driven productivity apps: IDEs,
-  database tools, devops consoles. Apps built around heavy custom drawing
-  (games, video editors, Figma) are out of scope.
+  egui — precisely: `quadraui::layout` resolves flex and grid box layout
+  only. It has no cross-widget baseline alignment (no shared text-baseline
+  row keeping independently-sized widgets' text aligned, the way a form
+  label and its control line up in a native toolkit) and no general
+  constraint-based layout solver (an Auto Layout/cassowary-style
+  `NSLayoutConstraint` relationship between arbitrary widgets). See D-040
+  for the container/variant limit this also implies, and the "Not a
+  general animation framework" non-goal below for the same kind of limit
+  on tweening. quadraui is biased toward keyboard-driven productivity
+  apps: IDEs, database tools, devops consoles. Apps built around heavy
+  custom drawing (games, video editors, Figma) are out of scope.
 - **Not a web-tech shim** like Tauri or Electron. No WebView, no
   HTML/CSS, no JavaScript runtime.
   **This rejects Electron's *implementation*, not its *capability bar*.**
