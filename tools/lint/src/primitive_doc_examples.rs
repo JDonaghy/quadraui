@@ -80,6 +80,7 @@ const PRIMITIVES: &[(&str, &str)] = &[
     ("command_center", "CommandCenter"),
     ("command_line", "CommandLine"),
     ("completions", "Completions"),
+    ("container", "Container"),
     ("context_menu", "ContextMenu"),
     ("data_table", "DataTable"),
     ("date_picker", "DatePicker"),
