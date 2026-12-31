@@ -89,6 +89,7 @@
     all(feature = "macos", target_os = "macos")
 ))]
 use crate::event::Rect;
+use crate::primitives::cell_grid::CellEditState;
 use crate::primitives::layout_metrics;
 use crate::types::{Decoration, Icon, Modifiers, SelectionMode, StyledText, WidgetId};
 use serde::{Deserialize, Serialize};
@@ -98,6 +99,14 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Column {
     pub title: String,
+    /// A second, muted part painted after `title` with a space between —
+    /// a column's type or unit ("id INTEGER", with "INTEGER" dimmed).
+    /// `None` paints `title` alone.
+    /// Measured alongside `title` for [`ColumnWidth::Content`]; when the
+    /// column is too narrow to show both in full, `detail` is truncated
+    /// before `title` ever is.
+    #[serde(default)]
+    pub detail: Option<String>,
     /// Sizing strategy for this column.
     #[serde(default)]
     pub width: ColumnWidth,
@@ -261,6 +270,7 @@ impl DataTableGlyphs {
 ///     id: WidgetId::new("table:results"),
 ///     columns: vec![Column {
 ///         title: "Name".to_string(),
+///         detail: None,
 ///         width: Default::default(),
 ///         align: Default::default(),
 ///     }],
@@ -284,6 +294,7 @@ impl DataTableGlyphs {
 ///     glyphs: None,
 ///     row_height: None,
 ///     cell_padding_x: None,
+///     editing: None,
 /// };
 ///
 /// let layout = table.layout(80.0, 10.0, 1.0, 1.0, 1.0, |_| ColumnMeasure::new(20.0));
@@ -430,11 +441,36 @@ pub struct DataTable {
     /// edge, the behavior before this field existed.
     #[serde(default)]
     pub cell_padding_x: Option<f32>,
+    /// Active inline edit of the keyboard column cursor's cell, if any —
+    /// F2 requests it ([`DataTableEvent::CellEditRequested`]), typing
+    /// edits it through [`DataTableEvent::CellEditChanged`], Enter/Tab
+    /// commit ([`DataTableEvent::CellEditCommitted`]), Escape cancels
+    /// ([`DataTableEvent::CellEditCancelled`]). Mirrors
+    /// [`crate::primitives::cell_grid::CellGrid::editing`]:
+    /// [`crate::interactive::Interactive::handle`] owns this state, a host
+    /// never sets it directly except to answer a `CellEditRequested` with a
+    /// fresh [`CellEditState`] seeded with that cell's current text, the
+    /// same request/seed dance `CellGrid`'s own `editing` follows. The
+    /// edited cell is `(selected_idx, col)`, `col` the keyboard's column
+    /// cursor at the time the edit started — see
+    /// [`DataTableEvent::ColumnFocused`]. Boxed so the common `None` case
+    /// keeps [`Self`] no bigger than before this field existed — unboxed,
+    /// `CellEditState`'s `String` and two `Option<usize>`s would make
+    /// `DataTable` the largest variant of
+    /// [`crate::primitives::multi_section_view::SectionBody`] by enough
+    /// to trip `clippy::large_enum_variant`.
+    #[serde(default)]
+    pub editing: Option<Box<CellEditState>>,
 }
 
 /// Events a `DataTable` emits back to the app.
+///
+/// `#[non_exhaustive]` so a future variant can land without breaking an
+/// external exhaustive `match` — see `CLAUDE.md`'s *Downstream consumers*
+/// section (same convention as [`CellGridEvent`][crate::CellGridEvent]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum DataTableEvent {
     /// User clicked a column header — app should toggle sort.
     HeaderClicked { col: usize },
@@ -518,6 +554,42 @@ pub enum DataTableEvent {
     /// rename session's letters) always sees it. Mirrors
     /// [`crate::TreeEvent::KeyPressed`].
     KeyPressed { key: String, modifiers: Modifiers },
+    /// F2 at the keyboard cursor `(row, col)` with no edit already active.
+    /// The host responds by setting [`DataTable::editing`] to a fresh
+    /// [`CellEditState`] seeded with that cell's current text — the same
+    /// request/seed dance [`crate::CellGridEvent::CellEditRequested`]
+    /// follows for F2 (unlike a mouse gesture that already knows the
+    /// clicked position, nothing here tells the host where in the text a
+    /// caret should land, so the host picks that too).
+    CellEditRequested { row: usize, col: usize },
+    /// An inline edit began at `(row, col)`, self-seeded with that cell's
+    /// own current text — a mouse gesture that already knows which cell
+    /// and needs no [`Self::CellEditRequested`] round trip, the way
+    /// [`crate::CellGrid`]'s own click-to-edit works. `edit` is what the
+    /// host sets [`DataTable::editing`] to.
+    CellEditStarted {
+        row: usize,
+        col: usize,
+        edit: CellEditState,
+    },
+    /// The in-progress edit's text buffer changed (insert/delete/select) —
+    /// `edit` is what the host sets [`DataTable::editing`] to.
+    CellEditChanged {
+        row: usize,
+        col: usize,
+        edit: CellEditState,
+    },
+    /// The user confirmed the in-progress edit — Enter or Tab. The host
+    /// hands `text` to its data for `(row, col)` and clears
+    /// [`DataTable::editing`].
+    CellEditCommitted {
+        row: usize,
+        col: usize,
+        text: String,
+    },
+    /// The user cancelled the in-progress edit (Escape) — the cell's value
+    /// is unchanged; the host clears [`DataTable::editing`].
+    CellEditCancelled { row: usize, col: usize },
 }
 
 impl DataTableEvent {
@@ -1295,6 +1367,7 @@ where
                     let cw = *avg_char_width_px.get_or_insert_with(|| {
                         let sample = Column {
                             title: layout_metrics::pixel::TAB_CELL_WIDTH_SAMPLE.to_string(),
+                            detail: None,
                             width: ColumnWidth::default(),
                             align: ColumnAlign::default(),
                         };
@@ -1347,6 +1420,7 @@ where
                     let text: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
                     let sample = Column {
                         title: text,
+                        detail: None,
                         width: ColumnWidth::default(),
                         align: ColumnAlign::default(),
                     };
@@ -1456,8 +1530,8 @@ pub(crate) mod paint_cells;
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
     use super::{
-        ColumnAlign, DataRow, DataTable, DataTableGlyphs, DataTableLayout, DataTablePaintState,
-        ResolvedColumn, SortDirection,
+        CellEditState, ColumnAlign, DataRow, DataTable, DataTableGlyphs, DataTableLayout,
+        DataTablePaintState, ResolvedColumn, SortDirection,
     };
     use crate::event::Rect;
     use crate::paint_surface::PaintSurface;
@@ -1483,6 +1557,50 @@ pub(crate) mod native_surface_paint {
         fn width_of(&self, text: &str) -> f32 {
             self.0.surface_measure_text(text).0
         }
+    }
+
+    /// Fit a header's bold `title` and optional muted `detail` into
+    /// `max_width`: `detail` shrinks (and, once empty, drops) before
+    /// `title` ever does. Returns the (possibly truncated) title with its
+    /// width, and — when something of `detail` still fits — its own
+    /// (possibly truncated) text, width and the space width reserved
+    /// between the two.
+    #[allow(clippy::type_complexity)]
+    fn fit_header_parts(
+        surface: &dyn PaintSurface,
+        title: &str,
+        detail: Option<&str>,
+        max_width: f32,
+    ) -> (String, f32, Option<(String, f32)>, f32) {
+        let (title_w, _) = surface.surface_measure_text_styled(title, true);
+        let fit_title_only = |surface: &dyn PaintSurface| -> (String, f32) {
+            if title_w <= max_width {
+                (title.to_string(), title_w)
+            } else {
+                crate::paint_surface::fit_text_prefix(surface, title, true, max_width)
+            }
+        };
+        let Some(detail) = detail else {
+            let (t, tw) = fit_title_only(surface);
+            return (t, tw, None, 0.0);
+        };
+        let (space_w, _) = surface.surface_measure_text_styled(" ", false);
+        let (detail_w, _) = surface.surface_measure_text_styled(detail, false);
+        if title_w + space_w + detail_w <= max_width {
+            return (
+                title.to_string(),
+                title_w,
+                Some((detail.to_string(), detail_w)),
+                space_w,
+            );
+        }
+        let budget = (max_width - title_w - space_w).max(0.0);
+        let (d, dw) = crate::paint_surface::fit_text_prefix(surface, detail, false, budget);
+        if !d.is_empty() {
+            return (title.to_string(), title_w, Some((d, dw)), space_w);
+        }
+        let (t, tw) = fit_title_only(surface);
+        (t, tw, None, 0.0)
     }
 
     fn align_text_x(col_x: f32, col_w: f32, text_w: f32, align: ColumnAlign) -> f32 {
@@ -1524,6 +1642,20 @@ pub(crate) mod native_surface_paint {
             let pad = self.table.padding_x();
             let width = (cell.width - 2.0 * pad).max(0.0);
             Rect::new(cell.x + pad, cell.y, width, cell.height)
+        }
+
+        /// Narrows an already-resolved column rect — [`Self::column_rect`]
+        /// or a `cell_hook`'s own narrower sub-rect — to exclude the 1px
+        /// separator rule on the right edge of every column but the last.
+        /// The rect a uniform cell-span `bg` fills: padding included,
+        /// separator excluded, matching the TUI cell painter's rule.
+        pub(crate) fn exclude_separator(&self, col_idx: usize, rect: Rect) -> Rect {
+            let last = self.layout.columns.len().saturating_sub(1);
+            if col_idx >= last {
+                rect
+            } else {
+                Rect::new(rect.x, rect.y, (rect.width - 1.0).max(0.0), rect.height)
+            }
         }
 
         /// A half-pixel-inset 1-unit divider rule on the right edge of
@@ -1596,16 +1728,16 @@ pub(crate) mod native_surface_paint {
             let cell = ctx.content_rect(rc, rect.y, header_height);
 
             surface.surface_push_clip(cell);
-            let (raw_tw, _) = surface.surface_measure_text_styled(&title, true);
             // An overflowing column header is ellipsis-truncated via the
-            // shared `fit_text_prefix` rather than clipped mid-glyph.
-            let (title, tw) = if raw_tw <= cell.width {
-                (title, raw_tw)
-            } else {
-                crate::paint_surface::fit_text_prefix(surface, &title, true, cell.width)
-            };
+            // shared `fit_text_prefix` rather than clipped mid-glyph;
+            // `detail` is truncated (and, once empty, dropped) before
+            // `title` ever is.
+            let detail = col.detail.as_deref().map(|d| style.text_transform.apply(d));
+            let (title, tw, detail, space_w) =
+                fit_header_parts(surface, &title, detail.as_deref(), cell.width);
+            let total_w = tw + detail.as_ref().map_or(0.0, |(_, dw)| space_w + dw);
             let (_, th) = surface.surface_measure_text_styled(&title, true);
-            let text_x = align_text_x(cell.x, cell.width, tw, col.align);
+            let text_x = align_text_x(cell.x, cell.width, total_w, col.align);
             // Centred within `header_height`, which on a pixel backend is
             // sized off `Style::row_height` and so can be much taller
             // than the title's own measured height.
@@ -1619,6 +1751,14 @@ pub(crate) mod native_surface_paint {
                 false,
                 1.0,
             );
+            if let Some((detail, dw)) = detail {
+                let detail_x = text_x + tw + space_w;
+                surface.surface_draw_text_run(
+                    Rect::new(detail_x, text_y, dw.max(1.0), th.max(1.0)),
+                    &detail,
+                    theme.muted_fg,
+                );
+            }
             surface.surface_pop_clip();
         }
 
@@ -1629,14 +1769,23 @@ pub(crate) mod native_surface_paint {
     /// per-span coloured — [`paint_row`]'s `cell_hook` stands in for.
     /// Clips to `cell_rect`, so an overflowing cell never bleeds into
     /// its neighbour.
+    ///
+    /// `fill_rect` is the cell's whole unclipped rect (padding included,
+    /// separator excluded) a uniform span `bg` fills before any text
+    /// paints over it. A `highlighted` (selected or hovered) row keeps
+    /// its own row `bg` instead — the same precedence the TUI cell
+    /// painter applies.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_cell(
         surface: &mut dyn PaintSurface,
         theme: &Theme,
         style: &Style,
         cell: Option<&StyledText>,
+        fill_rect: Rect,
         cell_rect: Rect,
         align: ColumnAlign,
         is_muted: bool,
+        highlighted: bool,
     ) {
         let Some(styled) = cell.filter(|c| !c.spans.is_empty()) else {
             return;
@@ -1650,6 +1799,17 @@ pub(crate) mod native_surface_paint {
         // a `StyledText` rather than a plain `String`.
         let styled = style.text_transform.apply_to_styled_text(styled);
         let styled = &*styled;
+
+        // A cell whose spans all share one `bg` tints its whole rect;
+        // mixed `bg`s tint only their own glyphs below.
+        let uniform_bg = (!highlighted)
+            .then(|| styled.spans.first().and_then(|s| s.bg))
+            .flatten()
+            .filter(|bg| styled.spans.iter().all(|s| s.bg == Some(*bg)));
+        if let Some(bg) = uniform_bg {
+            surface.surface_fill_rect(fill_rect, bg);
+        }
+
         let (col_x, col_w) = (cell_rect.x, cell_rect.width);
         surface.surface_push_clip(cell_rect);
 
@@ -1698,6 +1858,14 @@ pub(crate) mod native_surface_paint {
                 };
                 if paint_w <= 0.0 {
                     break;
+                }
+                // A mixed cell (no single `bg` shared by every span,
+                // handled above) still tints each span's own run.
+                if let Some(bg) = span.bg.filter(|_| !highlighted && uniform_bg.is_none()) {
+                    surface.surface_fill_rect(
+                        Rect::new(run_x, cell_rect.y, paint_w.max(1.0), cell_rect.height),
+                        bg,
+                    );
                 }
                 surface.surface_draw_text_run(
                     Rect::new(run_x, text_y, paint_w.max(1.0), sh.max(1.0)),
@@ -1779,9 +1947,11 @@ pub(crate) mod native_surface_paint {
                 theme,
                 ctx.style,
                 row.cells.get(col_idx),
+                ctx.exclude_separator(col_idx, cell_rect),
                 ctx.content_rect(rc, row_y, line_height),
                 align,
                 is_muted,
+                is_selected || is_hovered,
             );
         }
 
@@ -1925,6 +2095,72 @@ pub(crate) mod native_surface_paint {
             layout,
             |surface, ctx, row_y, idx, hovered, striped| {
                 paint_row(surface, ctx, row_y, idx, hovered, striped, None)
+            },
+        )
+    }
+
+    /// [`paint_laid_out`], with `editing`'s `(row, col)` cell painting its
+    /// edit buffer and caret — through
+    /// [`crate::primitives::cell_grid::native_surface_paint::paint_edit_cell`],
+    /// the same pixel overlay [`crate::CellGrid::editing`] paints over its
+    /// own cursor cell — in place of its plain text. Every other row and
+    /// column paints exactly as [`paint_laid_out`] would. The TUI twin of
+    /// this is [`super::paint_cells::draw_data_table_inner_editing`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_laid_out_editing(
+        table: &DataTable,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        style: &Style,
+        rect: Rect,
+        line_height: f32,
+        state: &DataTablePaintState,
+        nerd_fonts_enabled: bool,
+        layout: DataTableLayout,
+        editing: (usize, usize, &CellEditState),
+    ) -> DataTableLayout {
+        let (edit_row, edit_col, edit) = editing;
+        let line_height = table.effective_row_height(line_height);
+        paint_with_layout(
+            table,
+            surface,
+            theme,
+            style,
+            rect,
+            line_height,
+            state,
+            None,
+            nerd_fonts_enabled,
+            layout,
+            |surface, ctx, row_y, idx, hovered, striped| {
+                if idx != edit_row {
+                    paint_row(surface, ctx, row_y, idx, hovered, striped, None);
+                    return;
+                }
+                let mut hook =
+                    |surface: &mut dyn PaintSurface, col_idx: usize, _rect: Rect| -> bool {
+                        if col_idx != edit_col {
+                            return false;
+                        }
+                        let Some(rc) = ctx.layout.columns.get(col_idx) else {
+                            return false;
+                        };
+                        let content_rect = ctx.content_rect(rc, row_y, ctx.line_height);
+                        crate::primitives::cell_grid::native_surface_paint::paint_edit_cell(
+                            surface,
+                            content_rect,
+                            &edit.text,
+                            edit.placeholder.as_deref().unwrap_or(""),
+                            edit.cursor,
+                            edit.selection_anchor,
+                            theme.foreground,
+                            theme.muted_fg,
+                            theme.selection_bg,
+                            theme.accent_fg,
+                        );
+                        true
+                    };
+                paint_row(surface, ctx, row_y, idx, hovered, striped, Some(&mut hook));
             },
         )
     }
@@ -2178,11 +2414,13 @@ pub(crate) mod native_surface_paint {
                 id: WidgetId::new("dt"),
                 columns: vec![
                     Column {
+                        detail: None,
                         title: "Name".into(),
                         width: ColumnWidth::Flex(2.0),
                         align: ColumnAlign::Left,
                     },
                     Column {
+                        detail: None,
                         title: "Value".into(),
                         width: ColumnWidth::Flex(1.0),
                         align: ColumnAlign::Right,
@@ -2214,6 +2452,7 @@ pub(crate) mod native_surface_paint {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             }
         }
 
@@ -2753,6 +2992,96 @@ pub(crate) mod native_surface_paint {
             assert_eq!(layout.h_scroll, 5.0);
         }
 
+        /// A cell whose spans all share one `bg` fills its own column's
+        /// rect (padding included, separator excluded) with that colour
+        /// before any text paints over it; a mixed-`bg` cell only tints
+        /// each span's own glyphs; a selected row keeps its own
+        /// selection colour instead of either.
+        #[test]
+        fn pixel_uniform_span_bg_fills_cell_mixed_tints_glyphs_selection_wins() {
+            let tint = Color::rgb(20, 180, 20);
+            let span_a_bg = Color::rgb(220, 40, 40);
+            let mut table = two_col_table();
+            // Row 0 (selected): a uniform tint that the selection colour
+            // must win over.
+            for cell in &mut table.rows[0].cells {
+                for span in &mut cell.spans {
+                    span.bg = Some(tint);
+                }
+            }
+            // Row 1 (unselected): column 0 mixed (only its first span
+            // tinted), column 1 uniformly tinted.
+            table.rows[1].cells[0] = StyledText {
+                spans: vec![
+                    StyledSpan {
+                        bg: Some(span_a_bg),
+                        ..StyledSpan::plain("ab")
+                    },
+                    StyledSpan::plain("cd"),
+                ],
+            };
+            for span in &mut table.rows[1].cells[1].spans {
+                span.bg = Some(tint);
+            }
+            table.selected_idx = Some(0);
+
+            let theme = Theme::default();
+            let mut surface = RecordingSurface::default();
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            let layout = paint_with_state(
+                &table,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                rect,
+                16.0,
+                &hover(None),
+                None,
+                false,
+            );
+
+            // Row 0 is selected: the selection tint (already asserted via
+            // `fills_alpha` above) wins, so no opaque `tint` fill for its
+            // own cells reaches `surface.fills` at its row's y.
+            let row0_y = rect.y + layout.header_height;
+            assert!(
+                !surface
+                    .fills
+                    .iter()
+                    .any(|(r, c)| *c == tint && (r.y - row0_y).abs() < 0.5),
+                "a selected row's cell bg must not win over the selection colour"
+            );
+
+            // Row 1, column 1 is uniformly tinted (unselected): the whole
+            // column rect, minus the separator, gets the tint fill.
+            let row1_y = rect.y + layout.header_height + 16.0;
+            let col1_x = rect.x + layout.columns[1].x;
+            assert!(
+                surface.fills.iter().any(|(r, c)| *c == tint
+                    && (r.y - row1_y).abs() < 0.5
+                    && (r.x - col1_x).abs() < 0.5
+                    && (r.width - layout.columns[1].width).abs() < 0.5),
+                "row 1's uniformly tinted column must fill its own whole rect: {:?}",
+                surface.fills
+            );
+
+            // Row 1, column 0 is a mixed cell: no whole-column fill, but
+            // its first span still carries its own `bg` behind its own
+            // run.
+            assert!(
+                !surface
+                    .fills
+                    .iter()
+                    .any(|(r, c)| *c == span_a_bg && r.width > 20.0),
+                "a mixed cell must not get a whole-column fill: {:?}",
+                surface.fills
+            );
+            assert!(
+                surface.fills.iter().any(|(_, c)| *c == span_a_bg),
+                "the mixed cell's own-bg span must still tint its own run"
+            );
+        }
+
         /// [`paint_row`]'s `cell_hook` is tried for every column before the
         /// default [`paint_cell`] text painter: declining (`false`) for a
         /// column falls through to the default, so a consumer (e.g.
@@ -2872,6 +3201,14 @@ pub struct DataTablePrimitiveLayout {
     pub vscrollbar: Option<crate::primitives::scrollbar::Scrollbar>,
     /// [`Self::vscrollbar`]'s own resolved layout.
     pub vscrollbar_layout: Option<crate::primitives::scrollbar::ScrollbarLayout>,
+    /// [`crate::primitive::LayoutCtx::char_width`] at the time
+    /// [`Primitive::layout`](crate::primitive::Primitive::layout) was
+    /// called — one logical unit per character on TUI's cell grid, a real
+    /// measured glyph advance on a pixel backend. A double-click that
+    /// self-seeds [`DataTableEvent::CellEditStarted`] converts its click
+    /// `x` into a caret byte offset through this, the same way
+    /// [`crate::CellGrid`]'s own `char_width` does for its click-to-edit.
+    pub char_width: f32,
 }
 
 #[cfg(any(
@@ -3077,6 +3414,7 @@ impl DataTable {
                 window: None,
                 vscrollbar: None,
                 vscrollbar_layout: None,
+                char_width: ctx.char_width,
             };
         }
         // `self.row_height`, when set, wins over the backend's own chrome
@@ -3116,6 +3454,7 @@ impl DataTable {
             window: None,
             vscrollbar: None,
             vscrollbar_layout: None,
+            char_width: ctx.char_width,
         }
     }
 
@@ -3294,17 +3633,42 @@ impl crate::primitive::Primitive for DataTable {
         {
             let live = self.live(env.widget_state_as::<DataTableState>());
             let (painted, state) = Self::paint_target(&live, layout, env);
-            native_surface_paint::paint_laid_out(
-                painted,
-                surface,
-                env.theme(),
-                env.style(),
-                layout.area,
-                layout.line_height,
-                &state,
-                layout.nerd_fonts_enabled,
-                layout.layout.clone(),
-            );
+            // `painted.editing` is `self.editing` unchanged (`paint_target`'s
+            // windowed band rebases `selected_idx` but spreads every other
+            // field via `..self.clone()`), and `painted.selected_idx` is
+            // already live- and band-resolved, so the edit target's row
+            // needs no further lookup through `DataTableState` the way
+            // `col` does — the same resolution `paint_cells` applies.
+            let editing = self.editing.as_deref().and_then(|edit| {
+                let row = painted.selected_idx?;
+                let col = env.widget_state_as::<DataTableState>()?.cursor_col?;
+                Some((row, col, edit))
+            });
+            match editing {
+                Some(editing) => native_surface_paint::paint_laid_out_editing(
+                    painted,
+                    surface,
+                    env.theme(),
+                    env.style(),
+                    layout.area,
+                    layout.line_height,
+                    &state,
+                    layout.nerd_fonts_enabled,
+                    layout.layout.clone(),
+                    editing,
+                ),
+                None => native_surface_paint::paint_laid_out(
+                    painted,
+                    surface,
+                    env.theme(),
+                    env.style(),
+                    layout.area,
+                    layout.line_height,
+                    &state,
+                    layout.nerd_fonts_enabled,
+                    layout.layout.clone(),
+                ),
+            };
             if let (Some(sb), Some(sb_layout)) = (&layout.vscrollbar, &layout.vscrollbar_layout) {
                 crate::primitive::Primitive::paint(sb, sb_layout, surface, env);
             }
@@ -3333,16 +3697,38 @@ impl crate::primitive::Primitive for DataTable {
         let live = self.live(env.widget_state_as::<DataTableState>());
         let (painted, state) = Self::paint_target(&live, layout, env);
         let area = crate::tui::backend::q_rect_to_ratatui(layout.area);
-        paint_cells::draw_data_table_inner(
-            cells,
-            area,
-            painted,
-            env.theme(),
-            env.style(),
-            &state,
-            None,
-            layout.nerd_fonts_enabled,
-        );
+        // `painted.editing` is `self.editing` unchanged (`paint_target`'s
+        // windowed band rebases `selected_idx` but spreads every other
+        // field via `..self.clone()`), and `painted.selected_idx` is
+        // already live- and band-resolved, so the edit target's row needs
+        // no further lookup through `DataTableState` the way `col` does.
+        let editing = self.editing.as_deref().and_then(|edit| {
+            let row = painted.selected_idx?;
+            let col = env.widget_state_as::<DataTableState>()?.cursor_col?;
+            Some((row, col, edit))
+        });
+        match editing {
+            Some(editing) => paint_cells::draw_data_table_inner_editing(
+                cells,
+                area,
+                painted,
+                env.theme(),
+                env.style(),
+                &state,
+                layout.nerd_fonts_enabled,
+                editing,
+            ),
+            None => paint_cells::draw_data_table_inner(
+                cells,
+                area,
+                painted,
+                env.theme(),
+                env.style(),
+                &state,
+                None,
+                layout.nerd_fonts_enabled,
+            ),
+        };
         if let (Some(sb), Some(sb_layout)) = (&layout.vscrollbar, &layout.vscrollbar_layout) {
             crate::primitive::Primitive::paint_cells(sb, sb_layout, cells, env);
         }
@@ -3582,6 +3968,10 @@ impl DataTable {
         use crate::interactive::WidgetAction;
         use crate::Handled;
 
+        if let Some(edit) = self.editing.clone() {
+            return self.handle_key_editing(state, &edit, event, cx);
+        }
+
         let mods = event.modifiers;
         let no_accel = !(mods.ctrl || mods.alt || mods.cmd);
         if let Some(nav) = NavKey::from_key(event) {
@@ -3632,6 +4022,11 @@ impl DataTable {
                 }
                 _ => Handled::Ignored,
             },
+            // Enter already means "activate this row" (above), the mouse's
+            // double-click equivalent, so F2 is the dedicated "edit this
+            // cell" key here — the same key `CellGrid::request_edit` binds
+            // it to.
+            Key::Named(NamedKey::F(2)) => self.request_edit(state),
             // Typeahead matches the loaded rows only, which a windowed
             // table's absolute cursor does not index. Reported via
             // `KeyPressed` too, alongside whatever the jump itself
@@ -3678,11 +4073,264 @@ impl DataTable {
         }
     }
 
+    /// F2 with no active edit: only reports the request, the same
+    /// request/seed split F2 follows on [`crate::CellGrid`] — see
+    /// [`DataTableEvent::CellEditRequested`]'s own doc. Ignored with no
+    /// row selected or no column cursor yet (Left/Right, or a row press,
+    /// must have run first).
+    fn request_edit(&self, state: &DataTableState) -> crate::Handled<DataTableEvent> {
+        let (Some(row), Some(col)) = (self.current_idx(state), state.cursor_col) else {
+            return crate::Handled::Ignored;
+        };
+        if row >= self.row_count() || col >= self.columns.len() {
+            return crate::Handled::Ignored;
+        }
+        crate::Handled::Event(DataTableEvent::CellEditRequested { row, col })
+    }
+
+    /// The plain text of the loaded cell at absolute `(row, col)` —
+    /// flattening every [`StyledText`] span the same way
+    /// [`Self::handle_key`]'s typeahead jump already does for column 0.
+    /// `row` is rebased onto [`Self::rows`]' own loaded slice through
+    /// [`crate::behaviour::row_window::ItemsWindow::loaded_index`] when
+    /// [`Self::items_window`] is set; `""` when `row`/`col` isn't loaded
+    /// there — a double-click can only land on a painted, therefore
+    /// loaded, cell, so this is a defensive default, not a path real
+    /// input reaches.
+    fn cell_text_at(&self, row: usize, col: usize) -> String {
+        let local = match self.items_window {
+            Some(window) => window.loaded_index(self.rows.len(), row),
+            None => Some(row),
+        };
+        local
+            .and_then(|r| self.rows.get(r))
+            .and_then(|r| r.cells.get(col))
+            .map(|styled| styled.spans.iter().map(|s| s.text.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The x inset, in layout units, between a column's edge and its
+    /// painted text for a table whose [`Self::padding_x`] is `pad_x`:
+    /// whole cells (`pad_x` rounded, as
+    /// `paint_cells::padded_usable` insets) on a cell grid
+    /// (`char_width <= 1.0`), `pad_x` itself on a pixel backend, as
+    /// `TablePaintCtx::content_rect` insets.
+    fn click_pad(pad_x: f32, char_width: f32) -> f32 {
+        if char_width <= 1.0 {
+            pad_x.round()
+        } else {
+            pad_x
+        }
+    }
+
+    /// The byte offset into `text` under viewport-space `x` within
+    /// resolved column `col` — the double-click counterpart to
+    /// [`crate::CellGrid`]'s own click-to-edit caret placement, using
+    /// [`DataTableLayout::content_x`] and
+    /// [`DataTablePrimitiveLayout::char_width`] the same way
+    /// `CellGrid::text_click_offset` uses its own `char_width`. Subtracts
+    /// the cell's text inset ([`Self::click_pad`]) before dividing, so the
+    /// caret lands under the glyph the pointer is on. `text.len()` when
+    /// `col` has no resolved column (defensive only — the caller already
+    /// resolved `col` from the same layout via
+    /// [`DataTableLayout::column_hit`]).
+    fn click_offset(
+        &self,
+        layout: &DataTablePrimitiveLayout,
+        col: usize,
+        x: f32,
+        text: &str,
+    ) -> usize {
+        let Some(rc) = layout.layout.columns.get(col) else {
+            return text.len();
+        };
+        let cx = layout.layout.content_x(x);
+        let pad = Self::click_pad(self.padding_x(), layout.char_width);
+        let chars = ((cx - rc.x - pad) / layout.char_width.max(f32::EPSILON))
+            .floor()
+            .max(0.0) as usize;
+        crate::behaviour::text_edit::col_to_byte(text, chars)
+    }
+
+    /// Double-click on row `row` at viewport-space `x`, column `col` (from
+    /// [`DataTableLayout::column_hit`]): self-seeds
+    /// [`DataTableEvent::CellEditStarted`] with that cell's own current
+    /// text and the caret where the click landed — the mouse already
+    /// knows both, so there's no [`DataTableEvent::CellEditRequested`]
+    /// round trip, the way [`crate::CellGrid`]'s own double-click starts
+    /// an edit regardless of its `edit_on_click` flag. Emitted alongside
+    /// the caller's own [`DataTableEvent::RowDoubleClicked`] — the two
+    /// are independent, not alternatives, the same way
+    /// [`Self::handle_row_press`] emits `ColumnFocused` alongside its own
+    /// row event. A no-op when the
+    /// double-click landed outside every column (`col: None`) or outside
+    /// the row range.
+    ///
+    /// Latches `state.cursor`/`state.selected` to `row` first, the same
+    /// book-keeping [`Self::handle_row_press`]'s left-button branch
+    /// already did for the single press
+    /// [`crate::dispatch::DoubleClickDetector`] folded this double-click
+    /// out of — so [`Self::current_idx`] resolves `row` for the Enter/Tab
+    /// commit and Escape cancel that follow, even when a caller (a test
+    /// driver that synthesises the fold directly) never ran that first
+    /// press at all.
+    fn start_click_edit(
+        &self,
+        state: &mut DataTableState,
+        row: usize,
+        col: Option<usize>,
+        x: f32,
+        layout: &DataTablePrimitiveLayout,
+        cx: &mut crate::interactive::EventCx,
+    ) {
+        use crate::interactive::WidgetAction;
+        let Some(col) = col else {
+            return;
+        };
+        if row >= self.row_count() || col >= self.columns.len() {
+            return;
+        }
+        state.cursor = Some(row);
+        state.selected.set(&self.selected_idx, Some(row));
+        let text = self.cell_text_at(row, col);
+        let cursor = self.click_offset(layout, col, x, &text);
+        cx.emit(
+            DataTableEvent::CellEditStarted {
+                row,
+                col,
+                edit: CellEditState {
+                    text,
+                    cursor,
+                    selection_anchor: None,
+                    placeholder: None,
+                },
+            }
+            .into_ui_event(self.id),
+        );
+    }
+
+    /// Dispatch one key while [`Self::editing`] is active, targeting the
+    /// cell at `(`[`Self::current_idx`]`, `[`DataTableState::cursor_col`]`)`
+    /// — Escape cancels, Enter/Tab commit, everything else edits
+    /// `edit`'s buffer through [`Self::edit_changed`]. Ignored (rather than
+    /// a panic) when either half of that pair is missing — a host that
+    /// sets [`Self::editing`] without first answering a
+    /// [`DataTableEvent::CellEditRequested`] gets no crash, just no-ops.
+    fn handle_key_editing(
+        &self,
+        state: &mut DataTableState,
+        edit: &CellEditState,
+        event: &crate::interactive::KeyEvent,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<DataTableEvent> {
+        use crate::event::{Key, NamedKey};
+        use crate::Handled;
+
+        let (Some(row), Some(col)) = (self.current_idx(state), state.cursor_col) else {
+            return Handled::Ignored;
+        };
+        match &event.key {
+            Key::Named(NamedKey::Escape) => {
+                Handled::Event(DataTableEvent::CellEditCancelled { row, col })
+            }
+            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Tab) => {
+                Handled::Event(DataTableEvent::CellEditCommitted {
+                    row,
+                    col,
+                    text: edit.text.clone(),
+                })
+            }
+            _ => self.edit_changed(edit, event, row, col, cx),
+        }
+    }
+
+    /// Route one editing key — a key [`Self::handle_key_editing`] did not
+    /// claim itself — to `edit`'s buffer through the shared flat-value
+    /// editing handler ([`crate::behaviour::text_edit::handle_flat_edit_event`],
+    /// the one [`crate::CellGrid`], [`crate::TextField`] and `Form`'s text
+    /// row use), reporting a changed buffer, caret or selection as
+    /// [`DataTableEvent::CellEditChanged`]. No pointer support: a pointer
+    /// gesture is inert while an edit is already open ([`Self::handle`]'s
+    /// own doc), and [`Self::start_click_edit`]'s own caret placement
+    /// runs before this session starts, not from inside it — so
+    /// `offset_at` always answers `None`.
+    fn edit_changed(
+        &self,
+        edit: &CellEditState,
+        event: &crate::interactive::KeyEvent,
+        row: usize,
+        col: usize,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<DataTableEvent> {
+        use crate::behaviour::text_edit::{handle_flat_edit_event, FlatEditOutcome, FlatEditState};
+        use crate::interactive::RoutedEvent;
+        use crate::Handled;
+
+        let cursor = edit.cursor.min(edit.text.len());
+        let mut flat = FlatEditState {
+            cursor: Some(cursor),
+            anchor: edit.selection_anchor,
+            ..Default::default()
+        };
+        let before = flat.clone();
+        let routed = RoutedEvent::Key(event.clone());
+        let outcome = handle_flat_edit_event(
+            &edit.text,
+            Some(edit.cursor),
+            edit.selection_anchor,
+            &mut flat,
+            &routed,
+            &|_point| None,
+            cx,
+        );
+        let text = match outcome {
+            FlatEditOutcome::Changed(text) => text,
+            FlatEditOutcome::Consumed if flat != before => edit.text.clone(),
+            FlatEditOutcome::Consumed => return Handled::Consumed,
+            FlatEditOutcome::Ignored => return Handled::Ignored,
+        };
+        Handled::Event(DataTableEvent::CellEditChanged {
+            row,
+            col,
+            edit: CellEditState {
+                text,
+                cursor: flat.cursor.unwrap_or(0),
+                selection_anchor: flat.anchor,
+                placeholder: edit.placeholder.clone(),
+            },
+        })
+    }
+
+    /// Move the keyboard's column cursor to `col` and report it via
+    /// [`DataTableEvent::ColumnFocused`] before the caller's own row event
+    /// — the same trail Left/Right already leaves — so a pointer press on
+    /// a cell is resolved from the same [`DataTableLayout`] paint uses,
+    /// and an app already listening for the focused column (to drive a
+    /// per-cell action) hears it without the row event itself carrying
+    /// `col`. A no-op when the press landed outside every column
+    /// ([`DataTableLayout::column_hit`] returned `None`) or already
+    /// matches the live cursor.
+    fn focus_column(
+        &self,
+        state: &mut DataTableState,
+        col: Option<usize>,
+        cx: &mut crate::interactive::EventCx,
+    ) {
+        use crate::interactive::WidgetAction;
+        if let Some(col) = col {
+            if state.cursor_col != Some(col) {
+                state.cursor_col = Some(col);
+                cx.emit(DataTableEvent::ColumnFocused { col }.into_ui_event(self.id));
+            }
+        }
+    }
+
     /// A press of `button` on body row `idx`, resolved by
     /// [`crate::SelectionCore::press`]: a left press selects (or, in
     /// [`SelectionMode::Multi`], grows the set with Ctrl/Cmd or Shift), a
     /// right press asks for the context menu, any other button reports
     /// [`DataTableEvent::RowClicked`].
+    #[allow(clippy::too_many_arguments)]
     fn handle_row_press(
         &self,
         state: &mut DataTableState,
@@ -3691,6 +4339,7 @@ impl DataTable {
         button: crate::event::MouseButton,
         mods: Modifiers,
         position: crate::event::Point,
+        cx: &mut crate::interactive::EventCx,
     ) -> crate::Handled<DataTableEvent> {
         let current = self.current_idx(state);
         state.selection.sync_painted(&self.selected_indices);
@@ -3701,6 +4350,7 @@ impl DataTable {
             state.cursor = Some(idx);
             state.selected.set(&self.selected_idx, Some(idx));
         }
+        self.focus_column(state, col, cx);
         crate::Handled::Event(DataTableEvent::from_row_press(
             press, idx, col, mods, position,
         ))
@@ -3864,6 +4514,26 @@ impl crate::interactive::Interactive for DataTable {
         use crate::interactive::{PointerKind, RoutedEvent};
         use crate::Handled;
 
+        // An in-progress edit is anchored to `self.current_idx`/
+        // `state.cursor_col` (see `Self::handle_key_editing`'s own doc) —
+        // a pointer gesture that moved either one out from under it
+        // without first committing or cancelling would leave the painted
+        // editor and the edit buffer describing different cells. Unlike
+        // `CellGrid`, this edit session has no pointer-based caret
+        // placement of its own (`Self::edit_changed`'s doc), so every
+        // pointer/wheel/assistive-action gesture is simply inert while
+        // editing; only the key that reaches `Self::handle_key_editing`
+        // through `Self::handle_key` below can move, commit or cancel it.
+        if self.editing.is_some() {
+            return match event {
+                RoutedEvent::Key(key_event) => self.handle_key(state, key_event, layout, cx),
+                RoutedEvent::Pointer { .. }
+                | RoutedEvent::Wheel { .. }
+                | RoutedEvent::Action(_) => Handled::Consumed,
+                _ => Handled::Ignored,
+            };
+        }
+
         let total = layout.total_rows;
         let hit = |local: &crate::event::Point| {
             layout
@@ -3904,6 +4574,7 @@ impl crate::interactive::Interactive for DataTable {
                         MouseButton::Left,
                         *mods,
                         abs(local),
+                        cx,
                     ),
                     DataTableHit::Footer | DataTableHit::Empty => Handled::Consumed,
                 }
@@ -3914,6 +4585,19 @@ impl crate::interactive::Interactive for DataTable {
                 ..
             } => match hit(local) {
                 DataTableHit::Row { idx } => {
+                    // The single press `DoubleClickDetector` folds this
+                    // `DoubleClick` out of already requested focus through
+                    // this same table's `Down(Left)` arm above — a no-op
+                    // here in that case. A caller that synthesises
+                    // `DoubleClick` directly with no preceding press (a
+                    // test driver, a backend with no detector of its own)
+                    // still needs it: without focus, the Enter/Tab/Escape
+                    // that follow `start_click_edit`'s own seeded edit
+                    // below never reach this widget's `handle` at all.
+                    cx.request_focus(None);
+                    let col = layout.layout.column_hit(local.x);
+                    self.focus_column(state, col, cx);
+                    self.start_click_edit(state, idx, col, local.x, layout, cx);
                     Handled::Event(DataTableEvent::RowDoubleClicked { idx })
                 }
                 _ => Handled::Ignored,
@@ -3931,6 +4615,7 @@ impl crate::interactive::Interactive for DataTable {
                     *button,
                     *mods,
                     abs(local),
+                    cx,
                 ),
                 DataTableHit::Header { col } if *button == MouseButton::Right => {
                     Handled::Event(DataTableEvent::HeaderContextMenuRequested {
@@ -4071,6 +4756,29 @@ mod tests {
         assert!(!Interactive::settle(&table, &mut state, &layout));
     }
 
+    /// On a pixel layout (`char_width` 8) a `cell_padding_x` of 8 insets
+    /// text by 8 layout units, as `TablePaintCtx::content_rect` paints
+    /// it, so a click three glyphs past the text start lands at caret 3.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[test]
+    fn click_offset_subtracts_pixel_padding_in_layout_units() {
+        use crate::primitive::{LayoutCtx, Primitive};
+        let mut table = make_table(1, 3);
+        table.cell_padding_x = Some(8.0);
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let layout = Primitive::layout(&table, &ctx, Rect::new(0.0, 0.0, 400.0, 100.0));
+        let col_x = layout.layout.columns[0].x + layout.layout.inset_x;
+        let text = "abcdefgh";
+        let x = col_x + 8.0 + 3.0 * 8.0 + 1.0;
+        assert_eq!(table.click_offset(&layout, 0, x, text), 3);
+        assert_eq!(table.click_offset(&layout, 0, col_x + 2.0, text), 0);
+    }
+
     /// `row_height` overrides the pixel-backend row/header pitch — the
     /// header height scales with it (`* 1.2`, the same ratio the
     /// unscaled default uses) — and has no effect at all on a cell-grid
@@ -4155,6 +4863,7 @@ mod tests {
     fn make_table(ncols: usize, nrows: usize) -> DataTable {
         let columns: Vec<Column> = (0..ncols)
             .map(|i| Column {
+                detail: None,
                 title: format!("Col{i}"),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,
@@ -4190,6 +4899,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -4392,6 +5102,38 @@ mod tests {
         });
         assert!(
             (layout.columns[0].width - "A Fairly Long Header".len() as f32).abs() < 0.01,
+            "{:?}",
+            layout.columns[0]
+        );
+    }
+
+    /// A `Content` column with a header `detail` resolves to the width
+    /// of `title` + a space + `detail` — the same combined text
+    /// `native_surface_paint::paint_header`/`paint_cells::draw_header`
+    /// paint — not `title` alone. Mirrors the measurer every real
+    /// backend supplies (`layout_metrics::header_width`,
+    /// `paint_cells::header_cell_width`): a char-counting one applied to
+    /// `title` and, when present, `detail`.
+    #[test]
+    fn content_column_with_detail_measures_title_plus_space_plus_detail() {
+        let mut table = make_table(2, 0);
+        table.columns[0].title = "id".to_string();
+        table.columns[0].detail = Some("INTEGER".to_string());
+        table.columns[0].width = ColumnWidth::Content {
+            min: 0.0,
+            max: 100.0,
+        };
+        let measure = |col: &Column| {
+            let title_w = col.title.chars().count() as f32;
+            ColumnMeasure::new(match &col.detail {
+                Some(detail) => title_w + 1.0 + detail.chars().count() as f32,
+                None => title_w,
+            })
+        };
+        let layout = table.layout(200.0, 20.0, 1.0, 1.0, 0.0, measure);
+        // "id" (2) + " " (1) + "INTEGER" (7) == 10.
+        assert!(
+            (layout.columns[0].width - 10.0).abs() < 0.01,
             "{:?}",
             layout.columns[0]
         );
@@ -5705,11 +6447,13 @@ mod primitive_parity_tests {
             id: WidgetId::new("pods"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".to_string(),
                     width: ColumnWidth::Flex(2.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Age".to_string(),
                     width: ColumnWidth::FixedCells(5.0),
                     align: ColumnAlign::Right,
@@ -5740,6 +6484,7 @@ mod primitive_parity_tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 

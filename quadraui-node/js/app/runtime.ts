@@ -48,6 +48,7 @@ import type {
   QuiShellControl,
 } from "../index";
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
+import type { Anchor, Color, ShellConfigDescriptor } from "../wire";
 
 import { _setCurrentMenuViews } from "./nodes";
 import * as hr from "./hotReload";
@@ -154,7 +155,7 @@ export interface NativeShellControl {
  * needs one and none has been registered yet.
  */
 export interface NativeAppFactory {
-  createApp(width: number, height: number, shellConfig?: Record<string, unknown>): NativeApp;
+  createApp(width: number, height: number, shellConfig?: ShellConfigDescriptor): NativeApp;
   /** See `../index.ts`'s own `getCurrentCtx` doc. */
   getCurrentCtx(): RenderCtx | null;
   /** See `../index.ts`'s own `run` doc. */
@@ -645,6 +646,23 @@ const DIALOG_KIND = "layout_dialog";
 const DIALOG_PATH: ReadonlyArray<string | number> = ["dialog"];
 
 /**
+ * {@link App.showPopover}'s own fixed `"popover"`-kind float id and `walk`
+ * path prefix -- the popover counterpart of {@link DIALOG_ID}/
+ * {@link DIALOG_PATH}, same single-slot reasoning: only one
+ * `showPopover`-opened popover is ever open at a time.
+ */
+const POPOVER_ID = "popover:app";
+
+/**
+ * {@link App.closePopover}'s own dismiss id, and the `kind` every
+ * `showPopover`/`PopoverDismissed` wire shape carries -- the popover
+ * counterpart of {@link DIALOG_KIND}.
+ */
+const POPOVER_KIND = "popover";
+
+const POPOVER_PATH: ReadonlyArray<string | number> = ["popover"];
+
+/**
  * The `User` payload `App._invokeCallback` posts once an `async` node
  * callback's returned promise settles, so a live `runTui()`/`runNative()`
  * session (driven by `../index.ts`'s own wake-driven `run`) re-steps and
@@ -685,17 +703,34 @@ const CONTAINER_EVENT_MAP: Record<
     SelectionSet: ["on_selection", (p) => [p.paths]],
     ContextMenuRequested: ["on_context_menu", (p) => [p.path, p.position]],
     ScrollChanged: ["on_scroll", (p) => [p.scroll_offset]],
+    RowAction: ["on_row_action", (p) => [p.path, p.action_id]],
   },
   DataTable: {
-    RowDoubleClicked: ["on_activate", (p) => [p.idx]],
-    RowActivated: ["on_activate", (p) => [p.idx]],
+    // `RowDoubleClicked`/`RowActivated` are dispatched by `_dispatch`'s own
+    // `DataTable` block above this map, not here -- they need the last
+    // `ColumnFocused` column as a trailing `onActivate` argument, which
+    // this table's flat per-variant payload alone can't supply.
     RowSelected: ["on_select", (p) => [p.idx]],
     HeaderClicked: ["on_header_click", (p) => [p.col]],
     ColumnResized: ["on_column_resized", (p) => [p.col, p.overrides]],
     SelectionSet: ["on_selection", (p) => [p.indices]],
-    ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position]],
-    RowClicked: ["on_click", (p) => [p.idx, p.button]],
+    // `col` is the column under the pointer ([`DataTableLayout::column_hit`]
+    // on the Rust side), `None`/`null` when the press landed outside every
+    // column -- same shape `RowClicked`'s own `col` below carries.
+    ContextMenuRequested: ["on_context_menu", (p) => [p.idx, p.position, p.col]],
+    RowClicked: ["on_click", (p) => [p.idx, p.button, p.col]],
     ScrollChanged: ["on_scroll", (p) => [p.scroll_offset]],
+    // Left/Right moved the keyboard's column cursor, or a press landed on
+    // a different column than it was last on -- see `DataTable::
+    // focus_column` on the Rust side.
+    ColumnFocused: ["on_column_focus", (p) => [p.col]],
+    // Inline cell edit, the same request/seed and commit/cancel shape
+    // `CellGrid`'s own map below follows.
+    CellEditRequested: ["on_edit_request", (p) => [p.row, p.col]],
+    CellEditStarted: ["on_edit_start", (p) => [p.row, p.col, p.edit]],
+    CellEditChanged: ["on_edit_change", (p) => [p.row, p.col, p.edit]],
+    CellEditCommitted: ["on_edit_commit", (p) => [p.row, p.col, p.text]],
+    CellEditCancelled: ["on_edit_cancel", (p) => [p.row, p.col]],
   },
   List: {
     SelectionChanged: ["on_select", (p) => [p.idx]],
@@ -887,6 +922,34 @@ export interface DialogButton {
 /** `App.confirm`/`App.alert`'s own `severity` option -- an optional tint on the dialog chrome; has no effect on which button resolves the returned promise. */
 export type DialogSeverity = "info" | "question" | "warning" | "error";
 
+/**
+ * {@link App.showPopover}'s own options: the size and anchor
+ * {@link Float} already supports (`anchor`/`border`/`bg`/`transparent`,
+ * re-exported from `../wire` rather than redeclared here), plus `width`/
+ * `height` (`FloatMeasure`'s own fields -- the box the popover reserves,
+ * border included, same "whole box" contract `Float::layout` documents)
+ * and `onClose`. Unlike {@link App.showDialog}'s `width`/`height`, both
+ * are required: a popover has no viewport-relative default size to fall
+ * back to. `focusable` is omitted on purpose -- the engine forces a
+ * content-bearing float's own `focusable` to `true` regardless of what a
+ * caller sets, so exposing it here would only be misleading.
+ */
+export interface PopoverOptions {
+  anchor: Anchor;
+  width: number;
+  height: number;
+  border?: boolean;
+  bg?: Color | null;
+  transparent?: boolean;
+  /**
+   * Called when the popover closes on its own -- Escape (when nothing in
+   * `content` claims it first) or a click outside its bounds -- never for
+   * an explicit {@link App.closePopover} call, which already told its own
+   * caller.
+   */
+  onClose?(): unknown;
+}
+
 export interface AppOptions {
   /**
    * Builds this frame's tree. `Renderable` permits `null`/`undefined` for
@@ -918,6 +981,22 @@ export interface AppOptions {
    * reaching handlers registered there.
    */
   onEvent?(event: unknown): boolean | void;
+  /**
+   * Called when the window's own close control (an OS close button, Cmd-Q,
+   * Alt-F4, ...) is about to close it -- never for {@link App.quit}, which
+   * ends the run unconditionally. Returning `true` vetoes the close and
+   * keeps the window open; returning `undefined` (no explicit `return`, the
+   * common case for an app with nothing to confirm) or `false` lets it
+   * close, same as with no handler registered at all. An app that wants a
+   * confirm returns `true` here, opens {@link App.confirm}/{@link
+   * App.showDialog}, and calls {@link App.quit} once the user agrees --
+   * `quit()` called from that later callback (after this handler's own
+   * dispatch has already returned) still ends the run. It is the first
+   * handler of the chain {@link App.setOnWindowClose} adds to; the first
+   * one to return `true` vetoes the close and stops the rest of the chain
+   * from running.
+   */
+  onWindowClose?(): boolean | void;
   /**
    * Runs on the main thread -- between frames, never overlapping a node
    * callback's own dispatch -- at most once every {@link tickInterval}
@@ -988,7 +1067,7 @@ export interface ShellOptions {
   statusBarView?: (ctx: RenderCtx) => Renderable;
   /** Tree painted under the bottom panel's tab strip; read the active tab from `onBottomPanelEvent`. */
   bottomPanelView?: (ctx: RenderCtx) => Renderable;
-  config: Record<string, unknown>;
+  config: ShellConfigDescriptor;
   onShellEvent?(event: unknown): void;
   onBottomPanelEvent?(event: unknown): void;
 }
@@ -1078,6 +1157,15 @@ export class App {
    */
   private _dialogContent: Renderable = null;
   /**
+   * The content tree {@link showPopover} last opened, or `null` when no
+   * `showPopover`-opened popover is currently open -- the popover
+   * counterpart of {@link _dialogContent}, same "`_renderOnce` re-walks it
+   * every render" reasoning.
+   */
+  private _popoverContent: Renderable = null;
+  /** {@link showPopover}'s own `onClose`, remembered until it fires or {@link closePopover} clears it. */
+  private _popoverOnClose: (() => unknown) | undefined;
+  /**
    * The promise an `async` node callback (`onClick`, `onActivate`, ...)
    * returned, for every one still outstanding -- see
    * {@link _invokeCallback}'s own doc. {@link drain} waits on exactly
@@ -1111,6 +1199,12 @@ export class App {
    * `AppOptions.onEvent` first, then each {@link setOnEvent} call.
    */
   private _onEventHandlers: Array<(event: unknown) => boolean | void> = [];
+  /**
+   * Every registered `onWindowClose` handler, in registration order:
+   * `AppOptions.onWindowClose` first, then each {@link setOnWindowClose}
+   * call -- the `WindowClose`-only counterpart of {@link _onEventHandlers}.
+   */
+  private _onWindowCloseHandlers: Array<() => boolean | void> = [];
   private _onTick: (() => unknown) | undefined;
   private _tickIntervalMs: number;
   /**
@@ -1137,6 +1231,13 @@ export class App {
   private _preserve: ReadonlyArray<object> = [];
   private _rollback: (() => void) | null = null;
   private _migrateNextRender = false;
+  /** Every `DataTable`'s last `ColumnFocused` column, by widget id -- a
+   * press or Left/Right move updates this ahead of the row event that
+   * follows it (see `_dispatch`'s own `DataTable` block), so
+   * `RowDoubleClicked`/`RowActivated`'s `onActivate` can report the column
+   * as a trailing argument the same way `ContextMenuRequested`'s own `col`
+   * field already does. */
+  private _dataTableColumnCursor: Map<string, number> = new Map();
 
   /**
    * `width`/`height` are the cell grid a headless run (a test, `step()`,
@@ -1153,6 +1254,9 @@ export class App {
     this._view = options.view;
     if (options.onEvent !== undefined) {
       this._onEventHandlers.push(options.onEvent);
+    }
+    if (options.onWindowClose !== undefined) {
+      this._onWindowCloseHandlers.push(options.onWindowClose);
     }
     this._onTick = options.onTick;
     this._tickIntervalMs = Math.max(options.tickInterval ?? DEFAULT_TICK_INTERVAL, 0) * 1000;
@@ -1245,6 +1349,32 @@ export class App {
     this._onEventHandlers.push(entry);
     return () => {
       this._onEventHandlers = this._onEventHandlers.filter((h) => h !== entry);
+    };
+  }
+
+  /**
+   * Adds a global `onWindowClose` handler alongside the one given at
+   * construction and any earlier `setOnWindowClose` registrations -- it
+   * never replaces them; see {@link AppOptions.onWindowClose}'s own doc for
+   * the veto contract. Handlers run in registration order
+   * (`AppOptions.onWindowClose` first); the first to return `true` vetoes
+   * the close and stops the rest of the chain from running.
+   *
+   * Returns a function that removes exactly this registration (calling it
+   * again is a no-op). Passing `undefined` removes every handler, including
+   * `AppOptions.onWindowClose`, and returns a no-op.
+   */
+  setOnWindowClose(onWindowClose: (() => boolean | void) | undefined): () => void {
+    if (onWindowClose === undefined) {
+      this._onWindowCloseHandlers = [];
+      return () => {};
+    }
+    // A fresh wrapper per registration, so registering the same function
+    // twice yields two independently removable entries.
+    const entry = () => onWindowClose();
+    this._onWindowCloseHandlers.push(entry);
+    return () => {
+      this._onWindowCloseHandlers = this._onWindowCloseHandlers.filter((h) => h !== entry);
     };
   }
 
@@ -1448,6 +1578,81 @@ export class App {
     const registry: Registry = {};
     const throwawayStates: ComponentStates = new Map();
     const wire = walk(content, DIALOG_PATH, registry, this._componentStates, throwawayStates, false);
+    Object.assign(this._registry, registry);
+    return wire;
+  }
+
+  /**
+   * Opens `content` -- any `Node`/`ComponentLike` tree -- as a popover: a
+   * `Float` anchored and sized per `options`, with `content` laid out and
+   * painted into it and nothing else -- no title bar, no button row, no
+   * frame beyond the `Float`'s own optional border (`showOverlay("popover",
+   * ...)` under the hood).
+   *
+   * `content` goes through the same `walk` pass as the main tree, both
+   * right now (to build the wire this opens the popover with) and on
+   * every later render (see `_renderOnce`'s own popover-content branch,
+   * which pushes the freshly-walked wire onto what is actually painted via
+   * `setPopoverContent`), exactly like {@link showDialog}'s own `content`
+   * -- so a typed node's own callbacks (a `TextField`'s `onChange`, a
+   * `List`'s `onSelect`) dispatch for as long as the popover stays open,
+   * and a closure over mutable app/component state (a filtered list that
+   * narrows as the user types) repaints on its own, not just as a static
+   * snapshot taken at this call.
+   *
+   * Escape -- when nothing in `content` claims it first -- and a click
+   * outside the popover's own bounds both close it and call
+   * `options.onClose`; see {@link PopoverOptions.onClose}'s own doc.
+   * Opening a second popover while one is already open replaces it
+   * silently, abandoning its `onClose`, the same single-slot behaviour
+   * {@link showDialog} documents for a second `showDialog` call.
+   */
+  showPopover(content: Renderable, options: PopoverOptions): void {
+    this._popoverContent = content;
+    const descriptor: Record<string, unknown> = {
+      float: {
+        id: POPOVER_ID,
+        anchor: options.anchor,
+        border: options.border,
+        bg: options.bg,
+        transparent: options.transparent,
+      },
+      content: this._buildPopoverWire(content),
+    };
+    this._popoverOnClose = options.onClose;
+    this.actions.showOverlay("popover", descriptor, { width: options.width, height: options.height });
+  }
+
+  /**
+   * Closes a popover opened by `showPopover`, without calling `onClose` --
+   * the imperative counterpart to Escape/an outside click (which do call
+   * it). A no-op if no `showPopover`-opened popover is currently open.
+   * Queues through `actions`, so it is safe to call from inside a node
+   * callback (`content`'s own close button, say) as well as from
+   * top-level script code.
+   */
+  closePopover(): void {
+    if (this._popoverContent === null || this._popoverContent === undefined) {
+      return;
+    }
+    this._popoverContent = null;
+    this._popoverOnClose = undefined;
+    this.actions.dismissOverlay(POPOVER_KIND);
+  }
+
+  /**
+   * `showPopover`'s own one-shot `walk` of `content` -- the popover
+   * counterpart of {@link _buildDialogWire}, same reasoning: registers
+   * `content`'s callbacks into `_registry` immediately so an event
+   * dispatched before the next render still finds them, and throws away
+   * the `ComponentLike` state this walk creates since the next
+   * `_renderOnce` walks the same `content` value again and creates the
+   * real, persisted slot then.
+   */
+  private _buildPopoverWire(content: Renderable): unknown {
+    const registry: Registry = {};
+    const throwawayStates: ComponentStates = new Map();
+    const wire = walk(content, POPOVER_PATH, registry, this._componentStates, throwawayStates, false);
     Object.assign(this._registry, registry);
     return wire;
   }
@@ -1722,6 +1927,22 @@ export class App {
           );
           this.actions.setLayoutDialogContent(dialogWire);
         }
+        // A `showPopover`-opened popover's own content: the same re-walk
+        // and live-repaint contract as the `showDialog` branch just
+        // above, via `setPopoverContent` instead of
+        // `setLayoutDialogContent`.
+        if (this._popoverContent !== null && this._popoverContent !== undefined) {
+          const popoverWire = walk(
+            this._popoverContent,
+            POPOVER_PATH,
+            registry,
+            this._componentStates,
+            newStates,
+            migrate,
+            autoFocusIds,
+          );
+          this.actions.setPopoverContent(popoverWire);
+        }
       } finally {
         _setCurrentMenuViews(null);
       }
@@ -1743,16 +1964,22 @@ export class App {
   /**
    * Dispatches one event to a node callback, falling back to `onEvent`, and
    * answers the wrapped `QuiApp`'s handler contract: `false` ends the run
-   * (after {@link quit} or a default quit key), `undefined` keeps it going.
-   * Exposed for driving a focus-scoped event straight through in a test,
-   * same as `_render`.
+   * (after {@link quit} or a default quit key), `undefined` keeps it going,
+   * and (the one case this contract treats specially --
+   * `window_close_reaction` on the Rust side) `true` vetoes a `WindowClose`
+   * that an `onWindowClose` handler claimed. Exposed for driving a
+   * focus-scoped event straight through in a test, same as `_render`.
    */
-  _handle(event: unknown): false | undefined {
+  _handle(event: unknown): true | false | undefined {
     this._dispatching = true;
+    let windowCloseVetoed: boolean;
     try {
-      this._handleEvent(event);
+      windowCloseVetoed = this._handleEvent(event);
     } finally {
       this._dispatching = false;
+    }
+    if (windowCloseVetoed) {
+      return true;
     }
     return this._quitRequested ? false : undefined;
   }
@@ -1862,10 +2089,29 @@ export class App {
     this._quitWaker.postAfter(Math.max(Math.trunc(remainingMs), 1), TICK_WAKE);
   }
 
-  private _handleEvent(event: unknown): void {
+  /**
+   * Returns `true` only for the one case `_handle` must answer specially:
+   * a registered `onWindowClose` handler vetoed a `WindowClose` event. Every
+   * other path -- including a `WindowClose` with no handler, or one whose
+   * handlers all decline -- returns `false` and leaves `_quitRequested` to
+   * carry the rest of `_handle`'s own contract.
+   */
+  private _handleEvent(event: unknown): boolean {
+    if (event === "WindowClose") {
+      // Tried first, ahead of `_dispatch`/`onEvent`: a handler here is the
+      // only thing that can keep the window open, so nothing else gets a
+      // chance to also claim this event. See `AppOptions.onWindowClose`'s
+      // own doc for why "anything but true" must fall through to the same
+      // path a plain, unclaimed `WindowClose` already took.
+      for (const handler of this._onWindowCloseHandlers.slice()) {
+        if (handler() === true) {
+          return true;
+        }
+      }
+    }
     if (typeof event === "object" && event !== null && (event as Record<string, unknown>).User === QUIT_WAKE) {
       this._quitRequested = true;
-      return;
+      return false;
     }
     if (
       typeof event === "object" &&
@@ -1874,7 +2120,7 @@ export class App {
       this._watcher !== null
     ) {
       this.reloadIfChanged();
-      return;
+      return false;
     }
     if (
       typeof event === "object" &&
@@ -1888,13 +2134,13 @@ export class App {
       // event (and, for `TICK_WAKE`, calls `_tick` again right after this,
       // the same "after every native-event batch" cadence that runs it
       // anyway); nothing further to do with it here.
-      return;
+      return false;
     }
     if (typeof event === "object" && event !== null && "FocusChanged" in (event as object)) {
       this._focusedId = (event as Record<string, unknown>).FocusChanged as string | null;
     }
     if (this._dispatch(event)) {
-      return;
+      return false;
     }
     let claimed: boolean | void = undefined;
     // A snapshot, so a handler that registers or unsubscribes another one
@@ -1908,6 +2154,7 @@ export class App {
     if (claimed !== true && this._quitKeys && isQuitKey(event)) {
       this._quitRequested = true;
     }
+    return false;
   }
 
   /**
@@ -1994,6 +2241,28 @@ export class App {
       return false;
     }
     pending.resolve(obj.MessageDialogResolved as string);
+    return true;
+  }
+
+  /**
+   * Fires `showPopover`'s own `onClose` when `PopoverDismissed` names its
+   * popover closing on its own (Escape/an outside click -- see that
+   * event's own doc). `false` (so the event falls through to `onEvent`
+   * like any other unclaimed one) when no `showPopover`-opened popover is
+   * currently open -- it was already closed (by `closePopover`, or by a
+   * previous `PopoverDismissed`), or the open one came from a raw
+   * `actions.showOverlay("popover", ...)` call this layer never tracked.
+   */
+  private _dispatchPopoverDismissed(): boolean {
+    if (this._popoverContent === null || this._popoverContent === undefined) {
+      return false;
+    }
+    const onClose = this._popoverOnClose;
+    this._popoverContent = null;
+    this._popoverOnClose = undefined;
+    if (onClose !== undefined) {
+      this._invokeCallback(onClose);
+    }
     return true;
   }
 
@@ -2122,6 +2391,10 @@ export class App {
       return this._dispatchMessageDialogResolved(obj);
     }
 
+    if ("PopoverDismissed" in obj) {
+      return this._dispatchPopoverDismissed();
+    }
+
     // `MenuBar`'s own echo of `AppMenuEvent::Changed` -- which menu is
     // open and where the highlight sits -- scoped to a bar id this
     // render actually saw a `MenuBar(...)` node for (seeded into
@@ -2171,6 +2444,35 @@ export class App {
       return this._dispatchDragGesture(obj);
     }
 
+    // A `DataTable` press, double-click or keyboard column move that needs
+    // more than its own flat payload: `ColumnFocused` (a press or
+    // Left/Right landing on a different column than the table's own
+    // `cursor_col`, see `DataTable::focus_column` on the Rust side) latches
+    // this table's last-known column, so `RowDoubleClicked`/`RowActivated`
+    // -- whose own payload carries no `col` -- can report it to
+    // `onActivate` as a trailing argument, the same way
+    // `ContextMenuRequested`'s own `col` field already does. Every other
+    // `DataTable` variant, including `ColumnFocused` itself, falls through
+    // unhandled to `CONTAINER_EVENT_MAP` below.
+    if ("DataTable" in obj) {
+      const [widgetId, activation] = (obj as { DataTable: [string, unknown] }).DataTable;
+      if (typeof activation === "object" && activation !== null) {
+        if ("ColumnFocused" in activation) {
+          const { col } = (activation as { ColumnFocused: { col: number } }).ColumnFocused;
+          this._dataTableColumnCursor.set(widgetId, col);
+        } else if ("RowDoubleClicked" in activation || "RowActivated" in activation) {
+          const key = "RowDoubleClicked" in activation ? "RowDoubleClicked" : "RowActivated";
+          const { idx } = (activation as Record<string, { idx: number }>)[key];
+          const callback = this._registry[widgetId]?.on_activate;
+          if (callback !== undefined) {
+            this._invokeCallback(callback, idx, this._dataTableColumnCursor.get(widgetId));
+            return true;
+          }
+          return false;
+        }
+      }
+    }
+
     // A windowed widget asking for another slice of its rows: a top-level
     // event keyed by the payload's own widget id.
     if ("RowsRequested" in obj) {
@@ -2196,6 +2498,20 @@ export class App {
       const callback = this._registry[payload.widget]?.on_scroll;
       if (callback !== undefined) {
         this._invokeCallback(callback, payload.new_offset);
+        return true;
+      }
+      return false;
+    }
+
+    // A `Split`/`SplitTree` divider drag, keyed by the split's own id. The
+    // framework has already applied the new ratio; `on_resize` only
+    // reports it. `Split`'s own option adapter drops `split_index` (it has
+    // one divider), so this always passes both.
+    if ("SplitDividerDragged" in obj) {
+      const payload = obj.SplitDividerDragged as { tree: string; split_index: number; new_ratio: number };
+      const callback = this._registry[payload.tree]?.on_resize;
+      if (callback !== undefined) {
+        this._invokeCallback(callback, payload.split_index, payload.new_ratio);
         return true;
       }
       return false;

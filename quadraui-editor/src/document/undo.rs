@@ -401,6 +401,16 @@ impl<T: Clone> UndoHistory<T> {
         }
     }
 
+    /// How many [`Self::redo`] steps the linear backend has queued up, or
+    /// `None` for the tree backend, whose position [`Self::tree_current_id`]
+    /// names exactly instead.
+    pub(crate) fn linear_redo_depth(&self) -> Option<usize> {
+        match self {
+            Self::Linear(stack) => Some(stack.future.len()),
+            Self::Tree(_) => None,
+        }
+    }
+
     /// The current node's id, or `None` for the linear backend (which has
     /// no tree to name a node in) or an empty tree.
     pub(crate) fn tree_current_id(&self) -> Option<usize> {

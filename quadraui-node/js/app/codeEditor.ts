@@ -29,10 +29,19 @@
 // `onCommand`, `onHostCommand`) back through whichever `CodeEditor(doc,
 // options)` call rendered the current frame.
 //
-// **Pointer/scroll input is out of scope.** See `CodeEditorHandle`'s own
-// doc for why (no public `EditorInput` constructor for them outside the
-// Rust `EditorWidget::node`'s own dispatch) -- a mouse-driven `CodeEditor`
-// needs a follow-up issue.
+// **Mouse press/drag/double-click and wheel scroll reach `handleKey` too**
+// (the name predates them; it still covers every input this widget takes).
+// The `"editor"` wire leaf `CodeEditor` renders is the exact shape a plain
+// `Editor()` leaf would be, so this binding's own generic native-leaf
+// pointer routing already resolves a press, drag, double-click or wheel
+// gesture into an `Editor`-tagged event before `handleKey` ever sees it --
+// the same `app._focusedId === id` gate already in place for keys covers
+// these too, with no extra wiring: clicking a different widget moves focus
+// there (`FocusChanged`, dispatched ahead of the click's own event) before
+// the click itself arrives, so the gate already reads `false` for a click
+// that lands elsewhere, and `true` for one that lands here. See
+// `CodeEditorHandle`'s own Rust doc for the shared translation both legs
+// go through.
 
 import type { Node } from "./nodes";
 import { CodeEditorHandle } from "../index";
@@ -53,6 +62,37 @@ export interface DocSelection {
 export interface DocCommand {
   name: string;
   args: string[];
+}
+
+/** A fold region: `start` is the always-visible header line, `end` the last hidden line (inclusive) -- see {@link Document.foldAt}. */
+export interface DocFoldRegion {
+  start: number;
+  end: number;
+}
+
+/** LSP's own four diagnostic severities, worst first -- see {@link Document.setDiagnostic}. */
+export type DiagnosticSeverity = "error" | "warning" | "information" | "hint";
+
+/** One entry of {@link Document.getDiagnostics} -- a diagnostic anchored to a buffer span. */
+export interface DocDiagnostic {
+  id: number;
+  start: DocPos;
+  end: DocPos;
+  severity: DiagnosticSeverity;
+  message: string;
+}
+
+/** One entry of {@link Document.getAnnotations} -- a line's inline annotation (virtual text). */
+export interface DocAnnotation {
+  id: number;
+  line: number;
+  text: string;
+}
+
+/** {@link Document.getBracketMatch}'s result: the `()`/`[]`/`{}` pair the primary cursor sits on. */
+export interface DocBracketMatch {
+  open: DocPos;
+  close: DocPos;
 }
 
 type HandleEventResult = {
@@ -117,6 +157,50 @@ export class Document {
     this._handle = new CodeEditorHandle(text, keymap, language ?? null, undo, lineNumbers);
   }
 
+  /**
+   * A second `Document` on this one's own buffer -- e.g. a split pane or
+   * a read-only preview beside the main editor. It has its own cursor,
+   * selections, folds, mode, read-only flag, diagnostics, annotations
+   * and `CodeEditor(...)` callbacks, but edits land in the same text and
+   * the same undo history: whatever either one types is visible through
+   * the other immediately. It starts with a fresh keymap of the same
+   * name as this one's, this one's line-number setting, and writable.
+   */
+  share(): Document {
+    const shared = Object.create(Document.prototype) as Document;
+    (shared as { _handle: InstanceType<typeof CodeEditorHandle> })._handle = this._handle.shareDocument();
+    return shared;
+  }
+
+  /**
+   * Whether `other` edits the same buffer as this `Document` -- `true`
+   * for every {@link Document.share} made from it (or from one of
+   * those), `false` for an independently constructed one even with the
+   * same text.
+   */
+  sharesDocumentWith(other: Document): boolean {
+    return this._handle.sharesDocumentWith(other._handle);
+  }
+
+  /** Whether this `Document` refuses edits -- see {@link Document.setReadOnly}. */
+  getReadOnly(): boolean {
+    return this._handle.readOnly();
+  }
+
+  /**
+   * Turns read-only mode on or off. While on, typed keys, the `:` command
+   * line, `cut`, `paste`, `undo` and `redo` leave the text unchanged (the
+   * session message says why, and `onChange` doesn't fire); navigation,
+   * selection, search and `copy` keep working, and `setText` still
+   * replaces the text -- loading new content into a viewer is not the
+   * user editing it. Per `Document`: a {@link Document.share} sibling
+   * keeps its own setting. See `CodeEditor`'s own `readOnly` option for
+   * the declarative form.
+   */
+  setReadOnly(readOnly: boolean): void {
+    this._handle.setReadOnly(readOnly);
+  }
+
   /** The document's whole text. */
   getText(): string {
     return this._handle.text();
@@ -145,6 +229,59 @@ export class Document {
   /** The active keymap's name: `"vim"` or `"vscode"`. */
   getKeymapName(): string {
     return this._handle.keymapName();
+  }
+
+  /**
+   * Which prompt is open right now, if any: `"command"` for the
+   * built-in `:` line, `"search_forward"`/`"search_backward"` for
+   * `/`/`?` -- or `null` when none is open. {@link Document.openSearch}/
+   * {@link Document.cancelPrompt} themselves track this transient state
+   * under either keymap, since `EditorWidget` never gates them on one --
+   * but only the vim keymap's own grammar actually runs a submitted
+   * search or command line (see {@link Document.openSearch}'s own doc).
+   */
+  getPromptKind(): "command" | "search_forward" | "search_backward" | null {
+    return (this._handle.promptKind() as "command" | "search_forward" | "search_backward" | null) ?? null;
+  }
+
+  /**
+   * The text typed into the open prompt so far, without its leading
+   * `:`/`/`/`?` glyph -- `null` when no prompt is open.
+   */
+  getPromptInput(): string | null {
+    return this._handle.promptInput() ?? null;
+  }
+
+  /**
+   * The open prompt's own cursor, as a byte offset into
+   * {@link Document.getPromptInput}'s result -- `null` when no prompt
+   * is open.
+   */
+  getPromptCursor(): number | null {
+    return this._handle.promptCursor() ?? null;
+  }
+
+  /**
+   * Opens the built-in search prompt with no key to synthesize --
+   * `forward` true for `/`, false for `?` -- for a host's own Find/Find
+   * Previous menu item or toolbar button, instead of synthesizing the
+   * trigger key. A later {@link Document.handleKey} call feeding the
+   * typed pattern and an Enter key submits it exactly as a raw `/`/`?`
+   * keystroke would: only the active vim keymap's own search grammar
+   * runs the match jump (`vscode`'s has none, so the prompt still opens
+   * and tracks typed text, but Enter is a no-op).
+   */
+  openSearch(forward: boolean): void {
+    this._handle.openSearch(forward);
+  }
+
+  /**
+   * Closes whichever prompt is open without acting on it, the same as
+   * the user pressing Escape while typing one -- for a host's own
+   * Cancel affordance with no key to synthesize.
+   */
+  cancelPrompt(): void {
+    this._handle.cancelPrompt();
   }
 
   /**
@@ -191,6 +328,140 @@ export class Document {
    */
   setViewportSize(rows: number, cols: number): void {
     this._handle.setViewportSize(rows, cols);
+  }
+
+  /** Whether the view wraps long lines at the viewport edge instead of scrolling horizontally. */
+  getWrap(): boolean {
+    return this._handle.wrap();
+  }
+
+  /** Turns line wrap on or off; the next render reflects it. */
+  setWrap(wrap: boolean): void {
+    this._handle.setWrap(wrap);
+  }
+
+  /**
+   * Records `start..=end` as a fold region without opening or closing
+   * it -- a later {@link Document.closeFold}/{@link Document.toggleFold}
+   * call with the same bounds recloses exactly this region.
+   */
+  defineFold(start: number, end: number): void {
+    this._handle.defineFold(start, end);
+  }
+
+  /** Closes the fold spanning `start..=end`, hiding lines `start+1..=end` under the always-visible header line `start`. */
+  closeFold(start: number, end: number): void {
+    this._handle.closeFold(start, end);
+  }
+
+  /**
+   * Opens (reveals) the fold whose header is `start`, keeping its
+   * definition for a later {@link Document.closeFold}/{@link Document.toggleFold}
+   * to reclose the exact same span.
+   */
+  openFold(start: number): void {
+    this._handle.openFold(start);
+  }
+
+  /** Opens every fold in the view, keeping every definition. */
+  openAllFolds(): void {
+    this._handle.openAllFolds();
+  }
+
+  /** `{start, end}` for the closed fold whose header is `line`, or `null` if `line` isn't a fold header right now. */
+  foldAt(line: number): DocFoldRegion | null {
+    return this._handle.foldAt(line) as DocFoldRegion | null;
+  }
+
+  /**
+   * Toggles the fold at `line`, like vim's `za`: opens the closed fold
+   * around `line` if there is one; otherwise closes the innermost fold
+   * already defined there, or -- when nothing is defined yet -- an
+   * indent-derived range detected around `line`. Returns whether the
+   * view's fold state changed.
+   */
+  toggleFold(line: number): boolean {
+    return this._handle.toggleFold(line);
+  }
+
+  /** The column width the per-line indent guides in a render read off `descriptorJson` draw a rule at every multiple of -- `0` (the default) draws none. */
+  getIndentWidth(): number {
+    return this._handle.indentWidth();
+  }
+
+  /** Sets {@link Document.getIndentWidth}; the next render reflects it. */
+  setIndentWidth(indentWidth: number): void {
+    this._handle.setIndentWidth(indentWidth);
+  }
+
+  /**
+   * Adds a diagnostic over the buffer span `startLine:startCol` ..
+   * `endLine:endCol` -- painted as that span's squiggle and the
+   * worst-severity glyph in the line-number gutter on the next render,
+   * and shifted (or dropped once its own text is deleted) with every
+   * later edit. Throws for a `severity` other than LSP's own four.
+   * Returns the id a later {@link Document.removeDiagnostic} takes it
+   * back out with.
+   */
+  setDiagnostic(
+    startLine: number,
+    startCol: number,
+    endLine: number,
+    endCol: number,
+    severity: DiagnosticSeverity,
+    message: string,
+  ): number {
+    return this._handle.setDiagnostic(startLine, startCol, endLine, endCol, severity, message);
+  }
+
+  /** Removes the diagnostic {@link Document.setDiagnostic} returned `id` for. Returns whether it was still there to remove. */
+  removeDiagnostic(id: number): boolean {
+    return this._handle.removeDiagnostic(id);
+  }
+
+  /** Drops every diagnostic at once. */
+  clearDiagnostics(): void {
+    this._handle.clearDiagnostics();
+  }
+
+  /** Every diagnostic currently anchored to the document, in no particular order. */
+  getDiagnostics(): DocDiagnostic[] {
+    return this._handle.diagnostics() as DocDiagnostic[];
+  }
+
+  /**
+   * Sets `line`'s inline annotation (virtual text shown after its
+   * content -- git blame, a plugin's own commentary, …), replacing
+   * whatever annotation was on that line before. Returns the id a later
+   * {@link Document.removeAnnotation} takes it back out with.
+   */
+  setAnnotation(line: number, text: string): number {
+    return this._handle.setAnnotation(line, text);
+  }
+
+  /** Removes the annotation {@link Document.setAnnotation} returned `id` for. Returns whether it was still there to remove. */
+  removeAnnotation(id: number): boolean {
+    return this._handle.removeAnnotation(id);
+  }
+
+  /** Drops every annotation at once. */
+  clearAnnotations(): void {
+    this._handle.clearAnnotations();
+  }
+
+  /** Every annotation currently anchored to the document, in no particular order. */
+  getAnnotations(): DocAnnotation[] {
+    return this._handle.annotations() as DocAnnotation[];
+  }
+
+  /**
+   * The `()`/`[]`/`{}` pair the primary cursor sits on right now, or
+   * `null` if it isn't on one, or that one has no match in the buffer.
+   * Buffer positions, independent of which rows are currently scrolled
+   * into view.
+   */
+  getBracketMatch(): DocBracketMatch | null {
+    return this._handle.bracketMatch() as DocBracketMatch | null;
   }
 
   /**
@@ -262,8 +533,10 @@ export class Document {
    * `onChange`/`onSelectionChange`/`onModeChanged`/`onCommand`/
    * `onHostCommand` the most recent `CodeEditor(doc, options)` render
    * registered for exactly what changed. Returns whether the event was a
-   * `KeyPressed`/`CharTyped` this session consumed -- forward it from the
-   * app's own `onEvent`, e.g.:
+   * `KeyPressed`/`CharTyped`, or a mouse press/drag/double-click/wheel
+   * scroll already resolved into an `Editor`-tagged event, that this
+   * session consumed -- forward it from the app's own `onEvent`, gated
+   * on focus the same way for either kind of input, e.g.:
    *
    * ```ts
    * const app = new App(80, 24, {
@@ -271,6 +544,16 @@ export class Document {
    *   onEvent: (e) => app._focusedId === "ed" && doc.handleKey(e),
    * });
    * ```
+   *
+   * This session never checks an `Editor`-tagged event's own literal
+   * target id (it has no way to -- see `CodeEditorHandle`'s own Rust
+   * doc), so the `app._focusedId === "ed"` gate above is load-bearing
+   * for a host with more than one `CodeEditor` on screen, not just a
+   * convenience: it is what keeps a click on a *different* editor from
+   * also reaching this one. It still works for a click that starts
+   * here, since the native engine's click-to-focus sends `FocusChanged`
+   * ahead of the click's own event, so `_focusedId` already reads
+   * `"ed"` by the time that event's own `doc.handleKey` call runs.
    *
    * Only fetches the native handle's full document text (an
    * O(document size) copy across the N-API boundary) when `onChange` is
@@ -338,6 +621,29 @@ export interface CodeEditorOptions {
    */
   lineNumbers?: boolean;
   /**
+   * Turns line wrap on (`true`) or off (`false`) via `doc.setWrap` when
+   * given and different from `doc.getWrap()` -- declarative, like
+   * `lineNumbers`. Leave unset (the default) to keep whatever `doc`
+   * already has (off, unless `new Document(...)` followed by
+   * `doc.setWrap(true)` turned it on).
+   */
+  wrap?: boolean;
+  /**
+   * Sets the column width `doc`'s per-line indent guides draw a rule at
+   * every multiple of (`doc.setIndentWidth`) when given and different
+   * from `doc.getIndentWidth()` -- declarative, like `wrap`. Leave unset
+   * (the default) to keep whatever `doc` already has (no guides, unless
+   * `doc.setIndentWidth(n)` turned them on).
+   */
+  indentWidth?: number;
+  /**
+   * Turns read-only mode on (`true`) or off (`false`) via
+   * `doc.setReadOnly` when given and different from `doc.getReadOnly()`
+   * -- declarative, like `wrap`. Leave unset (the default) to keep
+   * whatever `doc` already has.
+   */
+  readOnly?: boolean;
+  /**
    * The real rendered viewport size, in rows/cols -- forwarded to
    * `doc.setViewportSize` on every render so wrap and scroll-into-view
    * use the host's actual layout instead of the view's pre-layout
@@ -360,8 +666,8 @@ export interface CodeEditorOptions {
 /**
  * Renders `doc`'s current state as an `Editor` leaf -- "any app, few lines"
  * for a real, vim/VS-Code-engine-backed buffer. See this module's own doc
- * for the beside-`Editor()` design decision, the one line of `onEvent`
- * wiring keyboard input still needs, and the pointer/scroll scope cut.
+ * for the beside-`Editor()` design decision and the one line of `onEvent`
+ * wiring keyboard and mouse input both share.
  */
 export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node {
   const {
@@ -369,6 +675,9 @@ export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node
     keymap,
     language,
     lineNumbers,
+    wrap,
+    indentWidth,
+    readOnly,
     size,
     onChange,
     onSelectionChange,
@@ -385,6 +694,15 @@ export function CodeEditor(doc: Document, options: CodeEditorOptions = {}): Node
   }
   if (lineNumbers !== undefined && doc.getLineNumbers() !== lineNumbers) {
     doc.setLineNumbers(lineNumbers);
+  }
+  if (wrap !== undefined && doc.getWrap() !== wrap) {
+    doc.setWrap(wrap);
+  }
+  if (indentWidth !== undefined && doc.getIndentWidth() !== indentWidth) {
+    doc.setIndentWidth(indentWidth);
+  }
+  if (readOnly !== undefined && doc.getReadOnly() !== readOnly) {
+    doc.setReadOnly(readOnly);
   }
   if (size !== undefined) {
     doc.setViewportSize(size[0], size[1]);

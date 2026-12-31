@@ -214,7 +214,14 @@ A `UiEvent` the app's event callback receives takes one of two JSON shapes:
 
 1. **Bare string** -- `WindowClose`, `DisplaysChanged`, and
    `ContextMenuDismissed` carry no payload at all, so they're the literal
-   JSON string `"WindowClose"` etc., not an object.
+   JSON string `"WindowClose"` etc., not an object. `WindowClose` is also the
+   one event a handler's return value can veto: a raw `QuiApp.setHandler`
+   (or `quadraui-py`'s `App._dispatch`) returning `true` keeps the window
+   open instead of ending the run, the opposite of every other event's
+   no-opinion default (`quadraui_binding_core::host::window_close_reaction`).
+   `@quadraui/node`'s typed `App` layer exposes this as
+   `AppOptions.onWindowClose`/`App.setOnWindowClose` rather than a raw
+   `true`/`false` return from `onEvent`.
 2. **Single-key tagged object** -- every other variant is
    `{"<Tag>": <payload>}`, optionally alongside a sibling `"hit"` key (the
    hit-tested sub-region a pointer landed on, when the binding attached one
@@ -571,6 +578,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`FindReplacePanel`](#wire-findreplacepanel)
 - [`FindReplaceToggle`](#wire-findreplacetoggle)
 - [`Float`](#wire-float)
+- [`FontRole`](#wire-fontrole)
 - [`FontWeightValue`](#wire-fontweightvalue)
 - [`Form`](#wire-form)
 - [`FormEvent`](#wire-formevent)
@@ -665,6 +673,9 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`Rect`](#wire-rect)
 - [`RenderFrameDict`](#wire-renderframedict)
 - [`RenderOutput`](#wire-renderoutput)
+- [`RowAction`](#wire-rowaction)
+- [`RowActionTree`](#wire-rowactiontree)
+- [`RowActionVisibility`](#wire-rowactionvisibility)
 - [`RowAlign`](#wire-rowalign)
 - [`ScrollAxis`](#wire-scrollaxis)
 - [`ScrollAxisValue`](#wire-scrollaxisvalue)
@@ -741,6 +752,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`ToolbarVAlign`](#wire-toolbarvalign)
 - [`TreeEvent`](#wire-treeevent)
 - [`TreeRow`](#wire-treerow)
+- [`TreeRowActions`](#wire-treerowactions)
 - [`TreeRowEditState`](#wire-treeroweditstate)
 - [`TreeStyle`](#wire-treestyle)
 - [`TreeTable`](#wire-treetable)
@@ -801,6 +813,11 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_ChatEventTurnCollapsed`](#wire-_chateventturncollapsed)
 - [`_ColumnWidthContent`](#wire-_columnwidthcontent)
 - [`_ControlWidthDict`](#wire-_controlwidthdict)
+- [`_DataTableEventCellEditCancelled`](#wire-_datatableeventcelleditcancelled)
+- [`_DataTableEventCellEditChanged`](#wire-_datatableeventcelleditchanged)
+- [`_DataTableEventCellEditCommitted`](#wire-_datatableeventcelleditcommitted)
+- [`_DataTableEventCellEditRequested`](#wire-_datatableeventcelleditrequested)
+- [`_DataTableEventCellEditStarted`](#wire-_datatableeventcelleditstarted)
 - [`_DataTableEventColumnFocused`](#wire-_datatableeventcolumnfocused)
 - [`_DataTableEventColumnResized`](#wire-_datatableeventcolumnresized)
 - [`_DataTableEventContextMenuRequested`](#wire-_datatableeventcontextmenurequested)
@@ -1002,12 +1019,20 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_TextDisplayEventKeyPressed`](#wire-_textdisplayeventkeypressed)
 - [`_TextDisplayEventScrolled`](#wire-_textdisplayeventscrolled)
 - [`_ToolbarButtonAction`](#wire-_toolbarbuttonaction)
+- [`_ToolbarButtonCombo`](#wire-_toolbarbuttoncombo)
 - [`_ToolbarButtonDict`](#wire-_toolbarbuttondict)
 - [`_ToolbarButtonField`](#wire-_toolbarbuttonfield)
 - [`_ToolbarButtonGroup`](#wire-_toolbarbuttongroup)
 - [`_ToolbarButtonLabel`](#wire-_toolbarbuttonlabel)
 - [`_ToolbarButtonMenuButton`](#wire-_toolbarbuttonmenubutton)
+- [`_ToolbarButtonSplitButton`](#wire-_toolbarbuttonsplitbutton)
+- [`_ToolbarButtonStack`](#wire-_toolbarbuttonstack)
 - [`_ToolbarEventButtonClicked`](#wire-_toolbareventbuttonclicked)
+- [`_ToolbarEventComboCancelled`](#wire-_toolbareventcombocancelled)
+- [`_ToolbarEventComboChanged`](#wire-_toolbareventcombochanged)
+- [`_ToolbarEventComboCommitted`](#wire-_toolbareventcombocommitted)
+- [`_ToolbarEventComboHighlighted`](#wire-_toolbareventcombohighlighted)
+- [`_ToolbarEventComboOpened`](#wire-_toolbareventcomboopened)
 - [`_ToolbarEventFieldChanged`](#wire-_toolbareventfieldchanged)
 - [`_ToolbarEventFieldCleared`](#wire-_toolbareventfieldcleared)
 - [`_ToolbarEventFieldCommitted`](#wire-_toolbareventfieldcommitted)
@@ -1017,6 +1042,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_ToolbarItemWidthFlex`](#wire-_toolbaritemwidthflex)
 - [`_TreeEventContextMenuRequested`](#wire-_treeeventcontextmenurequested)
 - [`_TreeEventKeyPressed`](#wire-_treeeventkeypressed)
+- [`_TreeEventRowAction`](#wire-_treeeventrowaction)
 - [`_TreeEventRowActivated`](#wire-_treeeventrowactivated)
 - [`_TreeEventRowClicked`](#wire-_treeeventrowclicked)
 - [`_TreeEventRowDoubleClicked`](#wire-_treeeventrowdoubleclicked)
@@ -1397,6 +1423,7 @@ Declarative description of a standalone button.
 | `icon_gap` | `number` | no | Gap, in surface-native pixels, between `Button::icon` and `Button::label`. |
 | `icon_position` | `ButtonIconPosition` | no | Where `Button::icon` paints relative to `Button::label`. |
 | `id` | `WidgetId` | yes |  |
+| `indicator` | `Color \| null` | no | Current-colour swatch painted as a bar under `Button::icon`. |
 | `label` | `string` | yes | Visible label. |
 | `tooltip` | `string \| null` | no | Hover tooltip text, shown via a host's own `crate::compose::HoverTooltipTracker` after `crate::Style::tooltip_delay_ms` of continuous pointer hover and hidden on pointer leave, a click, or a timeout. |
 | `variant` | `ButtonVariant` | no |  |
@@ -1450,6 +1477,7 @@ Shared, kind-agnostic button description — the fields `Button` itself carries 
 | `icon` | `Icon \| null` | no |  |
 | `icon_gap` | `number` | no |  |
 | `icon_position` | `ButtonIconPosition` | no |  |
+| `indicator` | `Color \| null` | no | Current-colour swatch painted as a bar under `Self::icon` — the Excel-style font-colour/fill-colour toolbar button, whose bar shows the colour a click would apply. |
 | `label` | `string` | yes |  |
 | `size` | `ButtonSize` | no | Single-row (the default) or two-row icon-above-label stacked layout — see `ButtonSize`'s own doc for which rasteriser reads this today. |
 | `tooltip` | `string \| null` | no |  |
@@ -1811,6 +1839,7 @@ Column definition for a `DataTable`.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `align` | `ColumnAlign` | no | Horizontal text alignment within the column. |
+| `detail` | `string \| null` | no | A second, muted part painted after `title` with a space between — a column's type or unit ("id INTEGER", with "INTEGER" dimmed). |
 | `title` | `string` | yes |  |
 | `width` | `ColumnWidth` | no | Sizing strategy for this column. |
 
@@ -1996,6 +2025,7 @@ Declarative description of a `DataTable` widget.
 | `cell_padding_x` | `number \| null` | no | Horizontal padding inside every header, body and footer cell, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell). |
 | `column_overrides` | `(number \| null)[]` | no | Per-column width overrides from user drag. |
 | `columns` | `Column[]` | yes |  |
+| `editing` | `CellEditState \| null` | no | Active inline edit of the keyboard column cursor's cell, if any — F2 requests it (`DataTableEvent::CellEditRequested`), typing edits it through `DataTableEvent::CellEditChanged`, Enter/Tab commit (`DataTableEvent::CellEditCommitted`), Escape cancels (`DataTableEvent::CellEditCancelled`). |
 | `footer` | `DataRow \| null` | no | Optional pinned summary/totals row, laid out against the same resolved columns as the body. |
 | `glyphs` | `DataTableGlyphs \| null` | no | Sort-direction glyph overrides for the header — see `DataTableGlyphs`. |
 | `h_scroll` | `number` | no | Horizontal scroll offset in surface-native units (pixels for GTK, cells for TUI). |
@@ -2036,6 +2066,11 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `HeaderContextMenuRequested` | `_DataTableEventHeaderContextMenuRequested` | The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer, `position` is where, in the same coordinates the table was laid out in. |
 | `RowClicked` | `_DataTableEventRowClicked` | Row `idx` was pressed with a button other than the primary and secondary ones — middle (open in a new tab), `X1`/`X2` (back / forward) or a backend-specific button. |
 | `KeyPressed` | `_DataTableEventKeyPressed` | A key was pressed while the table had focus. |
+| `CellEditRequested` | `_DataTableEventCellEditRequested` | F2 at the keyboard cursor `(row, col)` with no edit already active. |
+| `CellEditStarted` | `_DataTableEventCellEditStarted` | An inline edit began at `(row, col)`, self-seeded with that cell's own current text — a mouse gesture that already knows which cell and needs no `Self::CellEditRequested` round trip, the way `crate::CellGrid`'s own click-to-edit works. |
+| `CellEditChanged` | `_DataTableEventCellEditChanged` | The in-progress edit's text buffer changed (insert/delete/select) — `edit` is what the host sets `DataTable::editing` to. |
+| `CellEditCommitted` | `_DataTableEventCellEditCommitted` | The user confirmed the in-progress edit — Enter or Tab. |
+| `CellEditCancelled` | `_DataTableEventCellEditCancelled` | The user cancelled the in-progress edit (Escape) — the cell's value is unchanged; the host clears `DataTable::editing`. |
 
 <a id="wire-datatableglyphs"></a>
 #### `DataTableGlyphs`
@@ -2498,6 +2533,13 @@ Declarative description of a float.
 | `id` | `WidgetId` | yes |  |
 | `transparent` | `boolean` | no | Skip the background fill entirely, leaving a border-only (when `border` is set) overlay through which whatever is already painted underneath shows. |
 
+<a id="wire-fontrole"></a>
+#### `FontRole`
+
+Which font a primitive paints in.
+
+Alias for `"Chrome" | "Editor" | "Icon" | "ChromeBold"`.
+
 <a id="wire-fontweightvalue"></a>
 #### `FontWeightValue`
 
@@ -2908,6 +2950,7 @@ A widget leaf: an `id` plus exactly one widget-kind key holding that kind's desc
 | `pipeline_view` | `PipelineView` | no |  |
 | `progress` | `ProgressBar` | no |  |
 | `radio_group` | `RadioGroup` | no |  |
+| `row_action_tree` | `RowActionTree` | no |  |
 | `scripted_widget` | `_LayoutLeafNodeScriptedWidget` | no | The payload of a `"scripted_widget"` layout-tree leaf: the id the widget was registered under through `register_scripted_widget` and this frame's `"props"`, defaulting to `Value::Null` when absent. |
 | `scroll_view` | `ScrollView` | no |  |
 | `scrollbar` | `Scrollbar` | no |  |
@@ -2986,6 +3029,7 @@ The sibling keys every node dict may carry.
 | `content` | `LayoutNode` | yes |  |
 | `id` | `string` | yes |  |
 | `offset` | `number \| null` | no |  |
+| `show_scrollbar` | `boolean \| null` | no |  |
 
 <a id="wire-layoutsidebarpanelnode"></a>
 #### `LayoutSidebarPanelNode`
@@ -3242,6 +3286,7 @@ A single row in a `MessageList`.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `fg` | `Color` | yes |  |
+| `font_role` | `FontRole` | no | Which font this row's text paints in on a pixel backend — `crate::FontRole::Chrome` (the default) for prose, `crate::FontRole::Editor` for a row that is fenced-code-block content. |
 | `indent` | `number` | no | Left-indent offset in surface units (cells / pixels). |
 | `scale` | `number` | no | Font-scale multiplier (`1.0` = body, `2.0`/`1.5`/`1.2` for H1/H2/H3). |
 | `spans` | `StyledSpan[]` | no | Per-span rich styling. |
@@ -3688,6 +3733,7 @@ A flat render frame: one optional descriptor per widget kind.
 | `pipeline_view` | `PipelineView \| null` | no |  |
 | `progress` | `ProgressBar \| null` | no |  |
 | `radio_group` | `RadioGroup \| null` | no |  |
+| `row_action_tree` | `RowActionTree \| null` | no |  |
 | `scroll_view` | `ScrollView \| null` | no |  |
 | `scrollbar` | `Scrollbar \| null` | no |  |
 | `select` | `Select \| null` | no |  |
@@ -3713,6 +3759,35 @@ A flat render frame: one optional descriptor per widget kind.
 What a render callback returns: a layout tree, or a flat frame with one optional descriptor per widget kind.
 
 Alias for `LayoutNode | RenderFrameDict`.
+
+<a id="wire-rowaction"></a>
+#### `RowAction`
+
+One clickable action at a tree row's right edge (e.g. a sidebar's pin/unpin button), reported as `TreeEvent::RowAction` instead of activating, selecting, or expanding/collapsing the row.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `icon` | `Icon` | yes | Painted through the same glyph/fallback resolution every other `Icon` field uses — `Icon::fallback` is what a TUI cell grid paints. |
+| `id` | `string` | yes | Stable identifier reported back in `TreeEvent::RowAction` — an app distinguishes "pin" from "unpin" (or several actions on the same row) by this, not by position. |
+| `tooltip` | `string \| null` | no | Shown as a hover tooltip on backends that paint one (TUI has none to show it in). |
+| `visibility` | `RowActionVisibility` | no |  |
+
+<a id="wire-rowactiontree"></a>
+#### `RowActionTree`
+
+A `TreeView` plus the `RowAction` buttons its rows carry. See the module docs.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `row_actions` | `TreeRowActions[]` | no | Each row's buttons, by `TreeRow::path`. |
+| `tree` | `TreeView` | yes | The tree, exactly as it would paint on its own. |
+
+<a id="wire-rowactionvisibility"></a>
+#### `RowActionVisibility`
+
+When a `RowAction`'s icon actually paints.
+
+Alias for `"OnHover" | "Always"`.
 
 <a id="wire-rowalign"></a>
 #### `RowAlign`
@@ -4581,7 +4656,7 @@ Declarative description of a horizontal toolbar.
 | `buttons` | `ToolbarButton[]` | yes |  |
 | `focused_group_child` | `[number, number] \| null` | no | Group-child counterpart of `Self::focused_index`: which child of a top-level `ToolbarButton::Group` a host wants painted with the keyboard-focus highlight, in the same `(item, child)` shape as `Self::hovered_group_child`. |
 | `focused_index` | `number \| null` | no | Index of the keyboard-focused button within `Self::buttons`. |
-| `hovered_group_child` | `[number, number] \| null` | no | Group-child counterpart of `Self::hovered_index`: which child of a top-level `ToolbarButton::Group` a host wants painted hovered, named `(group's own index in `Self::buttons`, child's index in that group's own `items`)` — the same `(item, child)` pair `crate::primitives::toolbar::contract::ToolbarSubPart::GroupChild` already addresses a group child by. |
+| `hovered_group_child` | `[number, number] \| null` | no | Group-child counterpart of `Self::hovered_index`: which child of a top-level `ToolbarButton::Group` a host wants painted hovered, named `(group's own index in `Self::buttons`, child's index in that group's `group_leaves`)` — its own `items`, with a `ToolbarButton::Stack`'s buttons expanded in place, so stepping the child index walks a Stack column-major — the same `(item, child)` pair `crate::primitives::toolbar::contract::ToolbarSubPart::GroupChild` already addresses a group child by. |
 | `hovered_index` | `number \| null` | no | Index of the button within `Self::buttons` a host wants painted hovered, for a host that drives this widget directly rather than through `crate::interactive::Interactive`/`AppLogic::frame_tree` routing (so the ambient `crate::PaintEnv::hovered_sub` never sees a pointer position for this bar at all). |
 | `id` | `WidgetId` | yes |  |
 | `item_gap` | `number` | no | Fixed blank space inserted between each pair of adjacent top-level `Self::buttons` along the main axis — the un-grouped-items counterpart of `crate::Dialog`'s own footer `button_gap`. |
@@ -4614,11 +4689,16 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `FieldCleared` | `_ToolbarEventFieldCleared` | A `ToolbarButton::Field`'s clear (×) control was activated, or Escape was pressed while it had focus and a non-empty value — the field's value is now empty. |
 | `MenuRequested` | `_ToolbarEventMenuRequested` | A `ToolbarButton::MenuButton`'s pull-down was asked for — a click anywhere on its pill (body or `▾` affordance), or Enter/Space while the keyboard cursor sits on it. |
 | `OverflowRequested` | `_ToolbarEventOverflowRequested` | The trailing `»` affordance a `ToolbarOverflow::Menu` layout paints was activated. |
+| `ComboOpened` | `_ToolbarEventComboOpened` | A `ToolbarButton::Combo`'s list was asked open — a click on the combo, or Enter / Alt+Down while the keyboard cursor sits on it. |
+| `ComboChanged` | `_ToolbarEventComboChanged` | An editable `ToolbarButton::Combo`'s text was edited — every keystroke. |
+| `ComboHighlighted` | `_ToolbarEventComboHighlighted` | Up/Down moved an open `ToolbarButton::Combo`'s list cursor. |
+| `ComboCommitted` | `_ToolbarEventComboCommitted` | A `ToolbarButton::Combo` value was chosen — a click on a list row, or Enter (the highlighted row, else an editable combo's typed text). |
+| `ComboCancelled` | `_ToolbarEventComboCancelled` | A `ToolbarButton::Combo`'s list was dismissed without a choice — Escape, an outside press, or a second click on the combo. |
 
 <a id="wire-toolbaritemwidth"></a>
 #### `ToolbarItemWidth`
 
-Main-axis width policy for a `ToolbarButton::Field`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`.
+Main-axis width policy for a `ToolbarButton::Field` or `ToolbarButton::Combo`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`.
 
 Exactly one of the tags below is present on the wire (a discriminated union):
 
@@ -4684,6 +4764,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `RowActivated` | `_TreeEventRowActivated` | Enter was pressed on the selected row (typically "open"). |
 | `ScrollChanged` | `_TreeEventScrollChanged` | A wheel, scrollbar or keyboard move scrolled the viewport: the app should store `scroll_offset` as the tree's new `TreeView::scroll_offset`. |
 | `ContextMenuRequested` | `_TreeEventContextMenuRequested` | Right-click on a row. |
+| `RowAction` | `_TreeEventRowAction` | A click landed on one of the row's `RowAction` buttons (a `RowActionTree`'s). |
 
 <a id="wire-treerow"></a>
 #### `TreeRow`
@@ -4700,6 +4781,16 @@ One visible row in a `TreeView`.
 | `is_expanded` | `boolean \| null` | no | `None` marks a leaf; `Some(true)` marks an expanded branch; `Some(false)` marks a collapsed branch. |
 | `path` | `number[]` | yes |  |
 | `text` | `StyledText` | yes |  |
+
+<a id="wire-treerowactions"></a>
+#### `TreeRowActions`
+
+The `RowAction`s of the tree row whose `TreeRow::path` is `path`, as a `RowActionTree` carries them alongside its `TreeView`.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `actions` | `RowAction[]` | yes | Its buttons, left to right. |
+| `path` | `number[]` | yes | The row these actions sit on. |
 
 <a id="wire-treeroweditstate"></a>
 #### `TreeRowEditState`
@@ -4922,7 +5013,7 @@ Alias for `string`.
 
 Every leaf widget kind key a layout-tree leaf node may carry.
 
-Alias for `"activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller"`.
+Alias for `"activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "row_action_tree" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller"`.
 
 <a id="wire-widgetstatesnapshot"></a>
 #### `WidgetStateSnapshot`
@@ -5312,6 +5403,49 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | Tag | Payload type | Description |
 | --- | --- | --- |
 | `Fixed` | `number` | An exact width: cells for TUI, device pixels for GTK / macOS / Win (the same dual-unit convention as `Form::label_width`/`FormField::label_width`). |
+
+<a id="wire-_datatableeventcelleditcancelled"></a>
+#### `_DataTableEventCellEditCancelled`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `row` | `number` | yes |  |
+
+<a id="wire-_datatableeventcelleditchanged"></a>
+#### `_DataTableEventCellEditChanged`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `edit` | `CellEditState` | yes |  |
+| `row` | `number` | yes |  |
+
+<a id="wire-_datatableeventcelleditcommitted"></a>
+#### `_DataTableEventCellEditCommitted`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `row` | `number` | yes |  |
+| `text` | `string` | yes |  |
+
+<a id="wire-_datatableeventcelleditrequested"></a>
+#### `_DataTableEventCellEditRequested`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `row` | `number` | yes |  |
+
+<a id="wire-_datatableeventcelleditstarted"></a>
+#### `_DataTableEventCellEditStarted`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `col` | `number` | yes |  |
+| `edit` | `CellEditState` | yes |  |
+| `row` | `number` | yes |  |
 
 <a id="wire-_datatableeventcolumnfocused"></a>
 #### `_DataTableEventColumnFocused`
@@ -7034,6 +7168,16 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `spec` | `ButtonSpec \| null` | no | Optional `crate::ButtonSpec` override, carrying the B3a vocabulary (variant intent, icon placement/gap, a richer tooltip) this variant's own legacy fields above can't express. |
 | `tooltip` | `string` | no | Optional hover tooltip. |
 
+<a id="wire-_toolbarbuttoncombo"></a>
+#### `_ToolbarButtonCombo`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `combo` | `ComboBox` | yes |  |
+| `editable` | `boolean` | no |  |
+| `id` | `WidgetId` | yes |  |
+| `width` | `ToolbarItemWidth` | yes |  |
+
 <a id="wire-_toolbarbuttondict"></a>
 #### `_ToolbarButtonDict`
 
@@ -7044,8 +7188,11 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `Action` | `_ToolbarButtonAction` | A clickable action button. |
 | `Label` | `_ToolbarButtonLabel` | A non-clickable label segment (e.g. |
 | `Group` | `_ToolbarButtonGroup` | A bordered cluster of buttons — back/forward sharing one pill, or a view-mode segmented control where exactly one child is on. |
+| `Stack` | `_ToolbarButtonStack` | A column-stacked run of small buttons inside a `Self::Group` — the Excel ribbon's Cut/Copy/Format Painter column beside a `crate::primitives::button::ButtonSize::Large` Paste, or its Bold/Italic/Underline block as two rows of three. |
 | `Field` | `_ToolbarButtonField` | An embedded `crate::primitives::text_field::TextField` — the Finder-style trailing-edge search box. |
 | `MenuButton` | `_ToolbarButtonMenuButton` | A pull-down button — "Group by ▾", "Action ▾" — painted as an `Self::Action`-shaped pill plus a trailing `▾` affordance. |
+| `SplitButton` | `_ToolbarButtonSplitButton` | A split button — Excel's Paste / Insert / Sum — whose body runs an action and whose `▾` chevron opens a pull-down: an `Self::Action` and a `Self::MenuButton` sharing one pill, one hover/pressed look and one keyboard focus stop. |
+| `Combo` | `_ToolbarButtonCombo` | A dropdown combo — Excel's Font (`Calibri ▾`), Size (`11 ▾`) and Number Format (`General ▾`) boxes: the current value, a trailing `▾` chevron, and a popup list of `combo`'s `ComboBox::options`. |
 
 <a id="wire-_toolbarbuttonfield"></a>
 #### `_ToolbarButtonField`
@@ -7085,6 +7232,28 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `label` | `string` | yes |  |
 | `menu` | `ContextMenuItem[]` | yes |  |
 
+<a id="wire-_toolbarbuttonsplitbutton"></a>
+#### `_ToolbarButtonSplitButton`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `enabled` | `boolean` | no | When false the button renders dimmed and neither half dispatches. |
+| `icon` | `string \| null` | no |  |
+| `id` | `WidgetId` | yes |  |
+| `is_active` | `boolean` | no | Toggled visual on the whole button. |
+| `label` | `string` | yes |  |
+| `menu` | `ContextMenuItem[]` | yes |  |
+| `spec` | `ButtonSpec \| null` | no | Optional `crate::ButtonSpec` override — the size and variant vocabulary `Self::Action`'s own `spec` carries. |
+| `tooltip` | `string` | no | Optional hover tooltip, shown over either half. |
+
+<a id="wire-_toolbarbuttonstack"></a>
+#### `_ToolbarButtonStack`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `items` | `ToolbarButton[]` | yes |  |
+| `rows` | `number` | no |  |
+
 <a id="wire-_toolbareventbuttonclicked"></a>
 #### `_ToolbarEventButtonClicked`
 
@@ -7092,6 +7261,44 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `id` | `WidgetId` | yes |  |
 | `is_active` | `boolean` | yes |  |
+
+<a id="wire-_toolbareventcombocancelled"></a>
+#### `_ToolbarEventComboCancelled`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
+
+<a id="wire-_toolbareventcombochanged"></a>
+#### `_ToolbarEventComboChanged`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
+| `value` | `string` | yes |  |
+
+<a id="wire-_toolbareventcombocommitted"></a>
+#### `_ToolbarEventComboCommitted`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
+| `value` | `string` | yes |  |
+
+<a id="wire-_toolbareventcombohighlighted"></a>
+#### `_ToolbarEventComboHighlighted`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
+| `index` | `number` | yes |  |
+
+<a id="wire-_toolbareventcomboopened"></a>
+#### `_ToolbarEventComboOpened`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `WidgetId` | yes |  |
 
 <a id="wire-_toolbareventfieldchanged"></a>
 #### `_ToolbarEventFieldChanged`
@@ -7164,6 +7371,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `key` | `string` | yes |  |
 | `modifiers` | `Modifiers` | yes |  |
+
+<a id="wire-_treeeventrowaction"></a>
+#### `_TreeEventRowAction`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `action_id` | `string` | yes |  |
+| `path` | `number[]` | yes |  |
 
 <a id="wire-_treeeventrowactivated"></a>
 #### `_TreeEventRowActivated`
@@ -7521,6 +7736,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `MessageDialogResolved` | `WidgetId` | An in-canvas message/alert/confirm `crate::Dialog` opened via `crate::compose::MessageDialog` was resolved — the user activated one of its buttons by click, Enter, or Escape resolving to the cancel/default button. |
 | `ToastActionClicked` | `WidgetId` | An action button on an in-canvas `crate::Toast` (painted via a binding's `show_toast`-style surface, on the same anchored-overlay slot `MessageDialogResolved` uses) was clicked. |
 | `ToastDismissed` | `WidgetId` | An in-canvas `crate::Toast`'s dismiss `×` affordance was clicked, closing it. |
+| `PopoverDismissed` | `WidgetId` | A content-bearing float ("popover" — a `crate::Float` opened with a layout-tree subtree inside it rather than host-painted content) was dismissed on its own, by Escape (when nothing in its content subtree claimed the key first) or by a click outside its bounds. |
 | `CompletionItemActivated` | `[WidgetId, number]` | An item in an in-canvas `crate::Completions` popup was activated by a click or Enter. |
 | `RichTextLinkClicked` | `[WidgetId, string]` | A clickable link inside an in-canvas `crate::RichTextPopup` was clicked. |
 | `TrayClicked` | `_UiEventTrayClicked` | The user clicked the app's tray/status-bar icon (`crate::backend::TrayService::set_icon`) with no menu currently intercepting the click. |

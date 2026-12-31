@@ -18,12 +18,58 @@
 
 use quadraui_text::{Edit, EditError, Pos};
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{InputEdit, Language, Parser, Point, Query, QueryCursor, Tree};
+use tree_sitter::{
+    InputEdit, Language, ParseOptions, ParseState, Parser, Point, Query, QueryCursor, Tree,
+};
 
 use std::cell::RefCell;
+use std::ops::ControlFlow;
+use std::time::Duration;
 
 use crate::highlight::{split_into_lines, split_into_lines_range, HighlightSpan};
 use crate::language::SyntaxLanguage;
+
+/// A monotonic clock a [`Syntax`] parse budget measures elapsed time
+/// against. Injectable through [`Syntax::set_parse_clock`] so a budget
+/// test can drive cancellation deterministically — a fixed number of
+/// ticks, never wall time, which would make "does this cancel by the Nth
+/// progress check" flaky across machines of different speeds — and so a
+/// `wasm32-unknown-unknown` build never calls an unavailable OS clock:
+/// [`SystemParseClock`], the default, wraps `web_time::Instant` rather
+/// than `std::time::Instant`, which panics on that target.
+pub trait ParseClock {
+    /// Marks the start of a new parse attempt's budget window.
+    fn start(&mut self);
+    /// Time elapsed since the most recent [`Self::start`] call (zero if
+    /// [`Self::start`] was never called).
+    fn elapsed(&mut self) -> Duration;
+}
+
+/// The default [`ParseClock`]: wall-clock time via `web_time::Instant`,
+/// which is `std::time::Instant` on every native target and
+/// `Performance.now()` on `wasm32-unknown-unknown`.
+#[derive(Debug, Default)]
+pub struct SystemParseClock {
+    start: Option<web_time::Instant>,
+}
+
+impl ParseClock for SystemParseClock {
+    fn start(&mut self) {
+        self.start = Some(web_time::Instant::now());
+    }
+
+    fn elapsed(&mut self) -> Duration {
+        self.start.map_or(Duration::ZERO, |start| start.elapsed())
+    }
+}
+
+/// The default parse budget ([`Syntax::parse_budget`]): sized so one
+/// incremental reparse comfortably fits inside a 60 Hz frame (~16.7 ms)
+/// alongside everything else a keystroke also has to do that frame
+/// (layout, paint). Pathological input (deep error recovery, a huge
+/// generated file) is the only thing expected to ever hit this; ordinary
+/// edits finish in a small fraction of it.
+pub const DEFAULT_PARSE_BUDGET: Duration = Duration::from_millis(8);
 
 /// [`Syntax::visible_line_highlights`]'s memo of its last call: unchanged
 /// since then (same edit version, same requested line window), a repeat
@@ -41,24 +87,140 @@ pub struct Syntax {
     parser: Parser,
     query: Query,
     language: SyntaxLanguage,
-    /// Most recently produced parse tree. The next reparse `tree.edit()`s
-    /// it with the [`InputEdit`] for the change ([`Syntax::apply_edit`]
-    /// derives that from an [`Edit`], [`Syntax::reparse_incremental`] by
-    /// diffing texts — see [`compute_edit`]) and passes it back into
-    /// `parser.parse()` as the reuse baseline.
+    /// Most recently produced parse tree, *or* — while [`Self::is_stale`]
+    /// — the previous tree with every edit since the last completed parse
+    /// applied via `tree.edit()` but not yet reparsed: still valid to
+    /// index against [`Self::last_text`] (that is the postcondition
+    /// `Tree::edit` exists to provide), just not necessarily structurally
+    /// accurate in or near the edited region. The next (non-stale)
+    /// reparse `tree.edit()`s it with the [`InputEdit`] for the change
+    /// ([`Syntax::apply_edit`] derives that from an [`Edit`],
+    /// [`Syntax::reparse_incremental`] by diffing texts — see
+    /// [`compute_edit`]) and passes it back into `parser.parse()` as the
+    /// reuse baseline.
     last_tree: Option<Tree>,
-    /// Full text of the most recently produced `last_tree`: the base an
-    /// [`Edit`] is applied to, or the next text is diffed against. `None`
-    /// before the first parse.
+    /// Full text of the most recently produced `last_tree` — or, while
+    /// [`Self::is_stale`], the current text with every pending edit
+    /// already applied, kept up to date regardless of whether the parse
+    /// behind it has finished. The base an [`Edit`] is applied to, or the
+    /// next text is diffed against. `None` before the first parse attempt
+    /// (including one that never finished — see [`Self::try_parse`]).
     last_text: Option<String>,
-    /// Bumped on every reparse that actually changed `last_tree` (full or
-    /// incremental — never on [`SyntaxReparseOutcome::Unchanged`]). The key
-    /// [`VisibleHighlightCache`] is checked against, so a cached window
-    /// survives exactly as long as the tree it was extracted from.
+    /// Bumped on every reparse that actually changed `last_tree` or
+    /// `last_text` (full, incremental, or newly stale — never on
+    /// [`SyntaxReparseOutcome::Unchanged`]). The key [`VisibleHighlightCache`]
+    /// is checked against, so a cached window survives exactly as long as
+    /// the tree (or stale placeholder) it was extracted from.
     version: u64,
     visible_cache: RefCell<Option<VisibleHighlightCache>>,
     /// Running counters of how reparses were satisfied.
     stats: SyntaxStats,
+    /// How long one parse attempt ([`Self::try_parse`]) may run before it
+    /// is cancelled and this `Syntax` goes stale. `None` disables the
+    /// budget entirely — every parse always runs to completion, exactly
+    /// as before this existed.
+    budget: Option<Duration>,
+    /// The clock [`Self::budget`] is measured against. See [`ParseClock`].
+    clock: Box<dyn ParseClock>,
+    /// `Some` exactly when [`Self::is_stale`] — what [`Self::continue_parse`]
+    /// needs to resume (or, if another edit lands first, to fold that
+    /// edit's own effect into) the cancelled attempt.
+    pending: Option<PendingParse>,
+}
+
+/// What a cancelled [`Syntax::try_parse`] attempt needs to finish later.
+///
+/// Carries no tree of its own — the tree (or the lack of one, for a first
+/// parse that never completed) lives in [`Syntax::last_tree`] throughout,
+/// already `tree.edit()`-ed for every edit applied so far, so
+/// [`Syntax::continue_parse`] and a same-attempt resume share the exact
+/// mechanism a fresh attempt uses.
+#[derive(Debug, Clone, Copy)]
+struct PendingParse {
+    /// The `InputEdit` the eventual [`SyntaxReparseOutcome::Incremental`]
+    /// reports, or `None` when this pending parse has no previous tree to
+    /// diff against at all (the first parse of a new `Syntax`, or one
+    /// that lost its tree) — i.e. it resolves to
+    /// [`SyntaxReparseOutcome::Full`] once finished, which carries no edit.
+    edit: Option<InputEdit>,
+    /// The smallest `[start, end)` byte window — widened by every edit
+    /// applied while still pending, same reasoning as the multi-edit case
+    /// in [`Syntax::reparse_with_edits_from_chunks`]'s own seed — that
+    /// [`Syntax::finish_incremental`] starts its rehighlight-bound search
+    /// from once the parse actually finishes.
+    ///
+    /// Always kept in the byte frame of the *current* [`Syntax::last_text`]
+    /// (the text with every edit applied so far, including the one that
+    /// just landed), never a stale snapshot of an earlier frame: every
+    /// caller that widens this shifts it through the new edit first via
+    /// [`shift_seed_through_edit`] before unioning it with that edit's own
+    /// range, which is already expressed in the same, current frame.
+    seed_start: usize,
+    seed_end: usize,
+}
+
+/// Widens `this` to also cover `prior`, if there is one — the seed
+/// bookkeeping every entry point does when an edit lands on top of an
+/// already-pending parse, so finishing it never forgets an earlier
+/// pending edit's own rehighlight bound. See [`PendingParse::seed_start`].
+///
+/// Both `prior` and `this` must already be in the same byte frame (the
+/// text this call's own edit produces) — callers get there by running
+/// `prior` through [`shift_seed_through_edit`] first, since
+/// [`PendingParse::seed_start`]/`seed_end` are recorded in the frame of
+/// the text *before* the new edit, not after.
+fn widen_seed(prior: Option<(usize, usize)>, this: (usize, usize)) -> (usize, usize) {
+    match prior {
+        Some((start, end)) => (start.min(this.0), end.max(this.1)),
+        None => this,
+    }
+}
+
+/// Maps a single byte offset from the frame `edit` was computed against
+/// (the text *before* it) into the frame `edit` produces (the text
+/// *after* it) — the same kind of offset adjustment `Tree::edit` itself
+/// does internally for node positions, but exposed here for a plain
+/// `usize` rehighlight-seed bound, which carries no tree node to ask.
+///
+/// A `b` at or before `edit.start_byte` is untouched by the edit and maps
+/// to itself; one at or after `edit.old_end_byte` shifts by the edit's
+/// byte delta. One strictly inside `[start_byte, old_end_byte)` — i.e.
+/// text the edit itself replaced — has no exact image in the new frame,
+/// so this picks the conservative (widening, never narrowing) side for
+/// the role being mapped: `edit.start_byte` for a range's lower bound,
+/// `edit.new_end_byte` for its upper bound. That keeps a widened seed a
+/// superset of the true answer in every case, which is all
+/// [`Syntax::finish_incremental`] needs from it.
+fn shift_byte_through_edit(b: usize, edit: &InputEdit, round_up: bool) -> usize {
+    if b <= edit.start_byte {
+        b
+    } else if b >= edit.old_end_byte {
+        if edit.new_end_byte >= edit.old_end_byte {
+            b + (edit.new_end_byte - edit.old_end_byte)
+        } else {
+            b - (edit.old_end_byte - edit.new_end_byte)
+        }
+    } else if round_up {
+        edit.new_end_byte
+    } else {
+        edit.start_byte
+    }
+}
+
+/// [`shift_byte_through_edit`] applied to both ends of a `[start, end)`
+/// seed range — what every caller of [`widen_seed`] runs a
+/// [`PendingParse`]'s own seed through before unioning it with a new
+/// edit's range, so the two halves of that union are in the same byte
+/// frame. See [`PendingParse::seed_start`] for why that matters: without
+/// this, a seed recorded against an earlier pending edit's own frame gets
+/// unioned against a later edit's frame as if the byte offsets meant the
+/// same thing in both, which they don't once the later edit has shifted
+/// anything at or after the earlier edit's own position.
+fn shift_seed_through_edit(seed: (usize, usize), edit: &InputEdit) -> (usize, usize) {
+    (
+        shift_byte_through_edit(seed.0, edit, false),
+        shift_byte_through_edit(seed.1, edit, true),
+    )
 }
 
 /// Running counters of how [`Syntax`] reparses were satisfied. See
@@ -102,6 +264,25 @@ pub enum SyntaxReparseOutcome {
         rehighlight_start: usize,
         rehighlight_end: usize,
     },
+    /// The parse ran out of its [`Syntax::parse_budget`] before finishing
+    /// and was cancelled. [`Syntax::text`] already reflects this edit —
+    /// it is never left behind — but [`Syntax::tree`] is still the
+    /// previous tree, `tree.edit()`-ed for this change so its positions
+    /// line up with the new text without having actually been reparsed.
+    /// [`Syntax::is_stale`] now reports `true`; call
+    /// [`Syntax::continue_parse`] to finish it. If another edit lands
+    /// first, this edit's own effect is preserved — the next attempt
+    /// (whether from [`Syntax::continue_parse`] or the usual reparse
+    /// entry points) folds it in rather than losing it.
+    ///
+    /// `edit` is the same [`InputEdit`] [`SyntaxReparseOutcome::Incremental`]
+    /// would have reported for this change — `tree.edit()` already applied
+    /// it, it is just as valid to record for a later exact-replay undo/redo
+    /// as it would have been had this parse not been cancelled. `None`
+    /// exactly when there was no previous tree to diff against at all (a
+    /// first parse that never completed), matching
+    /// [`SyntaxReparseOutcome::Full`]'s own lack of one.
+    Stale { edit: Option<InputEdit> },
 }
 
 impl Syntax {
@@ -141,6 +322,9 @@ impl Syntax {
             version: 0,
             visible_cache: RefCell::new(None),
             stats: SyntaxStats::default(),
+            budget: Some(DEFAULT_PARSE_BUDGET),
+            clock: Box::new(SystemParseClock::default()),
+            pending: None,
         }
     }
 
@@ -215,9 +399,10 @@ impl Syntax {
     /// when possible. This is the method `parse()` uses; prefer
     /// `reparse_incremental` directly when you need to know *what* changed
     /// (e.g. to patch a cached highlight set instead of re-extracting from
-    /// scratch).
-    pub fn reparse(&mut self, text: &str) {
-        self.reparse_incremental(text);
+    /// scratch), or when the budget matters — e.g.
+    /// [`SyntaxReparseOutcome::Stale`], which this discards.
+    pub fn reparse(&mut self, text: &str) -> SyntaxReparseOutcome {
+        self.reparse_incremental(text)
     }
 
     /// Re-parse `text`, reusing the previous tree whenever possible.
@@ -249,8 +434,7 @@ impl Syntax {
     /// because it doesn't own what it was given.
     pub fn reparse_incremental_owned(&mut self, text: String) -> SyntaxReparseOutcome {
         let Some(old_text) = self.last_text.as_deref() else {
-            self.full_reparse(&text);
-            return SyntaxReparseOutcome::Full;
+            return self.full_reparse(text);
         };
         let Some(edit) = compute_edit(old_text, &text) else {
             self.stats.unchanged_parses += 1;
@@ -282,8 +466,7 @@ impl Syntax {
             }
         };
         if self.last_tree.is_none() {
-            self.full_reparse(&new_text);
-            return Ok(SyntaxReparseOutcome::Full);
+            return Ok(self.full_reparse(new_text));
         }
         if input_edit.start_byte == input_edit.old_end_byte
             && input_edit.start_byte == input_edit.new_end_byte
@@ -298,6 +481,65 @@ impl Syntax {
     /// The text of the most recent parse, or `None` before the first one.
     pub fn text(&self) -> Option<&str> {
         self.last_text.as_deref()
+    }
+
+    /// `true` once a parse ran out of its [`Self::parse_budget`] and was
+    /// cancelled ([`SyntaxReparseOutcome::Stale`]). While `true`,
+    /// [`Self::text`] is current but [`Self::tree`] is the previous tree
+    /// with every pending edit applied via `tree.edit()`, not reparsed;
+    /// [`Self::node_at`], [`Self::enclosing_scopes`],
+    /// [`Self::children_of_scope`], [`Self::top_level_scopes`] and
+    /// [`Self::fold_range_at`] each document what they return in that
+    /// state. Call [`Self::continue_parse`] to make progress on it.
+    pub fn is_stale(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// How long one parse attempt may run before it is cancelled, leaving
+    /// this `Syntax` stale — `None` if the budget is off (every parse
+    /// always runs to completion). Applies to every reparse entry point,
+    /// including the very first parse of a new `Syntax`. Defaults to
+    /// [`DEFAULT_PARSE_BUDGET`].
+    pub fn parse_budget(&self) -> Option<Duration> {
+        self.budget
+    }
+
+    /// Sets [`Self::parse_budget`]. Takes effect on the next parse
+    /// attempt; a parse already in flight when this is called is
+    /// unaffected (there isn't one — every entry point here runs to
+    /// completion or cancellation before returning).
+    pub fn set_parse_budget(&mut self, budget: Option<Duration>) {
+        self.budget = budget;
+    }
+
+    /// Overrides the clock [`Self::parse_budget`] is measured against —
+    /// see [`ParseClock`]. Mainly for tests, which need the budget to
+    /// expire on a deterministic step count rather than wall time.
+    pub fn set_parse_clock(&mut self, clock: Box<dyn ParseClock>) {
+        self.clock = clock;
+    }
+
+    /// Gives a parse that ran out of its budget ([`Self::is_stale`] is
+    /// `true`) one more bounded slice to finish in. tree-sitter resumes
+    /// exactly where the cancelled attempt left off — the same position
+    /// in the same text, not from scratch — so a pathological file that
+    /// needs several slices to finish still makes forward progress on
+    /// every call; see `Parser::reset`'s own doc for the resume contract
+    /// this relies on (nothing here calls it, which is what keeps the
+    /// resume alive across calls).
+    ///
+    /// Returns the same [`SyntaxReparseOutcome::Full`]/
+    /// [`SyntaxReparseOutcome::Incremental`] a budget-free parse of the
+    /// current text would have produced, once it actually finishes within
+    /// this call's own budget; [`SyntaxReparseOutcome::Stale`] again if it
+    /// still needs another slice. A no-op
+    /// [`SyntaxReparseOutcome::Unchanged`] when nothing is pending.
+    pub fn continue_parse(&mut self) -> SyntaxReparseOutcome {
+        let Some(pending) = self.pending.take() else {
+            return SyntaxReparseOutcome::Unchanged;
+        };
+        let text = self.last_text.take().unwrap_or_default();
+        self.try_parse(text, pending.edit, (pending.seed_start, pending.seed_end))
     }
 
     /// Highlights of the most recent parse, split per line: element `i` is
@@ -361,21 +603,153 @@ impl Syntax {
     }
 
     /// Incremental reparse of `text` against the previous tree, given the
-    /// [`InputEdit`] that turns the previous text into `text`.
+    /// [`InputEdit`] that turns the previous text into `text`. Mutates the
+    /// tree in place via `tree.edit()` whether or not a parse was already
+    /// pending on it — [`Tree::edit`] composes correctly across several
+    /// calls with no reparse in between, the same guarantee
+    /// [`Self::reparse_with_edits_from_chunks`]'s own multi-edit loop
+    /// relies on — then attempts (or re-attempts, if this edit lands on
+    /// top of an already-stale parse) a budgeted parse of the result.
     fn reparse_with_edit(&mut self, owned_text: String, edit: InputEdit) -> SyntaxReparseOutcome {
-        let Some(mut old_tree) = self.last_tree.take() else {
-            self.full_reparse(&owned_text);
-            return SyntaxReparseOutcome::Full;
-        };
-        let text = owned_text.as_str();
-        old_tree.edit(&edit);
-        let new_tree = self
-            .parser
-            .parse(text, Some(&old_tree))
-            .expect("tree-sitter parse failed");
+        if self.last_tree.is_none() {
+            return self.full_reparse(owned_text);
+        }
+        self.last_tree.as_mut().unwrap().edit(&edit);
+        if self.pending.is_some() {
+            // The pending attempt was reading the *previous* text; this
+            // edit changes it, so that in-flight read position is no
+            // longer valid to resume from. Starting over is still an
+            // incremental parse — the tree above already has every
+            // pending edit (including this one) applied — just not a
+            // resume of the cancelled attempt's own read position.
+            self.parser.reset();
+        }
+        let prior_seed = self
+            .pending
+            .take()
+            .map(|p| shift_seed_through_edit((p.seed_start, p.seed_end), &edit));
+        let seed = widen_seed(prior_seed, (edit.start_byte, edit.new_end_byte));
+        self.try_parse(owned_text, Some(edit), seed)
+    }
 
-        let mut rehighlight_start = edit.start_byte;
-        let mut rehighlight_end = edit.new_end_byte;
+    /// Reparses against a text source that hands back its content lazily,
+    /// one chunk at a time, through tree-sitter's own `parse_with_options`
+    /// callback — the shape a rope-backed buffer (`ropey::Rope`) offers
+    /// through its internal chunks, with no upfront whole-document copy —
+    /// rather than requiring the caller to first assemble the whole new
+    /// text into one contiguous `String`.
+    ///
+    /// `edits` are the exact [`InputEdit`]s that turn this `Syntax`'s
+    /// current tree into the text `chunk_at`/`new_len` describe, each
+    /// already in the order [`Tree::edit`] needs: a redo's own recorded
+    /// forward edits, in their original order, or an undo's recorded
+    /// forward edits each run through [`invert_edit`] and taken in
+    /// *reverse* order. Every one of them is applied to the tree (cheap —
+    /// an `O(1)` offset adjustment, no text touched) before the single
+    /// reparse that follows, so an undo/redo step grouping several edits
+    /// pays for one incremental reparse, not one per edit in the group.
+    ///
+    /// `chunk_at(i)` returns a nonempty slice of the new text starting at
+    /// byte offset `i`, of any length, or `""` at or past `new_len`.
+    /// Falls back to a full reparse — still read through `chunk_at`
+    /// instead of a `String` — when there is no previous tree to edit.
+    /// `edits` empty is a no-op [`SyntaxReparseOutcome::Unchanged`]: there
+    /// is nothing to feed the tree, and the text is therefore unchanged
+    /// too (this `Syntax`'s own contract, matching every other reparse
+    /// entry point here).
+    pub fn reparse_with_edits_from_chunks<'a, F>(
+        &mut self,
+        edits: &[InputEdit],
+        new_len: usize,
+        mut chunk_at: F,
+    ) -> SyntaxReparseOutcome
+    where
+        F: FnMut(usize) -> &'a str,
+    {
+        if edits.is_empty() {
+            self.stats.unchanged_parses += 1;
+            return SyntaxReparseOutcome::Unchanged;
+        }
+        // Collected up front rather than after the parse attempt (as a
+        // successful one always needed this anyway, just later): a
+        // budgeted attempt can be cancelled, and `last_text` has to stay
+        // current — see `SyntaxReparseOutcome::Stale` — whether or not
+        // this call's own parse actually finishes.
+        let owned_text = Self::collect_chunks(new_len, &mut chunk_at);
+        if self.last_tree.is_none() {
+            return self.full_reparse(owned_text);
+        }
+        let old_tree = self.last_tree.as_mut().unwrap();
+        for edit in edits {
+            old_tree.edit(edit);
+        }
+        if self.pending.is_some() {
+            self.parser.reset();
+        }
+        // A single edit gets the same tight seed `reparse_with_edit` uses;
+        // several edits were each expressed in their own, progressively
+        // shifted coordinate frame (see `invert_edit`'s own doc), so
+        // combining their byte ranges into one meaningful seed isn't
+        // simple arithmetic. The widening below only ever grows a seed,
+        // never shrinks it, so starting from the whole text is still
+        // correct for a multi-edit step — just coarser than a single
+        // edit's own tight bound.
+        let this_seed = match edits {
+            [one] => (one.start_byte, one.new_end_byte),
+            _ => (0, new_len),
+        };
+        // `edits` is in `Tree::edit` order, so each one's own frame is the
+        // previous one's own output frame (see this method's own doc) —
+        // shifting a prior pending seed through them in the same order
+        // walks it all the way from whatever frame it was recorded in up
+        // to `this_seed`'s own frame, the same way `reparse_with_edit`
+        // does for its single edit.
+        let mut prior_seed = self.pending.take().map(|p| (p.seed_start, p.seed_end));
+        for edit in edits {
+            if let Some(s) = prior_seed {
+                prior_seed = Some(shift_seed_through_edit(s, edit));
+            }
+        }
+        let seed = widen_seed(prior_seed, this_seed);
+        self.try_parse(owned_text, Some(edits[0]), seed)
+    }
+
+    /// Assembles `len` bytes of text by draining `chunk_at` from byte `0`
+    /// — the one place [`Self::reparse_with_edits_from_chunks`] still
+    /// pays an `O(len)` copy, for [`Self::last_text`]: every other
+    /// `Syntax` method (`extract_highlights`, `node_at`, …) needs the
+    /// text as one contiguous `&str`, so maintaining it is unavoidable
+    /// regardless of how the parse itself read its input.
+    fn collect_chunks<'a, F: FnMut(usize) -> &'a str>(len: usize, chunk_at: &mut F) -> String {
+        let mut text = String::with_capacity(len);
+        let mut i = 0;
+        while i < len {
+            let chunk = chunk_at(i);
+            if chunk.is_empty() {
+                break;
+            }
+            text.push_str(chunk);
+            i += chunk.len();
+        }
+        text
+    }
+
+    /// Shared tail of [`Self::reparse_with_edit`]/
+    /// [`Self::reparse_with_edits_from_chunks`] once both have a
+    /// freshly-parsed `new_tree`: widens `rehighlight_seed` to a
+    /// structurally safe boundary and commits the new tree/text/stats.
+    /// See [`SyntaxReparseOutcome::Incremental`] for what the widening
+    /// guards against.
+    fn finish_incremental(
+        &mut self,
+        old_tree: Tree,
+        new_tree: Tree,
+        owned_text: String,
+        edit: InputEdit,
+        rehighlight_seed: (usize, usize),
+    ) -> SyntaxReparseOutcome {
+        let text = owned_text.as_str();
+        let (mut rehighlight_start, mut rehighlight_end) = rehighlight_seed;
         for r in old_tree.changed_ranges(&new_tree) {
             rehighlight_start = rehighlight_start.min(r.start_byte);
             rehighlight_end = rehighlight_end.max(r.end_byte);
@@ -472,21 +846,131 @@ impl Syntax {
         }
     }
 
-    fn full_reparse(&mut self, text: &str) {
-        let tree = self
+    /// A from-scratch parse (no previous tree to reuse): the first parse
+    /// of a new `Syntax`, or an edit landing with no tree at all —
+    /// because none has ever completed yet (including when the very
+    /// first attempt is itself the one still pending — see
+    /// [`SyntaxReparseOutcome::Stale`]).
+    fn full_reparse(&mut self, text: String) -> SyntaxReparseOutcome {
+        if self.pending.is_some() {
+            // Abandon the previous (first-parse) attempt's resume state —
+            // same reasoning as `reparse_with_edit`'s own `reset()` call —
+            // rather than resume reading text this attempt no longer owns.
+            self.parser.reset();
+            self.pending = None;
+        }
+        self.try_parse(text, None, (0, 0))
+    }
+
+    /// Attempts one budgeted parse of `text`, reusing `self.last_tree` if
+    /// present (already `tree.edit()`-ed for every edit up to and
+    /// including `edit`, by every caller above) as the incremental reuse
+    /// baseline, or starting fresh if not (the first parse of a new
+    /// `Syntax`, or one that never completed one).
+    ///
+    /// `edit` is `None` exactly when `self.last_tree` is `None` too —
+    /// there is nothing to report as `SyntaxReparseOutcome::Incremental`'s
+    /// own `edit` field, so a successful attempt resolves to
+    /// [`SyntaxReparseOutcome::Full`] instead. `seed` is the rehighlight
+    /// bound [`Self::finish_incremental`] widens from; unused when there
+    /// is no previous tree.
+    ///
+    /// Shared by every reparse entry point and by [`Self::continue_parse`]
+    /// — the same call, whether this is a parse's first attempt or a
+    /// resume of one already cancelled once: tree-sitter itself tells
+    /// `self.parser` apart (see `Parser::reset`'s own doc), not anything
+    /// here.
+    fn try_parse(
+        &mut self,
+        text: String,
+        edit: Option<InputEdit>,
+        seed: (usize, usize),
+    ) -> SyntaxReparseOutcome {
+        let old_tree_ref = self.last_tree.as_ref();
+        let budget = self.budget;
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        // Raw bytes, not `&str`: tree-sitter may seek to any byte offset,
+        // and handing it bytes means an offset that is not a char boundary
+        // can neither panic nor silently end the input early.
+        let mut read = |i: usize, _point: Point| -> &[u8] { bytes.get(i..len).unwrap_or(&[]) };
+        self.clock.start();
+        let clock = &mut *self.clock;
+        let mut progress = |_state: &ParseState| -> ControlFlow<()> {
+            match budget {
+                Some(limit) if clock.elapsed() >= limit => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        };
+        let options = budget.map(|_| ParseOptions::new().progress_callback(&mut progress));
+        let new_tree = self
             .parser
-            .parse(text, None)
-            .expect("tree-sitter parse failed");
-        self.last_tree = Some(tree);
-        self.last_text = Some(text.to_string());
-        self.version += 1;
-        self.stats.full_parses += 1;
+            .parse_with_options(&mut read, old_tree_ref, options);
+        match new_tree {
+            Some(new_tree) => {
+                self.pending = None;
+                match self.last_tree.take() {
+                    Some(old_tree) => self.finish_incremental(
+                        old_tree,
+                        new_tree,
+                        text,
+                        edit.expect("an old tree implies the edit that produced it"),
+                        seed,
+                    ),
+                    None => {
+                        self.last_tree = Some(new_tree);
+                        self.last_text = Some(text);
+                        self.version += 1;
+                        self.stats.full_parses += 1;
+                        SyntaxReparseOutcome::Full
+                    }
+                }
+            }
+            None => {
+                // Cancelled: `self.last_tree` (if any) is already
+                // `tree.edit()`-ed for `edit` by the caller, so it stays
+                // exactly where it is as the stale placeholder; the text
+                // is current either way.
+                self.last_text = Some(text);
+                self.pending = Some(PendingParse {
+                    edit,
+                    seed_start: seed.0,
+                    seed_end: seed.1,
+                });
+                self.version += 1;
+                SyntaxReparseOutcome::Stale { edit }
+            }
+        }
     }
 
     /// Running counters of how reparses so far were satisfied: full,
     /// incremental, or skipped because nothing changed. See [`SyntaxStats`].
     pub fn stats(&self) -> SyntaxStats {
         self.stats
+    }
+
+    /// A capture's `[start, end)` byte range, as reported to callers of
+    /// [`Self::extract_highlights`]/[`Self::extract_highlights_range`].
+    ///
+    /// A completed tree's ranges are used as-is. While [`Self::is_stale`],
+    /// the tree is the previous one with the pending edits applied via
+    /// `tree.edit()`, so a range is clamped to `text`'s length and each end
+    /// rounded down to a char boundary; a range that becomes empty is
+    /// dropped (`None`). A host can then slice `text` with any span it is
+    /// given, stale or not.
+    fn capture_bounds(&self, text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+        if !self.is_stale() {
+            return Some((start, end));
+        }
+        let floor = |mut i: usize| {
+            i = i.min(text.len());
+            while !text.is_char_boundary(i) {
+                i -= 1;
+            }
+            i
+        };
+        let (start, end) = (floor(start), floor(end));
+        (start < end).then_some((start, end))
     }
 
     /// Extract highlights from the most recent parse tree.
@@ -503,8 +987,11 @@ impl Syntax {
 
         while let Some(m) = matches.next() {
             for capture in m.captures {
-                let start = capture.node.start_byte();
-                let end = capture.node.end_byte();
+                let Some((start, end)) =
+                    self.capture_bounds(text, capture.node.start_byte(), capture.node.end_byte())
+                else {
+                    continue;
+                };
                 let capture_name = self.query.capture_names()[capture.index as usize].to_string();
                 highlights.push((start, end, capture_name));
             }
@@ -533,8 +1020,11 @@ impl Syntax {
 
         while let Some(m) = matches.next() {
             for capture in m.captures {
-                let start = capture.node.start_byte();
-                let end = capture.node.end_byte();
+                let Some((start, end)) =
+                    self.capture_bounds(text, capture.node.start_byte(), capture.node.end_byte())
+                else {
+                    continue;
+                };
                 let capture_name = self.query.capture_names()[capture.index as usize].to_string();
                 highlights.push((start, end, capture_name));
             }
@@ -546,6 +1036,14 @@ impl Syntax {
     /// Walk the tree-sitter parse tree upward from the given cursor position
     /// and return the chain of enclosing scope-defining nodes (outermost first).
     pub fn enclosing_scopes(&self, text: &str, line: usize, col: usize) -> Vec<BreadcrumbSymbol> {
+        // The stale tree's positions don't necessarily agree with `text`
+        // near the pending edit, so a breadcrumb trail built from it could
+        // name the wrong scope. Empty — same as "nothing parsed yet" — is
+        // always safe; a fresh non-empty trail resumes once
+        // `Syntax::continue_parse` finishes.
+        if self.is_stale() {
+            return vec![];
+        }
         let tree = match self.last_tree.as_ref() {
             Some(t) => t,
             None => return vec![],
@@ -581,6 +1079,79 @@ impl Syntax {
         }
         result.reverse();
         result
+    }
+
+    /// The foldable range headed by `line`, if the parse tree has one —
+    /// what an editor's `za`/`zf`/gutter-click reaches for once nothing is
+    /// already folded there (see `quadraui_editor::view::folds::View::toggle_fold`).
+    /// `None` either when this language defines no foldable node kinds
+    /// ([`language::SyntaxLanguage::fold_node_kinds`]), nothing has been
+    /// parsed yet, or no foldable node *starts* on `line` with at least
+    /// one more source line inside it.
+    ///
+    /// Finds the smallest node enclosing the *end* of `line` — not its
+    /// start — and walks upward through its ancestors — the same
+    /// traversal [`Self::enclosing_scopes`] uses — stopping at the first
+    /// (innermost) one whose own kind is foldable and whose
+    /// `start_position.row` is exactly `line`. The end of the line, rather
+    /// than its first column, is what actually lands inside a header's own
+    /// opening construct: the token that opens a foldable body (`{`, `[`,
+    /// a markdown heading's text) is typically the *last* thing on its
+    /// header line, with everything to its left — indentation, a key, a
+    /// `:` — still belonging to an outer node that starts on an earlier
+    /// row. Reads straight off this `Syntax`'s current tree — already kept
+    /// incrementally up to date by
+    /// [`Self::apply_edit`]/[`Self::reparse_incremental`] — rather than
+    /// scanning or caching a separate fold-range list, so a keystroke
+    /// anywhere in a large file costs this one bounded tree descent, not a
+    /// whole-document recompute.
+    pub fn fold_range_at(&self, line: usize) -> Option<(usize, usize)> {
+        let fold_kinds = self.language.fold_node_kinds();
+        if fold_kinds.is_empty() {
+            return None;
+        }
+        // Same reasoning as `enclosing_scopes`: while stale, the tree's
+        // own positions can disagree with `line` (measured against the
+        // current, already-edited text), so no fold range is reported
+        // until `Syntax::continue_parse` catches the tree back up.
+        if self.is_stale() {
+            return None;
+        }
+        let tree = self.last_tree.as_ref()?;
+        let text = self.last_text.as_deref().unwrap_or("");
+        let point = line_end_point(text, line)?;
+        let mut cur = tree.root_node().descendant_for_point_range(point, point);
+        while let Some(n) = cur {
+            let start = n.start_position();
+            if start.row == line {
+                if let Some((_, exclude_last_row)) =
+                    fold_kinds.iter().find(|(kind, _)| *kind == n.kind())
+                {
+                    let end = n.end_position();
+                    // tree-sitter's own convention: an end position at
+                    // column 0 means the node's content stops at the end
+                    // of the *previous* row — that row, not `end.row`
+                    // itself, is the node's true last content line (e.g.
+                    // a markdown `section` that ends exactly where the
+                    // next sibling heading begins).
+                    let content_end_row = if end.column == 0 && end.row > 0 {
+                        end.row - 1
+                    } else {
+                        end.row
+                    };
+                    let fold_end = if *exclude_last_row {
+                        content_end_row.wrapping_sub(1)
+                    } else {
+                        content_end_row
+                    };
+                    if fold_end > start.row && fold_end != usize::MAX {
+                        return Some((start.row, fold_end));
+                    }
+                }
+            }
+            cur = n.parent();
+        }
+        None
     }
 
     /// Extract a human-readable name from a scope node.
@@ -625,6 +1196,11 @@ impl Syntax {
     /// at `parent_line`.  Returns sibling symbols at one level of nesting.
     /// Used as a tree-sitter fallback when LSP is unavailable.
     pub fn children_of_scope(&self, text: &str, parent_line: usize) -> Vec<BreadcrumbSymbol> {
+        // Same reasoning as `enclosing_scopes`: a stale tree's positions
+        // aren't trustworthy against `text`/`parent_line` yet.
+        if self.is_stale() {
+            return vec![];
+        }
         let tree = match self.last_tree.as_ref() {
             Some(t) => t,
             None => return vec![],
@@ -665,6 +1241,11 @@ impl Syntax {
 
     /// Find all top-level scope-defining nodes in the file.
     pub fn top_level_scopes(&self, text: &str) -> Vec<BreadcrumbSymbol> {
+        // Same reasoning as `enclosing_scopes`: a stale tree's positions
+        // aren't trustworthy against `text` yet.
+        if self.is_stale() {
+            return vec![];
+        }
         let tree = match self.last_tree.as_ref() {
             Some(t) => t,
             None => return vec![],
@@ -804,8 +1385,13 @@ pub struct SyntaxCaptureInfo {
 impl Syntax {
     /// The smallest tree-sitter node spanning `(row, col)`, plus its immediate
     /// parent. `col` is a 0-indexed byte offset within `row`. Returns an error
-    /// when nothing has been parsed yet or the position is out of range.
+    /// when nothing has been parsed yet, the position is out of range, or
+    /// [`Self::is_stale`] — the tree's positions aren't trustworthy against
+    /// the current text yet; call [`Self::continue_parse`] first.
     pub fn node_at(&self, row: usize, col: usize) -> Result<SyntaxNodeInfo, String> {
+        if self.is_stale() {
+            return Err("tree is stale pending Syntax::continue_parse".to_string());
+        }
         let tree = self
             .tree()
             .ok_or("buffer has not been parsed by tree-sitter yet")?;
@@ -862,6 +1448,28 @@ impl Syntax {
             }
         }
         Ok(out)
+    }
+}
+
+/// The inverse of `edit`: turns an [`InputEdit`] describing `text A ->
+/// text B` into one describing `text B -> text A`, by swapping
+/// `old_end_byte`/`new_end_byte` and their matching [`Point`]s —
+/// `start_byte`/`start_position` are shared by both directions, since
+/// neither edit touches the text before them.
+///
+/// [`Syntax::reparse_with_edits_from_chunks`] is how an undo step replays
+/// a group's own recorded forward edits backwards against the tree: each
+/// one run through this, taken in the group's *reverse* order, puts the
+/// tree back exactly where it was before those edits ever landed — no
+/// diffing the text to recover what changed.
+pub fn invert_edit(edit: InputEdit) -> InputEdit {
+    InputEdit {
+        start_byte: edit.start_byte,
+        old_end_byte: edit.new_end_byte,
+        new_end_byte: edit.old_end_byte,
+        start_position: edit.start_position,
+        old_end_position: edit.new_end_position,
+        new_end_position: edit.old_end_position,
     }
 }
 
@@ -930,6 +1538,22 @@ fn byte_for_pos(text: &str, pos: Pos) -> Option<usize> {
     let line = &text[line_start..line_end];
     let mut chars = line.char_indices().map(|(i, _)| i).chain(Some(line.len()));
     chars.nth(pos.col).map(|i| line_start + i)
+}
+
+/// The tree-sitter [`Point`] at the end of `line` in `text` — its byte
+/// length, the column just past its last character and before any
+/// newline. [`Syntax::fold_range_at`] anchors its tree lookup here rather
+/// than at column 0; see that method's own doc for why. `None` if `line`
+/// is past `text`'s last line, same contract as [`byte_for_pos`].
+fn line_end_point(text: &str, line: usize) -> Option<Point> {
+    let mut line_start = 0;
+    for _ in 0..line {
+        line_start += text[line_start..].find('\n')? + 1;
+    }
+    let line_end = text[line_start..]
+        .find('\n')
+        .map_or(text.len(), |i| line_start + i);
+    Some(Point::new(line, line_end - line_start))
 }
 
 /// Compute the single [`InputEdit`] describing how `old` text became `new`
@@ -2048,6 +2672,14 @@ mod tests {
         let seed = "fn main() {\n    let x = 1;\n    let s = \"字存җ\";\n    if x > 0 {\n        println!(\"{}\", x);\n    }\n}\n";
         let mut chars: Vec<char> = seed.chars().collect();
         let mut incremental = Syntax::new_for_language(SyntaxLanguage::Rust);
+        // This fuzz loop's own garbled substitutions can trigger tree-sitter
+        // error-recovery blowups that have nothing to do with text size — the
+        // exact slow case `Syntax::parse_budget` exists to bound — on both
+        // the syntax under test and its "fresh full parse" oracle below; the
+        // budget itself is covered on its own in
+        // `tests/incremental.rs`'s `budget` module, so it's off for both
+        // here, to keep this comparison apples-to-apples.
+        incremental.set_parse_budget(None);
         incremental.reparse_incremental(&chars.iter().collect::<String>());
 
         let mut history: Vec<Vec<char>> = vec![chars.clone()];
@@ -2070,6 +2702,7 @@ mod tests {
             got.sort();
 
             let mut fresh = Syntax::new_for_language(SyntaxLanguage::Rust);
+            fresh.set_parse_budget(None);
             let mut want = fresh.parse(&text);
             want.sort();
 
@@ -2123,6 +2756,14 @@ mod tests {
         text.push_str("}\n");
 
         let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        // This test is about incremental reuse, not about the parse
+        // budget (covered on its own in `tests/incremental.rs`'s `budget`
+        // module) — a debug build is slow enough that the default budget
+        // can cancel even this well-formed 2,000-statement file's very
+        // first parse, which would make `full_parses` never increment at
+        // all rather than the "additional full reparse" this guards
+        // against.
+        syntax.set_parse_budget(None);
         syntax.reparse_incremental(&text);
         assert_eq!(syntax.stats().full_parses, 1);
 
@@ -2211,5 +2852,222 @@ mod tests {
 
         assert_eq!(by_ref.text(), owned.text());
         assert_eq!(by_ref.line_highlights(), owned.line_highlights());
+    }
+
+    #[test]
+    fn fold_range_at_rust_function_body_hides_the_body_keeps_closing_brace() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax.reparse("fn main() {\n    let x = 1;\n    let y = 2;\n}\nafter\n");
+        assert_eq!(syntax.fold_range_at(0), Some((0, 2)));
+        // The closing brace's own line (3) isn't itself a fold header.
+        assert_eq!(syntax.fold_range_at(3), None);
+    }
+
+    #[test]
+    fn fold_range_at_rust_struct_fields_and_block_comment() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax.reparse(
+            "fn main() {\n    let x = 1;\n    /* multi\n    line\n    comment */\n}\n\nstruct Foo {\n    a: u32,\n}\n",
+        );
+        // The multi-line block comment folds independently of the
+        // function body that contains it.
+        assert_eq!(syntax.fold_range_at(2), Some((2, 3)));
+        // Struct fields fold the same way a function body does.
+        assert_eq!(syntax.fold_range_at(7), Some((7, 8)));
+    }
+
+    #[test]
+    fn fold_range_at_rust_single_line_or_empty_block_is_not_foldable() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax.reparse("fn f() {}\n\nfn g() {\n}\n");
+        // A single-line block has no body to hide.
+        assert_eq!(syntax.fold_range_at(0), None);
+        // Nor does an empty, two-line block — the closing brace sits
+        // right under the header with nothing in between.
+        assert_eq!(syntax.fold_range_at(2), None);
+    }
+
+    #[test]
+    fn fold_range_at_python_function_and_class_hide_the_whole_colon_block() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Python);
+        syntax.reparse(
+            "def hello():\n    x = 1\n    return x\n\nclass Foo:\n    def bar(self):\n        pass\n",
+        );
+        // Python has no dedicated closing-delimiter line, so the whole
+        // body — including its last line — is hidden.
+        assert_eq!(syntax.fold_range_at(0), Some((0, 2)));
+        assert_eq!(syntax.fold_range_at(4), Some((4, 6)));
+        // The nested `def bar(self):` is itself a header line too, for
+        // the single statement inside it.
+        assert_eq!(syntax.fold_range_at(5), Some((5, 6)));
+    }
+
+    #[test]
+    fn fold_range_at_python_multiline_string() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Python);
+        syntax.reparse("x = '''multi\nline\nstring'''\nafter\n");
+        assert_eq!(syntax.fold_range_at(0), Some((0, 2)));
+    }
+
+    #[test]
+    fn fold_range_at_json_object_and_array_keep_the_closing_delimiter_visible() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Json);
+        syntax.reparse("{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {\n    \"c\": 1\n  }\n}\n");
+        assert_eq!(syntax.fold_range_at(0), Some((0, 7)));
+        assert_eq!(syntax.fold_range_at(1), Some((1, 3)));
+        assert_eq!(syntax.fold_range_at(5), Some((5, 6)));
+    }
+
+    #[test]
+    fn fold_range_at_markdown_sections_nest_and_swallow_a_trailing_blank_line() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Markdown);
+        syntax.reparse("# Title\n\nSome text\n\n## Sub\n\nMore text\n\n# Title2\nend\n");
+        assert_eq!(syntax.fold_range_at(0), Some((0, 7)));
+        assert_eq!(syntax.fold_range_at(4), Some((4, 7)));
+        assert_eq!(syntax.fold_range_at(8), Some((8, 9)));
+    }
+
+    #[test]
+    fn fold_range_at_markdown_fenced_code_block_keeps_its_closing_fence_visible() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Markdown);
+        syntax.reparse("# T\n\n```rust\nfn f() {}\nlet x = 1;\n```\n\ntext\n");
+        assert_eq!(syntax.fold_range_at(2), Some((2, 4)));
+    }
+
+    #[test]
+    fn fold_range_at_is_none_before_any_parse() {
+        let syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        assert_eq!(syntax.fold_range_at(0), None);
+    }
+
+    #[test]
+    fn fold_range_at_is_none_for_a_language_with_no_fold_kinds() {
+        // Lua has no `fold_node_kinds` entries (yet); every line reports
+        // no fold rather than, say, panicking on an unhandled kind.
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Lua);
+        syntax.reparse("function hello()\n    local x = 42\nend\n");
+        assert_eq!(syntax.fold_range_at(0), None);
+    }
+
+    #[test]
+    fn fold_range_at_tracks_an_incremental_edit_without_a_full_reparse() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax.reparse("fn main() {\n    let x = 1;\n}\nafter\n");
+        assert_eq!(syntax.fold_range_at(0), Some((0, 1)));
+
+        // Insert a second statement into the body through the same
+        // incremental path every keystroke uses; the fold range must grow
+        // to match the now-longer body, read straight off the
+        // incrementally reparsed tree rather than any stale cache.
+        syntax
+            .apply_edit(&Edit::insert(Pos::new(1, 14), "\n    let y = 2;"))
+            .unwrap();
+        assert_eq!(syntax.stats().full_parses, 1);
+        assert_eq!(syntax.fold_range_at(0), Some((0, 2)));
+    }
+
+    /// A clock that reports its parse attempt already over budget from the
+    /// very first check — every [`Syntax::try_parse`] call driven by it
+    /// goes [`SyntaxReparseOutcome::Stale`] immediately, so a pending
+    /// seed inspected right after is exactly what the seed-widening logic
+    /// computed, with none of [`Syntax::finish_incremental`]'s own further
+    /// widening (that only runs once a parse actually completes).
+    struct AlwaysStale;
+
+    impl ParseClock for AlwaysStale {
+        fn start(&mut self) {}
+        fn elapsed(&mut self) -> Duration {
+            Duration::from_secs(1)
+        }
+    }
+
+    /// Reproduces the exact mix-up [`widen_seed`]'s own frame bug produced:
+    /// edit 1 inserts 10 bytes at byte 1000 and goes stale, recording its
+    /// seed in the byte frame of the text *after* that edit — `(1000,
+    /// 1010)`. Edit 2 then inserts 100 bytes at byte 0, which shifts every
+    /// byte at or after 0 (including edit 1's own bytes) forward by 100.
+    ///
+    /// The seed [`Syntax::continue_parse`] eventually resumes from must
+    /// cover edit 1's bytes at their *current* position, `[1100, 1110)`,
+    /// not the stale `[1000, 1010)` they were first recorded at — missing
+    /// that would leave `SyntaxReparseOutcome::Incremental`'s own
+    /// rehighlight bound unable to see edit 1 at all once the parse
+    /// finishes.
+    #[test]
+    fn a_pending_seed_is_shifted_through_a_later_edit_before_being_widened() {
+        // Enough statements that tree-sitter's own internal parse-action
+        // counter — which drives the progress callback every 100
+        // operations, regardless of wall time — gets checked at least
+        // once per attempt below; a short or trivial input can finish
+        // before the callback is ever consulted, which would make
+        // `AlwaysStale` a no-op.
+        let mut text = String::from("fn f() {\n");
+        for i in 0..2000 {
+            text.push_str(&format!("    let v{i} = {i};\n"));
+        }
+        text.push_str("}\n");
+
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        // Builds a base tree with the budget off, so this first parse
+        // always completes no matter how the progress callback would
+        // answer — only the two edits below need to go stale.
+        syntax.set_parse_budget(None);
+        assert_eq!(syntax.reparse(&text), SyntaxReparseOutcome::Full);
+
+        syntax.set_parse_budget(Some(Duration::from_millis(1)));
+        syntax.set_parse_clock(Box::new(AlwaysStale));
+
+        // Byte-splice directly (every char here is ASCII, so any index is
+        // a char boundary) and reparse by diffing text — avoids any
+        // row/column arithmetic, so the inserted byte offsets below are
+        // exact. The inserted markers (`~`, `#`) appear nowhere else in
+        // `text`, so `compute_edit`'s own longest-common-prefix/suffix
+        // scan can't accidentally extend past the real edit boundary.
+        let mut after_edit1 = text.clone();
+        after_edit1.insert_str(1000, "~~~~~~~~~~");
+        assert!(matches!(
+            syntax.reparse_incremental(&after_edit1),
+            SyntaxReparseOutcome::Stale { .. }
+        ));
+        assert_eq!(
+            syntax.pending.map(|p| (p.seed_start, p.seed_end)),
+            Some((1000, 1010)),
+            "edit 1's own seed, in the frame of the text it produced"
+        );
+
+        let mut after_edit2 = after_edit1.clone();
+        after_edit2.insert_str(0, &"#".repeat(100));
+        assert!(matches!(
+            syntax.reparse_incremental(&after_edit2),
+            SyntaxReparseOutcome::Stale { .. }
+        ));
+        assert_eq!(
+            syntax.pending.map(|p| (p.seed_start, p.seed_end)),
+            Some((0, 1110)),
+            "must cover edit 1's bytes shifted by edit 2's own 100-byte insert, \
+             not the stale (0, 1010) an unshifted union would produce"
+        );
+    }
+
+    #[test]
+    fn shift_byte_through_edit_passes_through_untouched_offsets() {
+        let edit = InputEdit {
+            start_byte: 10,
+            old_end_byte: 20,
+            new_end_byte: 15,
+            start_position: Point::new(0, 10),
+            old_end_position: Point::new(0, 20),
+            new_end_position: Point::new(0, 15),
+        };
+        // At or before the edit's own start: untouched either way.
+        assert_eq!(shift_byte_through_edit(5, &edit, false), 5);
+        assert_eq!(shift_byte_through_edit(10, &edit, true), 10);
+        // At or after the edit's old end: shifted by its byte delta (here
+        // a deletion, so the shift is backward).
+        assert_eq!(shift_byte_through_edit(30, &edit, false), 25);
+        // Strictly inside the replaced span has no exact image in the new
+        // frame; pick the conservative (widening) side per role.
+        assert_eq!(shift_byte_through_edit(12, &edit, false), 10);
+        assert_eq!(shift_byte_through_edit(12, &edit, true), 15);
     }
 }

@@ -85,6 +85,15 @@ pub mod notification;
 mod palette_host;
 mod path_picker;
 pub mod ribbon;
+// Drives `TreeView`'s `Interactive` impl, which exists only where a
+// backend does.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub mod row_action_tree;
 mod shell_layout;
 pub mod sidebar;
 pub mod sidebar_panel_body;
@@ -131,7 +140,10 @@ pub use learner_aids::{
     HintLine, HintLineLayout, KeyHint, PendingKeysDisplay, PendingKeysDisplayLayout, WhichKeyPopup,
     WhichKeyPopupLayout, WhichKeyTable,
 };
-pub use markdown::{render_markdown_to_styled_wrapped, CodeBlockRange, RenderedMarkdown};
+pub use markdown::{
+    markdown_rows, render_markdown_to_styled_wrapped, wrap_rendered_markdown, CodeBlockRange,
+    MarkdownRow, RenderedMarkdown,
+};
 pub use message_dialog::{MessageDialog, MessageDialogState};
 pub use notification::notify_or_toast;
 pub use path_picker::{

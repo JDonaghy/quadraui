@@ -81,6 +81,7 @@ if TYPE_CHECKING:
         ToolbarButton as ToolbarButtonDescriptor,
         Toolbar as ToolbarDescriptor,
         TreeRow as TreeRowDescriptor,
+        TreeRowActions,
         TreeStyle,
         TreeTableControllerNode as TreeTableControllerNodeDescriptor,
         ValidationState,
@@ -579,6 +580,7 @@ def Scroll(
     id: Optional[str] = None,
     axis: Literal["vertical", "horizontal"] = "vertical",
     offset: Optional[float] = None,
+    show_scrollbar: Optional[bool] = None,
     padding: Any = None,
     margin: Optional[float] = None,
     size: "SizeSpec" = None,
@@ -594,7 +596,14 @@ def Scroll(
     every render to pin it from the app's own state. `padding`/`margin`
     inset the viewport before `content` is measured/painted; there's no
     `gap` -- a scroll has only one content subtree, nothing to space it
-    from."""
+    from.
+
+    `show_scrollbar`, on either axis: omitted, the bar is painted along
+    the scrolling edge whenever the content overflows. `True` also makes
+    the pane itself a Tab stop (and clickable to focus) that the arrow
+    keys along `axis`, PageUp/PageDown and Home/End scroll, as
+    `TextDisplay(show_scrollbar=True)` does. `False` paints no bar and
+    gives its gutter back to the content."""
 
     def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"id": node_id, "content": children["content"]}
@@ -602,6 +611,8 @@ def Scroll(
             payload["axis"] = axis
         if offset is not None:
             payload["offset"] = offset
+        if show_scrollbar is not None:
+            payload["show_scrollbar"] = show_scrollbar
         wire: Dict[str, Any] = {"scroll": payload}
         if padding is not None:
             wire["padding"] = padding
@@ -1371,6 +1382,8 @@ def Tree(
     on_select: Optional[Callable[[list[int]], None]] = None,
     on_selection: Optional[Callable[[list[list[int]]], None]] = None,
     on_context_menu: Optional[Callable[[list[int], Dict[str, float]], None]] = None,
+    on_row_action: Optional[Callable[[list[int], str], None]] = None,
+    row_actions: Optional[Sequence["TreeRowActions"]] = None,
     scroll_offset: Optional[int] = None,
     scroll_px: Optional[float] = None,
     window: Optional["ItemsWindow"] = None,
@@ -1397,7 +1410,14 @@ def Tree(
     `SelectionChanged`; `on_selection(paths)` on `SelectionSet` (with
     `selection_mode="Multi"`, a Ctrl/Cmd or Shift click);
     `on_context_menu(path, position)` on `ContextMenuRequested` (a
-    right-click).
+    right-click); `on_row_action(path, action_id)` on `RowAction` (a
+    click on one of that row's `row_actions` buttons -- the row itself is
+    not activated, selected, or expanded/collapsed).
+
+    `row_actions` is a list of `{"path": ..., "actions": [...]}` entries:
+    each `RowAction` paints at its row's right edge, before the badge. A
+    tree with any sends the `row_action_tree` wire kind; one without
+    sends a plain `tree`.
 
     `scroll_offset` is the first visible row, uncontrolled unless pinned:
     a wheel notch, a scrollbar gesture or a selection move into view
@@ -1440,7 +1460,11 @@ def Tree(
             payload["scroll_px"] = scroll_px
         if window is not None:
             payload["items_window"] = window
-        wire: Dict[str, Any] = {"id": node_id, "tree": payload}
+        wire: Dict[str, Any]
+        if row_actions:
+            wire = {"id": node_id, "row_action_tree": {"tree": payload, "row_actions": list(row_actions)}}
+        else:
+            wire = {"id": node_id, "tree": payload}
         _drag_role_wire(wire, draggable, drop_target, drag_payload_kind)
         return wire
 
@@ -1451,6 +1475,7 @@ def Tree(
         on_select=on_select,
         on_selection=on_selection,
         on_context_menu=on_context_menu,
+        on_row_action=on_row_action,
         on_scroll=on_scroll,
         on_rows_requested=on_rows_requested,
         **_drag_event_callbacks(
@@ -1587,7 +1612,7 @@ def Table(
     h_scroll: Optional[float] = None,
     selection_mode: str = "Single",
     selected_indices: Optional[list[int]] = None,
-    on_activate: Optional[Callable[[int], None]] = None,
+    on_activate: Optional[Callable[..., None]] = None,
     on_select: Optional[Callable[[int], None]] = None,
     on_header_click: Optional[Callable[[int], None]] = None,
     on_sort: Optional[Callable[[int, bool], None]] = None,
@@ -1595,9 +1620,10 @@ def Table(
     on_column_resized: Optional[Callable[[int, list[Optional[float]]], None]] = None,
     on_rows_requested: Optional[Callable[[int, int], None]] = None,
     on_selection: Optional[Callable[[list[int]], None]] = None,
-    on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    on_context_menu: Optional[Callable[..., None]] = None,
     on_header_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
-    on_click: Optional[Callable[[int, str], None]] = None,
+    on_click: Optional[Callable[..., None]] = None,
+    on_column_focus: Optional[Callable[[int], None]] = None,
     draggable: Optional[bool] = None,
     drop_target: Optional["DropTarget"] = None,
     drag_payload_kind: Optional[str] = None,
@@ -1657,11 +1683,20 @@ def Table(
     With `selection_mode="Multi"`, Ctrl/Cmd and Shift clicks, Shift+Up/Down,
     Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection and fire
     `on_selection(indices)` (`SelectionSet`); pass the set back as
-    `selected_indices` to paint it. `on_context_menu(idx, position)` fires
-    on a right-click (`ContextMenuRequested`), and `on_click(idx, button)`
-    on a middle or back/forward press (`RowClicked`).
+    `selected_indices` to paint it. `on_context_menu(idx, position, col)` fires
+    on a right-click (`ContextMenuRequested`), and `on_click(idx, button, col)`
+    on a middle or back/forward press (`RowClicked`) -- `col` is the column
+    under the pointer, accepted only by a callback whose own signature
+    takes it (an `on_context_menu(idx, position)`/`on_click(idx, button)`
+    written before `col` existed keeps working unchanged).
     `on_header_context_menu(col, position)` fires on a right-click on the
     header strip itself, rather than a row (`HeaderContextMenuRequested`).
+
+    `on_column_focus(col)` fires on `ColumnFocused`: Left/Right moving the
+    keyboard's column cursor, or a press landing on a different column
+    than it was last on. `on_activate`'s own trailing `col` (also accepted
+    only by a callback that declares it) is this same last-focused
+    column, not a field of `RowDoubleClicked`/`RowActivated` themselves.
 
     `draggable=True` arms this table as a drag source, `drop_target=True`
     (or `"rows"`/`"widget"`, naming the address scheme explicitly -- a bare
@@ -1732,6 +1767,7 @@ def Table(
         on_header_context_menu=on_header_context_menu,
         on_click=on_click,
         on_scroll=on_scroll,
+        on_column_focus=on_column_focus,
         **_drag_event_callbacks(
             on_drag_start, on_drag_over, on_drop, on_drag_started, on_dropped, on_drag_out=on_drag_out
         ),
@@ -1781,7 +1817,7 @@ def TableBody(
     h_scroll: Optional[float] = None,
     selection_mode: str = "Single",
     selected_indices: Optional[list[int]] = None,
-    on_activate: Optional[Callable[[int], None]] = None,
+    on_activate: Optional[Callable[..., None]] = None,
     on_select: Optional[Callable[[int], None]] = None,
     on_header_click: Optional[Callable[[int], None]] = None,
     on_sort: Optional[Callable[[int, bool], None]] = None,
@@ -1789,9 +1825,10 @@ def TableBody(
     on_column_resized: Optional[Callable[[int, list[Optional[float]]], None]] = None,
     on_rows_requested: Optional[Callable[[int, int], None]] = None,
     on_selection: Optional[Callable[[list[int]], None]] = None,
-    on_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
+    on_context_menu: Optional[Callable[..., None]] = None,
     on_header_context_menu: Optional[Callable[[int, Dict[str, float]], None]] = None,
-    on_click: Optional[Callable[[int, str], None]] = None,
+    on_click: Optional[Callable[..., None]] = None,
+    on_column_focus: Optional[Callable[[int], None]] = None,
 ) -> _MsvBody:
     """A `DataTable` section body for a `MultiSectionView`'s
     `MsvSection(body=...)` -- the wire-level `SectionBody::Table` a
@@ -1835,6 +1872,7 @@ def TableBody(
         on_header_context_menu=on_header_context_menu,
         on_click=on_click,
         on_scroll=on_scroll,
+        on_column_focus=on_column_focus,
     )
     return _MsvBody({"Table": table}, id=id, callbacks=callbacks)
 

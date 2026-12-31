@@ -5,7 +5,9 @@
 // and every callback fires from the real event a user's gesture produces
 // -- `onSort` from a header click, `onContextMenu` from a right-click,
 // `onColumnResized` from a divider drag, `onRowsRequested` from a windowed
-// table's `RowsRequested`.
+// table's `RowsRequested`, `onColumnFocus` from a press or Left/Right
+// moving the keyboard's column cursor, and `onContextMenu`/`onActivate`'s
+// own trailing `col` argument.
 //
 // Run against a built addon, e.g.:
 //
@@ -70,6 +72,7 @@ test("every field reaches the descriptor", () => {
     hScroll: 5,
     columnOverrides: [12.0, null],
     footer,
+    editing: { text: "al", cursor: 2 },
   });
   const t = table(h);
   assert.equal(t.get("selected_idx"), 1);
@@ -82,6 +85,7 @@ test("every field reaches the descriptor", () => {
   assert.equal(t.get("h_scroll"), 5);
   assert.deepEqual(t.get("column_overrides"), [12.0, null]);
   assert.deepEqual(t.get("footer"), footer);
+  assert.deepEqual(t.get("editing"), { text: "al", cursor: 2 });
 });
 
 test("minTotalWidth keeps a Flex column from being crushed on a narrow viewport", () => {
@@ -185,15 +189,46 @@ test("a header click fires onSort with the next direction", () => {
   assert.deepEqual(state.calls[state.calls.length - 1], [1, true]);
 });
 
-test("a right-click fires onContextMenu", () => {
-  const seen: Array<[number, unknown]> = [];
-  const h = ui({ onContextMenu: (idx: number, position: unknown) => seen.push([idx, position]) });
+test("a right-click fires onContextMenu with the column under the pointer", () => {
+  const seen: Array<[number, unknown, number | undefined]> = [];
+  const h = ui({ onContextMenu: (idx: number, position: unknown, col?: number) => seen.push([idx, position, col]) });
   rightClick(h, "bob");
   assert.deepEqual(
-    seen.map(([idx]) => idx),
-    [1],
+    seen.map(([idx, , col]) => [idx, col]),
+    [[1, 0]],
   );
   assert.ok("x" in (seen[0][1] as object) && "y" in (seen[0][1] as object));
+
+  rightClick(h, "40");
+  assert.deepEqual(
+    seen.map(([idx, , col]) => [idx, col]),
+    [[1, 0], [1, 1]],
+  );
+});
+
+test("a double-click fires onActivate with the last column the keyboard cursor or a press focused", () => {
+  const focused: number[] = [];
+  const activated: Array<[number, number | undefined]> = [];
+  const h = ui({
+    onColumnFocus: (col: number) => focused.push(col),
+    onActivate: (idx: number, col?: number) => activated.push([idx, col]),
+  });
+
+  // The click lands in "Name" (column 0), moving the keyboard's column
+  // cursor there for the first time, so it is reported too.
+  h.clickText("alice");
+  assert.deepEqual(focused, [0]);
+
+  // Right moves the cursor to "Age in years" (column 1).
+  h.press("Right");
+  assert.deepEqual(focused, [0, 1]);
+
+  // A double-click back on "Name" moves the cursor again before
+  // activating the row, and `onActivate`'s own `col` is that move, not
+  // a field of `RowDoubleClicked` itself.
+  h.doubleClickText("cleo");
+  assert.deepEqual(focused, [0, 1, 0]);
+  assert.deepEqual(activated, [[2, 0]]);
 });
 
 test("dragging a divider fires onColumnResized", () => {
@@ -322,4 +357,84 @@ test("RowsRequested for a widget with no onRowsRequested falls through to onEven
   const event = { RowsRequested: { id: "t", start: 5, count: 5 } };
   h.dispatch(event);
   assert.deepEqual(unclaimed, [event]);
+});
+
+// --- inline cell edit (F2 -> onEditRequest -> onEditChange -> onEditCommit/onEditCancel) ---
+//
+// Unlike `CellGrid`'s self-seeded start, `Table` doesn't know a cell's own
+// text, so F2 only asks the host for an edit (`onEditRequest`); the host
+// answers by setting `editing` to a fresh `CellEditState` seeded from its
+// own data, the same request/seed split
+// `quadraui/tests/widget_contract_data_table_editing.rs` drives directly
+// against the primitive.
+
+/** A harness over a `Table` whose host applies the inline-edit lifecycle onto its own row data, like a real app would. */
+function editableTable() {
+  const state = {
+    editing: null as { text: string; cursor?: number } | null,
+    rows: ROWS.map((r) => ({ cells: [...r.cells] })),
+  };
+  const requested: Array<[number, number]> = [];
+  const started: Array<[number, number, unknown]> = [];
+  const changed: Array<[number, number, unknown]> = [];
+  const committed: Array<[number, number, string]> = [];
+  const cancelled: Array<[number, number]> = [];
+  const view = () =>
+    Table(COLUMNS, state.rows, {
+      id: "t",
+      hasFocus: true,
+      editing: state.editing,
+      onEditRequest: (r: number, c: number) => {
+        requested.push([r, c]);
+        state.editing = { text: state.rows[r].cells[c].spans[0].text, cursor: 0 };
+      },
+      onEditStart: (r: number, c: number, edit: unknown) => {
+        started.push([r, c, edit]);
+        state.editing = edit as { text: string };
+      },
+      onEditChange: (r: number, c: number, edit: unknown) => {
+        changed.push([r, c, edit]);
+        state.editing = edit as { text: string };
+      },
+      onEditCommit: (r: number, c: number, text: string) => {
+        committed.push([r, c, text]);
+        state.rows[r].cells[c] = cell(text);
+        state.editing = null;
+      },
+      onEditCancel: (r: number, c: number) => {
+        cancelled.push([r, c]);
+        state.editing = null;
+      },
+    });
+  return { h: harness(new App(40, 12, { view })), state, requested, started, changed, committed, cancelled };
+}
+
+test("F2 after a click requests an edit the host seeds, and Enter commits the typed text", () => {
+  const { h, state, requested, committed } = editableTable();
+  h.clickText("alice");
+  h.press("F2");
+  assert.deepEqual(requested, [[0, 0]]);
+  assert.deepEqual(state.editing, { text: "alice", cursor: 0 });
+  assert.deepEqual(table(h).get("editing"), { text: "alice", cursor: 0 });
+
+  h.type("X");
+  assert.equal((state.editing as { text: string }).text, "Xalice");
+
+  h.press("Enter");
+  assert.deepEqual(committed, [[0, 0, "Xalice"]]);
+  assert.equal(state.editing, null);
+  assert.equal(table(h).get("editing"), null);
+  h.assertText("Xalice");
+});
+
+test("Escape cancels the edit without touching the row's data", () => {
+  const { h, state, cancelled } = editableTable();
+  h.clickText("bob");
+  h.press("F2");
+  h.type("!");
+
+  h.press("Escape");
+  assert.deepEqual(cancelled, [[1, 0]]);
+  assert.equal(state.editing, null);
+  h.assertText("bob");
 });

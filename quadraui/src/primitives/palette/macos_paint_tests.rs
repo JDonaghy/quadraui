@@ -268,6 +268,7 @@ fn item_icon_paints_left_of_the_label() {
         glyph: "\u{f15b}".into(),
         fallback: "F".into(),
         color: None,
+        image: None,
     });
     let surface = paint_via_backend(&p);
     let theme = Theme::default();

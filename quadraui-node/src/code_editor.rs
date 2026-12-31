@@ -4,9 +4,9 @@
 //! session (the real vim/VS Code keymap engine, undo, and the built-in
 //! `:`/`/`/`?` command line) every native binding exposes — see that
 //! type's own module doc for the full design (lean change events, the
-//! `includeText` escape hatch, why pointer/scroll input is out of
-//! scope). This file only decodes a JS value into what that type
-//! already speaks (`&str`, `serde_json::Value`) and re-encodes its
+//! `includeText` escape hatch, how a mouse press/drag/double-click/wheel
+//! scroll reaches it). This file only decodes a JS value into what that
+//! type already speaks (`&str`, `serde_json::Value`) and re-encodes its
 //! result back into JS (renaming its snake_case fields to camelCase,
 //! this binding's own convention); every behaviour lives there, shared
 //! with `quadraui-py`'s `CodeEditorHandle`.
@@ -15,12 +15,14 @@
 //! [`CodeEditorHandle::descriptor_json`]'s result as the same `"editor"`
 //! wire leaf `js/app/nodes.ts`'s `Editor()` already builds by hand —
 //! painting is unchanged from that builder's own native leaf; only where
-//! the descriptor's data comes from differs. Keyboard input reaches
+//! the descriptor's data comes from differs. Keyboard input, and a mouse
+//! press/drag/double-click/wheel scroll, reach
 //! [`CodeEditorHandle::handle_event`] the same way `Editor()`'s own doc
-//! prescribes for a "typed-in buffer": as the plain top-level
-//! `KeyPressed`/`CharTyped` `AppOptions.onEvent` already delivers for a
-//! focused, unclaimed key — `codeEditor.ts`'s `Document.handleKey` is
-//! that recipe, packaged.
+//! prescribes for a "typed-in buffer": as the plain top-level event
+//! `AppOptions.onEvent` already delivers for a focused, unclaimed key
+//! (`KeyPressed`/`CharTyped`), or the `Editor`-tagged pointer/wheel event
+//! the app's generic native-leaf routing already resolved — `codeEditor.ts`'s
+//! `Document.handleKey` is that recipe, packaged.
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -87,6 +89,40 @@ impl CodeEditorHandle {
         )
         .map_err(code_editor_error)?;
         Ok(Self { inner })
+    }
+
+    /// A second handle on this handle's own document — a fresh view with
+    /// its own cursor, selections, folds, mode, read-only flag and
+    /// decorations over the very same buffer, so an edit through either
+    /// is visible through the other immediately and both share one undo
+    /// history. See `CodeEditorHandle::share_document`.
+    #[napi(js_name = "shareDocument")]
+    pub fn share_document(&self) -> Result<CodeEditorHandle> {
+        let inner = self.inner.share_document().map_err(code_editor_error)?;
+        Ok(Self { inner })
+    }
+
+    /// Whether `other` edits the same document as this handle — see
+    /// `CodeEditorHandle::shares_document_with`.
+    #[napi(js_name = "sharesDocumentWith")]
+    pub fn shares_document_with(&self, other: &CodeEditorHandle) -> bool {
+        self.inner.shares_document_with(&other.inner)
+    }
+
+    /// Whether this handle refuses edits — see [`Self::set_read_only`].
+    #[napi(js_name = "readOnly")]
+    pub fn read_only(&self) -> bool {
+        self.inner.read_only()
+    }
+
+    /// Turns read-only mode on or off: while on, keys, the `:` command
+    /// line, `cut`, `paste`, `undo` and `redo` leave the document
+    /// unchanged and set the session message to say so; navigation,
+    /// selection, search and `copy` keep working, and `setText` still
+    /// replaces the text. Per handle, not per document.
+    #[napi(js_name = "setReadOnly")]
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.inner.set_read_only(read_only);
     }
 
     /// Whether the line-number gutter is shown.
@@ -175,6 +211,44 @@ impl CodeEditorHandle {
         self.inner.set_keymap(&keymap).map_err(code_editor_error)
     }
 
+    /// Which prompt is open right now, if any: `"command"` for the
+    /// built-in `:` line, `"search_forward"`/`"search_backward"` for
+    /// `/`/`?`, or `null` when none is open.
+    #[napi(js_name = "promptKind")]
+    pub fn prompt_kind(&self) -> Option<String> {
+        self.inner.prompt_kind().map(str::to_string)
+    }
+
+    /// The text typed into the open prompt so far, without its leading
+    /// `:`/`/`/`?` glyph — `null` when no prompt is open.
+    #[napi(js_name = "promptInput")]
+    pub fn prompt_input(&self) -> Option<String> {
+        self.inner.prompt_input()
+    }
+
+    /// The open prompt's own cursor, as a byte offset into
+    /// `promptInput` — `null` when no prompt is open.
+    #[napi(js_name = "promptCursor")]
+    pub fn prompt_cursor(&self) -> Option<u32> {
+        self.inner.prompt_cursor().map(|c| c as u32)
+    }
+
+    /// Opens the built-in search prompt with no key to synthesize —
+    /// `forward` true for `/`, false for `?` — for a host's own Find/
+    /// Find Previous menu item or toolbar button.
+    #[napi(js_name = "openSearch")]
+    pub fn open_search(&mut self, forward: bool) {
+        self.inner.open_search(forward);
+    }
+
+    /// Closes whichever prompt is open without acting on it, the same as
+    /// the user pressing Escape while typing one — for a host's own
+    /// Cancel affordance with no key to synthesize.
+    #[napi(js_name = "cancelPrompt")]
+    pub fn cancel_prompt(&mut self) {
+        self.inner.cancel_prompt();
+    }
+
     /// Informs the session of the real rendered viewport size, in cells.
     /// Optional: scroll-to-cursor behaves reasonably without it (a
     /// 200-line floor keeps `descriptorJson` painting a full first
@@ -182,6 +256,174 @@ impl CodeEditorHandle {
     #[napi(js_name = "setViewportSize")]
     pub fn set_viewport_size(&mut self, rows: u32, cols: u32) {
         self.inner.set_viewport_size(rows as usize, cols as usize);
+    }
+
+    /// Whether the view wraps long lines at the viewport edge instead of
+    /// scrolling horizontally.
+    #[napi]
+    pub fn wrap(&self) -> bool {
+        self.inner.wrap()
+    }
+
+    /// Turns line wrap on or off. Takes effect on the next
+    /// `descriptorJson`.
+    #[napi(js_name = "setWrap")]
+    pub fn set_wrap(&mut self, wrap: bool) {
+        self.inner.set_wrap(wrap);
+    }
+
+    /// Records `start..=end` as a fold region without opening or closing
+    /// it.
+    #[napi(js_name = "defineFold")]
+    pub fn define_fold(&mut self, start: u32, end: u32) {
+        self.inner.define_fold(start as usize, end as usize);
+    }
+
+    /// Closes the fold `start..=end`, hiding `start+1..=end` under the
+    /// always-visible header `start`.
+    #[napi(js_name = "closeFold")]
+    pub fn close_fold(&mut self, start: u32, end: u32) {
+        self.inner.close_fold(start as usize, end as usize);
+    }
+
+    /// Opens (reveals) the fold whose header is `start`, keeping its
+    /// definition for a later reclose.
+    #[napi(js_name = "openFold")]
+    pub fn open_fold(&mut self, start: u32) {
+        self.inner.open_fold(start as usize);
+    }
+
+    /// Opens every fold in the view, keeping every definition.
+    #[napi(js_name = "openAllFolds")]
+    pub fn open_all_folds(&mut self) {
+        self.inner.open_all_folds();
+    }
+
+    /// `{start, end}` for the closed fold whose header is `line`, or
+    /// `null`.
+    #[napi(js_name = "foldAt")]
+    pub fn fold_at(&self, line: u32) -> serde_json::Value {
+        self.inner.fold_at(line as usize)
+    }
+
+    /// Toggles the fold at `line`, like vim's `za`: opens the closed
+    /// fold around `line` if there is one; otherwise closes the
+    /// innermost fold already defined there, or — when nothing is
+    /// defined yet — an indent-derived range. Returns whether the view's
+    /// fold state changed.
+    #[napi(js_name = "toggleFold")]
+    pub fn toggle_fold(&mut self, line: u32) -> bool {
+        self.inner.toggle_fold(line as usize)
+    }
+
+    /// The column width the per-line indent guides in `descriptorJson`
+    /// draw a rule at every multiple of — `0` (the default) draws none.
+    #[napi(js_name = "indentWidth")]
+    pub fn indent_width(&self) -> u32 {
+        self.inner.indent_width() as u32
+    }
+
+    /// Sets `indentWidth`. Takes effect on the next `descriptorJson`.
+    #[napi(js_name = "setIndentWidth")]
+    pub fn set_indent_width(&mut self, indent_width: u32) {
+        self.inner.set_indent_width(indent_width as usize);
+    }
+
+    /// Adds a diagnostic over the buffer span `startLine:startCol` ..
+    /// `endLine:endCol`, painted through `descriptorJson`'s per-line
+    /// `diagnostics`/`diagnostic_gutter`, and shifted (or dropped) with
+    /// later edits. `severity` is one of `"error"`/`"warning"`/
+    /// `"information"`/`"hint"` (LSP's own four, worst first). Throws for
+    /// any other string. Returns the id a later `removeDiagnostic` takes
+    /// it back out with, as an `i64` rather than a bare `u64` — same
+    /// `applyOnQuit`/`endPowerSaveBlock` story in `lib.rs`: napi-rs maps
+    /// `i64` to/from a JS `number`, and this session's own decoration ids
+    /// fit well inside `i64::MAX` in practice.
+    #[napi(js_name = "setDiagnostic")]
+    pub fn set_diagnostic(
+        &mut self,
+        start_line: u32,
+        start_col: u32,
+        end_line: u32,
+        end_col: u32,
+        severity: String,
+        message: String,
+    ) -> Result<i64> {
+        let id = self
+            .inner
+            .set_diagnostic(
+                (
+                    (start_line as usize, start_col as usize),
+                    (end_line as usize, end_col as usize),
+                ),
+                &severity,
+                message,
+            )
+            .map_err(code_editor_error)?;
+        Ok(id as i64)
+    }
+
+    /// Removes the diagnostic `setDiagnostic` returned `id` for. Returns
+    /// whether it was still there to remove.
+    #[napi(js_name = "removeDiagnostic")]
+    pub fn remove_diagnostic(&mut self, id: i64) -> bool {
+        self.inner.remove_diagnostic(id as u64)
+    }
+
+    /// Drops every diagnostic at once.
+    #[napi(js_name = "clearDiagnostics")]
+    pub fn clear_diagnostics(&mut self) {
+        self.inner.clear_diagnostics();
+    }
+
+    /// Every diagnostic currently anchored to the document, in no
+    /// particular order; every `id` is a plain JS `number`.
+    #[napi]
+    pub fn diagnostics(&self) -> serde_json::Value {
+        self.inner.diagnostics()
+    }
+
+    /// Sets `line`'s inline annotation (virtual text shown after its
+    /// content — git blame, a plugin's own commentary, …), replacing
+    /// whatever annotation was on that line before — painted through
+    /// `descriptorJson`'s per-line `annotation_runs`. Returns the id a
+    /// later `removeAnnotation` takes it back out with — see
+    /// `setDiagnostic`'s own doc for why this is an `i64`.
+    #[napi(js_name = "setAnnotation")]
+    pub fn set_annotation(&mut self, line: u32, text: String) -> i64 {
+        self.inner.set_annotation(line as usize, text) as i64
+    }
+
+    /// Removes the annotation `setAnnotation` returned `id` for. Returns
+    /// whether it was still there to remove.
+    #[napi(js_name = "removeAnnotation")]
+    pub fn remove_annotation(&mut self, id: i64) -> bool {
+        self.inner.remove_annotation(id as u64)
+    }
+
+    /// Drops every annotation at once.
+    #[napi(js_name = "clearAnnotations")]
+    pub fn clear_annotations(&mut self) {
+        self.inner.clear_annotations();
+    }
+
+    /// Every annotation currently anchored to the document, in no
+    /// particular order; every `id` is a plain JS `number`.
+    #[napi]
+    pub fn annotations(&self) -> serde_json::Value {
+        self.inner.annotations()
+    }
+
+    /// `{open: {line, col}, close: {line, col}}` for the `()`/`[]`/`{}`
+    /// pair the primary cursor sits on right now, or `null` if it isn't
+    /// on one, or that one has no match in the buffer. Buffer positions,
+    /// independent of which rows are currently scrolled into view —
+    /// unlike `descriptorJson`'s own `bracket_match_positions`, which is
+    /// already mapped onto (and dropped when either side scrolls past)
+    /// the visible viewport.
+    #[napi(js_name = "bracketMatch")]
+    pub fn bracket_match(&self) -> serde_json::Value {
+        self.inner.bracket_match()
     }
 
     /// Undoes one step of the document's history, independent of the
@@ -261,8 +503,17 @@ impl CodeEditorHandle {
 
     /// Feeds one app-level `UiEvent` (as `AppOptions.onEvent`/the test
     /// harness's own event payload already shapes it) into the session —
-    /// a no-op reporting `consumed: false` for anything other than a
-    /// `KeyPressed`/`CharTyped`. `includeText` (default `true`, for a
+    /// a no-op reporting `consumed: false` for an event this session has
+    /// nothing to do with. Consumes a `KeyPressed`/`CharTyped`, and a
+    /// pointer press, drag, double-click or wheel scroll already
+    /// resolved into an `Editor`-tagged event — this never checks that
+    /// event's own literal target id against anything (this handle has
+    /// no real node id of its own to compare against), so a caller with
+    /// more than one `CodeEditor` on screen has to pick which one's
+    /// `handleEvent` an event reaches itself, exactly like it already
+    /// must for a `KeyPressed`, which carries no target at all;
+    /// `codeEditor.ts`'s own `Document.handleKey` doc has the recipe.
+    /// `includeText` (default `true`, for a
     /// caller that hasn't moved off the old whole-document payload)
     /// fetches the document's full text into the result's `text` field;
     /// `false` never does, not even on a real edit — see

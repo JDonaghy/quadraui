@@ -10,6 +10,25 @@ predating it (see `git log -- quadraui-py`); none of it is backfilled here.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-31
+### Added
+
+- `QuiAppActions.clipboard_read_text()`, `clipboard_read_primary_selection()`
+  and `clipboard_read_image()`: the read-side counterparts of the existing
+  `clipboard_write_text()`, applied immediately like it rather than queued,
+  so a registered handler (e.g. an Edit > Paste menu action) can read the
+  system clipboard without the `RuntimeError: Already borrowed` calling
+  `QuiApp`'s own clipboard methods directly from inside a handler raises
+  (#3931).
+
+### Fixed
+
+- The shell config's `title` is no longer silently inert on the TUI
+  backend: with `has_title_bar: true` and no `title_bar_view`, the title
+  bar band now shows `title` by default instead of staying blank. A
+  `title_bar_view` owns the whole band, so the default title never shows
+  through a view that leaves part of the band unpainted (#3749).
+
 ## [0.26.0] - 2026-12-28
 ### Added
 

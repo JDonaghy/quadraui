@@ -414,12 +414,8 @@ pub struct GtkBackend {
     /// two `MouseDown`s, not a coin-flip on `DoubleClickDetector`'s
     /// 400ms window. Mirrors `TuiBackend::double_click_folding` exactly.
     double_click_folding: bool,
-    /// Single owner of keyboard focus — see [`crate::focus`]'s module
-    /// doc. Mutated by [`Self::set_focus`] (whole-widget focus changes)
-    /// and by the shared Tab/Shift+Tab intercept in
-    /// [`crate::runtime::preprocess_event`] via
-    /// [`crate::runtime::PreprocessBackend::focus_tree_mut`]; read
-    /// elsewhere via [`Backend::focus_tree`].
+    /// Single owner of keyboard focus ([`crate::focus`]'s module doc) —
+    /// mutated by [`Self::set_focus`]/[`Self::set_focus_visible`] and the Tab/Shift+Tab intercept in [`crate::runtime::preprocess_event`]; read via [`Backend::focus_tree`].
     focus_tree: crate::focus::FocusTree,
     /// Backend-neutral caret-blink phase for `MultiSectionView` aux-row
     /// text inputs (`SectionAux::Input`/`Search`) — see
@@ -2105,6 +2101,10 @@ impl Backend for GtkBackend {
 
     fn set_focus(&mut self, id: Option<WidgetId>) -> bool {
         self.focus_tree.set_focus(id.map(|id| (id, None)))
+    }
+
+    fn set_focus_visible(&mut self, visible: bool) {
+        self.focus_tree.set_focus_visible(visible);
     }
 
     fn frame_capture(&mut self) -> Option<&mut crate::frame::FrameCapture> {
@@ -5802,6 +5802,7 @@ mod tests {
                 selected_indices: Vec::new(),
                 id: WidgetId::new("test:data-table-glyphs"),
                 columns: vec![crate::Column {
+                    detail: None,
                     title: String::new(),
                     width: crate::ColumnWidth::Flex(1.0),
                     align: crate::ColumnAlign::Left,
@@ -5823,6 +5824,7 @@ mod tests {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             };
             let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
             let header_height;
@@ -5886,6 +5888,7 @@ mod tests {
                 selected_indices: Vec::new(),
                 id: WidgetId::new("test:data-table"),
                 columns: vec![crate::Column {
+                    detail: None,
                     title: "col".to_string(),
                     width: crate::ColumnWidth::Flex(1.0),
                     align: crate::ColumnAlign::Left,
@@ -5910,6 +5913,7 @@ mod tests {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             };
             let rect = QRect::new(0.0, 0.0, W as f32, H as f32);
             {

@@ -36,8 +36,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quadraui_text::{
-    next_grapheme_col, prev_grapheme_col, Edit, Effect, Key, KeyOutcome, Modifiers, NamedKey, Pos,
-    Range, Selection, Selections, TextBuffer,
+    next_grapheme_col, prev_grapheme_col, CommandId, Edit, Effect, Key, KeyOutcome, Modifiers,
+    NamedKey, Pos, Range, Selection, Selections, TextBuffer,
 };
 
 use crate::comment::{self, CommentStyleOwned};
@@ -372,11 +372,11 @@ fn canonical_key(key: Key, mods: Modifiers, platform: Platform) -> Canonical {
         return Canonical::Key(key, mods);
     }
     let shift = mods.shift;
-    let with = |ctrl: bool, alt: bool| Modifiers {
-        shift,
-        ctrl,
-        alt,
-        cmd: false,
+    let with = |ctrl: bool, alt: bool| {
+        Modifiers::NONE
+            .with_shift(shift)
+            .with_ctrl(ctrl)
+            .with_alt(alt)
     };
     let to = |named: NamedKey, ctrl: bool| Canonical::Key(Key::Named(named), with(ctrl, false));
     match (mods.ctrl, mods.alt, mods.cmd) {
@@ -1071,7 +1071,7 @@ impl EditEngine {
             Key::Char(']') if plain_ctrl => vscode_indent(buf, sel, ctx),
             Key::Char('[') if plain_ctrl => vscode_outdent(buf, sel, ctx),
             Key::Char('g') | Key::Char('G') if plain_ctrl => {
-                return vec![Effect::HostCommand("goToLine".to_string(), Vec::new())];
+                return vec![Effect::host_command(CommandId::GO_TO_LINE, Vec::new())];
             }
             Key::Char('/') if plain_ctrl => vscode_toggle_comment(buf, sel, ctx),
             Key::Char('k') | Key::Char('K') if plain_ctrl => {
@@ -3407,55 +3407,31 @@ mod tests {
     use quadraui_text::VecBuffer;
 
     fn ctrl() -> Modifiers {
-        Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CTRL
     }
 
     fn shift() -> Modifiers {
-        Modifiers {
-            shift: true,
-            ..Modifiers::default()
-        }
+        Modifiers::SHIFT
     }
 
     fn alt() -> Modifiers {
-        Modifiers {
-            alt: true,
-            ..Modifiers::default()
-        }
+        Modifiers::ALT
     }
 
     fn shift_alt() -> Modifiers {
-        Modifiers {
-            shift: true,
-            alt: true,
-            ..Modifiers::default()
-        }
+        Modifiers::SHIFT | Modifiers::ALT
     }
 
     fn ctrl_shift() -> Modifiers {
-        Modifiers {
-            ctrl: true,
-            shift: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CTRL | Modifiers::SHIFT
     }
 
     fn cmd() -> Modifiers {
-        Modifiers {
-            cmd: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CMD
     }
 
     fn cmd_shift() -> Modifiers {
-        Modifiers {
-            cmd: true,
-            shift: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CMD | Modifiers::SHIFT
     }
 
     fn head_after<B: TextBuffer>(
@@ -4100,11 +4076,7 @@ mod tests {
         let mut engine = EditEngine::new();
         let mut sel = Selections::default();
 
-        let mods = Modifiers {
-            shift: true,
-            ctrl: true,
-            ..Modifiers::default()
-        };
+        let mods = Modifiers::SHIFT | Modifiers::CTRL;
         engine.handle_key(Key::Named(NamedKey::Right), mods, &mut buf, &mut sel, &ctx);
         assert_eq!(
             sel.primary(),
@@ -5203,11 +5175,7 @@ mod tests {
     // ── Multi-cursor ─────────────────────────────────────────────────────
 
     fn ctrl_alt() -> Modifiers {
-        Modifiers {
-            ctrl: true,
-            alt: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CTRL | Modifiers::ALT
     }
 
     #[test]
@@ -5546,11 +5514,7 @@ mod tests {
         let ctx = HostContext::default();
         let mut engine = EditEngine::new();
         let mut sel = Selections::default();
-        let ctrl_shift = Modifiers {
-            ctrl: true,
-            shift: true,
-            ..Modifiers::default()
-        };
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
         assert_eq!(
             engine.handle_key(Key::Char('z'), ctrl(), &mut buf, &mut sel, &ctx),
             vec![Effect::Undo { count: 1 }]

@@ -713,7 +713,7 @@ pub fn resolve_layout_node(
             let char_width = backend.char_width();
             let line_height = backend.line_height();
             let inner = tabs.spacing.inset(area, char_width, line_height);
-            let strip_height = (3.0 * line_height).min(inner.height);
+            let strip_height = crate::render::tabs_strip_height(backend).min(inner.height);
             let content_rect = Rect::new(
                 inner.x,
                 inner.y + strip_height,
@@ -749,8 +749,8 @@ pub fn resolve_layout_node(
             let inner = scroll_node
                 .spacing
                 .inset(area, metrics.char_width, metrics.line_height);
-            let (viewport, _track) =
-                scroll_viewport_and_track(inner, scroll_node.axis, metrics.line_height);
+            let gutter = scroll_node.scrollbar_gutter(metrics.line_height);
+            let (viewport, _track) = scroll_viewport_and_track(inner, scroll_node.axis, gutter);
             let content_len =
                 natural_main_length(backend, &scroll_node.content, scroll_node.axis, metrics);
             let visible_len = match scroll_node.axis {
@@ -1802,7 +1802,7 @@ mod tests {
     use crate::layout::{
         LayoutContainer, LayoutLeaf, LayoutNode, LayoutSplit, LayoutTabEntry, LeafDescriptor,
     };
-    use crate::render::{collect_leaf_tooltips, draw_bands, paint_layout};
+    use crate::render::{collect_leaf_tooltips, draw_bands, paint_layout, tabs_strip_height};
     use quadraui::Spacing;
 
     /// A [`BindingHost::widgets`] map holding just `button` under its
@@ -2209,6 +2209,7 @@ mod tests {
                 offset: self.offset,
                 content: Box::new(content),
                 spacing: Default::default(),
+                show_scrollbar: None,
             });
             resolve_layout_node(&self.engine, backend, area, &mut node);
             let mut hits = Vec::new();
@@ -2350,6 +2351,7 @@ mod tests {
                 offset: self.offset,
                 content: Box::new(styled_content),
                 spacing: Default::default(),
+                show_scrollbar: None,
             });
             resolve_layout_node(&self.engine, backend, area, &mut node);
             let mut hits = Vec::new();
@@ -3393,6 +3395,167 @@ mod tests {
         }
     }
 
+    /// [`toolbar_hover_logic`]'s strip wrapped in a `title_bar` leaf
+    /// ([`LayoutNode::TitleBarContent`]) that fills a band `band_rows`
+    /// tall — taller than the one row the strip's labels paint on, the
+    /// shape a toolbar filling a window's title band has — with a
+    /// `body_rows`-tall button below it (`band_first`) or above it.
+    fn title_bar_toolbar_logic(
+        clock: Rc<Cell<u64>>,
+        delay_ms: u64,
+        band_first: bool,
+    ) -> TreeHoverHostLogic<HoverLogSink> {
+        let mut logic = toolbar_hover_logic(clock, delay_ms);
+        let LayoutNode::Row(mut row) = std::mem::replace(
+            &mut logic.tree,
+            LayoutNode::Row(LayoutContainer::new(Vec::new(), Spacing::default())),
+        ) else {
+            unreachable!("toolbar_hover_logic's tree is a one-leaf row");
+        };
+        let strip = row.children.remove(0).node;
+        let leaf = |id: &str, label: &str| {
+            LayoutNode::Leaf(LayoutLeaf {
+                id: format!("leaf:{id}"),
+                descriptor: LeafDescriptor::Widget {
+                    kind: "button",
+                    widget: Rc::new(Button::new(WidgetId::new(id), label)),
+                },
+            })
+        };
+        let band = LayoutNode::Row(LayoutContainer::new(
+            vec![
+                leaf("title", "Title"),
+                LayoutNode::TitleBarContent(Box::new(strip)),
+            ],
+            Spacing::default(),
+        ));
+        let body = leaf("body", "Body");
+        let children = if band_first {
+            vec![band, body]
+        } else {
+            vec![body, band]
+        };
+        logic.tree = LayoutNode::Column(LayoutContainer::new(children, Spacing::default()));
+        logic
+    }
+
+    /// Hovers `point`, lets the delay elapse, and returns the painted
+    /// rect of the tooltip's `text`.
+    fn tooltip_bounds_after_hover(
+        driver: &mut TuiDriver<TreeHoverHostLogic<HoverLogSink>>,
+        clock: &Cell<u64>,
+        point: Point,
+        text: &str,
+    ) -> Rect {
+        // Leave the strip first so every hover restarts the delay.
+        driver.dispatch(UiEvent::MouseMoved {
+            position: Point::new(0.0, 0.0),
+            buttons: ButtonMask::default(),
+        });
+        driver.render();
+        driver.dispatch(UiEvent::MouseMoved {
+            position: point,
+            buttons: ButtonMask::default(),
+        });
+        driver.render();
+        assert!(
+            !driver.screen_contains(text),
+            "{point:?}: shown before the delay"
+        );
+        clock.set(clock.get() + 500);
+        driver.tick();
+        driver
+            .find_bounds(text)
+            .unwrap_or_else(|| panic!("{point:?}: tooltip {text:?} never painted"))
+    }
+
+    /// A toolbar button in a `title_bar` leaf taller than the button
+    /// shows its tooltip right below the button's painted label row, not
+    /// below the far edge of the band, and at the same place wherever in
+    /// the button's slot the pointer rests.
+    #[test]
+    fn title_bar_toolbar_tooltip_sits_directly_below_the_hovered_button() {
+        let clock = Rc::new(Cell::new(0u64));
+        let logic = title_bar_toolbar_logic(clock.clone(), 500, true);
+        let mut driver = TuiDriver::new(logic, 80, 20);
+        driver.render();
+        let button = driver
+            .find_bounds("Grid")
+            .expect("the strip's Grid button paints");
+        let strip = driver
+            .app()
+            .engine
+            .hit_map()
+            .iter()
+            .find_map(|hit| match hit {
+                PaintedHit::Widget { id, area, .. } if *id == WidgetId::new("leaf:strip") => {
+                    Some(*area)
+                }
+                _ => None,
+            })
+            .expect("the strip paints a hit");
+        assert!(
+            strip.height > button.height + 3.0,
+            "the band must be taller than the button for this test to mean anything: \
+             band {strip:?}, button {button:?}"
+        );
+
+        let points = [
+            Point::new(button.x, button.y),
+            Point::new(button.x + button.width - 1.0, button.y),
+            // Still the Grid button's slot, rows below its label.
+            Point::new(button.x + 1.0, button.y + 4.0),
+        ];
+        let tips: Vec<Rect> = points
+            .iter()
+            .map(|p| tooltip_bounds_after_hover(&mut driver, &clock, *p, "as Icons"))
+            .collect();
+        for (point, tip) in points.iter().zip(&tips) {
+            assert_eq!(
+                *tip, tips[0],
+                "the tooltip's place must not depend on the pointer ({point:?})"
+            );
+        }
+        let tip = tips[0];
+        // One row of margin and one of border between the label row and
+        // the tooltip's text.
+        assert_eq!(
+            tip.y,
+            button.y + button.height + 2.0,
+            "tooltip {tip:?} must sit directly below the button {button:?}"
+        );
+        assert!(
+            tip.x < button.x + button.width && tip.x + tip.width > button.x,
+            "tooltip {tip:?} must sit under the button {button:?}"
+        );
+    }
+
+    /// With no room below the button — a `title_bar` band at the bottom
+    /// of the window — the tooltip goes directly above it instead,
+    /// inside the window.
+    #[test]
+    fn title_bar_toolbar_tooltip_flips_above_when_there_is_no_room_below() {
+        let clock = Rc::new(Cell::new(0u64));
+        let logic = title_bar_toolbar_logic(clock.clone(), 500, false);
+        let mut driver = TuiDriver::new(logic, 80, 8);
+        driver.render();
+        let button = driver
+            .find_bounds("Grid")
+            .expect("the strip's Grid button paints");
+        let tip = tooltip_bounds_after_hover(
+            &mut driver,
+            &clock,
+            Point::new(button.x, button.y),
+            "as Icons",
+        );
+        assert_eq!(
+            tip.y,
+            button.y - 3.0,
+            "tooltip {tip:?} must sit directly above the button {button:?}: \
+             its text, then its bottom border, then one row of margin"
+        );
+    }
+
     /// The synthesized hover pair over a toolbar names the button under
     /// the pointer as a `widget_part` hit, so moving between two buttons of
     /// the same strip is a `MouseLeft`/`MouseEntered` pair, each naming its
@@ -3746,6 +3909,27 @@ mod tests {
         let mut resolved = test_layout_tabs(vec![false, true, false]);
         resolve_layout_tabs_active(&engine, &mut resolved);
         assert_eq!(resolved.selected, 1);
+    }
+
+    /// A `"tabs"` node's content starts exactly one row below its strip on
+    /// a cell grid — [`tabs_strip_height`] resolves to one row there, not
+    /// three — and a click on that first content row reaches the content
+    /// widget rather than missing into the strip or empty space, proving
+    /// `paint_layout`'s `LayoutNode::Tabs` arm and this module's own
+    /// `resolve_layout_node` arm agree on the same shared height.
+    #[test]
+    fn resolve_layout_node_tabs_content_starts_one_row_below_the_strip_on_a_cell_grid() {
+        let backend = TuiBackend::new();
+        let strip_height = tabs_strip_height(&backend);
+        assert_eq!(strip_height, 1.0, "one row on a cell grid, not three");
+
+        let engine = InteractionEngine::new();
+        paint_tabs(&engine, test_layout_tabs(vec![true, false, false]));
+        let hits = engine.hit_map();
+        let point = Point::new(2.0, strip_height);
+        let (id, _) = crate::hit::hit_test_painted(&hits, point)
+            .expect("a click one row below the strip must hit the content widget");
+        assert_eq!(id, WidgetId::new("content-0-btn"));
     }
 
     /// Nothing stored for an id under any shape — e.g. one that was never

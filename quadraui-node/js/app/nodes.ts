@@ -86,6 +86,7 @@ import type {
   Toolbar as ToolbarDescriptor,
   ToolbarVAlign,
   TreeRow as TreeRowDescriptor,
+  TreeRowActions,
   TreeStyle,
   TreeTableControllerNode as TreeTableControllerNodeDescriptor,
   ValidationState,
@@ -384,6 +385,12 @@ export interface SplitOptions extends LayoutOptions {
    * paints `┃`/`━`. Pixel backends paint their thin sash regardless.
    */
   divider?: DividerValue;
+  /**
+   * Fires for each move of this divider's drag (`SplitDividerDragged`),
+   * after the framework has already applied it -- for an app that
+   * persists the layout, or pins `ratio` from its own state.
+   */
+  onResize?: (ratio: number) => void;
 }
 
 /**
@@ -393,7 +400,7 @@ export interface SplitOptions extends LayoutOptions {
  * no state this layer needs to track; see `QuiApp.widgetState`'s own doc.
  */
 export function Split(first: Renderable, second: Renderable, options: SplitOptions = {}): Node {
-  const { id = null, orientation = "horizontal", ratio = 0.5, firstMin, secondMin, divider } = options;
+  const { id = null, orientation = "horizontal", ratio = 0.5, firstMin, secondMin, divider, onResize } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = {
@@ -409,7 +416,115 @@ export function Split(first: Renderable, second: Renderable, options: SplitOptio
     return { split: payload };
   }
 
-  return sized({ kind: "split", id, callbacks: {}, children: { first, second }, build }, options);
+  const callbacks = callbacksFrom({
+    // `SplitDividerDragged` carries a `split_index` for every split kind
+    // (`SplitTree`'s own pre-order index among its dividers); a plain
+    // `Split` has exactly one divider, so it's dropped here.
+    on_resize: onResize !== undefined ? ((_splitIndex: number, ratio: number) => onResize(ratio)) as AnyCallback : undefined,
+  });
+  return sized({ kind: "split", id, callbacks, children: { first, second }, build }, options);
+}
+
+/**
+ * One `SplitTree` node: a leaf pane (built by {@link SplitTreeLeaf}) or a
+ * nested split (built by {@link SplitTreeSplit}) -- never constructed
+ * directly.
+ */
+export type SplitTreeSpec =
+  | { readonly isLeaf: true; readonly content: Renderable }
+  | {
+      readonly isLeaf: false;
+      readonly first: SplitTreeSpec;
+      readonly second: SplitTreeSpec;
+      readonly orientation: "horizontal" | "vertical";
+      readonly ratio: number;
+      readonly divider?: DividerValue;
+    };
+
+/** A {@link SplitTree} pane holding `content`. */
+export function SplitTreeLeaf(content: Renderable): SplitTreeSpec {
+  return { isLeaf: true, content };
+}
+
+export interface SplitTreeSplitOptions {
+  orientation?: "horizontal" | "vertical";
+  ratio?: number;
+  /** Same line family {@link SplitOptions.divider} documents. */
+  divider?: DividerValue;
+}
+
+/**
+ * A {@link SplitTree} divider between two sub-trees (each a
+ * {@link SplitTreeLeaf} or another {@link SplitTreeSplit}). `ratio` is the
+ * first side's share, read back as uncontrolled the same way {@link Split}'s
+ * own `ratio` is.
+ */
+export function SplitTreeSplit(first: SplitTreeSpec, second: SplitTreeSpec, options: SplitTreeSplitOptions = {}): SplitTreeSpec {
+  const { orientation = "horizontal", ratio = 0.5, divider } = options;
+  return { isLeaf: false, first, second, orientation, ratio, divider };
+}
+
+/** Collects every leaf's `content`, in pre-order, into `out`. */
+function splitTreeLeaves(spec: SplitTreeSpec, out: Renderable[]): void {
+  if (spec.isLeaf) {
+    out.push(spec.content);
+    return;
+  }
+  splitTreeLeaves(spec.first, out);
+  splitTreeLeaves(spec.second, out);
+}
+
+/**
+ * `spec` -> the wire `SplitTreeNode`, substituting each leaf's resolved
+ * child (from `leaves`, in the same pre-order `splitTreeLeaves` walked) for
+ * its own unresolved `content`. `cursor` is a one-element array used as a
+ * mutable index across the recursion.
+ */
+function splitTreeWire(spec: SplitTreeSpec, leaves: unknown[], cursor: [number]): Record<string, unknown> {
+  if (spec.isLeaf) {
+    const leaf = leaves[cursor[0]];
+    cursor[0] += 1;
+    return { leaf };
+  }
+  const payload: Record<string, unknown> = {
+    orientation: spec.orientation,
+    ratio: spec.ratio,
+    first: splitTreeWire(spec.first, leaves, cursor),
+    second: splitTreeWire(spec.second, leaves, cursor),
+  };
+  if (spec.divider !== undefined) payload.divider = spec.divider;
+  return { split: payload };
+}
+
+export interface SplitTreeOptions extends LayoutOptions {
+  id?: string;
+  /**
+   * Fires for each move of any divider's drag (`SplitDividerDragged`),
+   * where `splitIndex` is the pre-order index of the dragged
+   * {@link SplitTreeSplit} node among `root`'s own splits.
+   */
+  onResize?: (splitIndex: number, ratio: number) => void;
+}
+
+/**
+ * An N-pane tiling layout (`split_tree`): `root` is a
+ * {@link SplitTreeLeaf}`(content)` or a {@link SplitTreeSplit}`(first,
+ * second, options)` nesting more of either. Every divider is draggable; a
+ * drag persists in the framework's widget-state store the same way
+ * {@link Split}'s does.
+ */
+export function SplitTree(root: SplitTreeSpec, options: SplitTreeOptions = {}): Node {
+  const { id = null, onResize } = options;
+
+  const leaves: Renderable[] = [];
+  splitTreeLeaves(root, leaves);
+
+  function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
+    return { split_tree: { id: nodeId, root: splitTreeWire(root, children.leaves as unknown[], [0]) } };
+  }
+
+  const callbacks = callbacksFrom({ on_resize: onResize as AnyCallback | undefined });
+  return sized({ kind: "split_tree", id, callbacks, children: { leaves }, build }, options);
 }
 
 export interface ColumnOptions extends LayoutOptions {
@@ -499,6 +614,7 @@ export interface ScrollOptions extends LayoutOptions {
   id?: string;
   axis?: LayoutScrollPayload["axis"];
   offset?: LayoutScrollPayload["offset"];
+  showScrollbar?: boolean;
   padding?: PaddingValue;
   margin?: number;
 }
@@ -513,14 +629,22 @@ export interface ScrollOptions extends LayoutOptions {
  * it from the app's own state. `padding`/`margin` inset the viewport
  * before `content` is measured/painted; there's no `gap` -- a scroll has
  * only one content subtree, nothing to space it from.
+ *
+ * `showScrollbar`, on either axis: omitted, the bar is painted along the
+ * scrolling edge whenever the content overflows. `true` also makes the
+ * pane itself a Tab stop (and clickable to focus) that the arrow keys
+ * along `axis`, PageUp/PageDown and Home/End scroll, as
+ * a Rust `TextDisplay` with `show_scrollbar` does. `false` paints no bar and gives
+ * its gutter back to the content.
  */
 export function Scroll(content: Renderable, options: ScrollOptions = {}): Node {
-  const { id = null, axis, offset, padding, margin } = options;
+  const { id = null, axis, offset, showScrollbar, padding, margin } = options;
 
   function build(nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
     const payload: Record<string, unknown> = { id: nodeId, content: children.content };
     if (axis !== undefined && axis !== "vertical") payload.axis = axis;
     if (offset !== undefined) payload.offset = offset;
+    if (showScrollbar !== undefined) payload.show_scrollbar = showScrollbar;
     const wire: Record<string, unknown> = { scroll: payload };
     if (padding !== undefined) wire.padding = padding;
     if (margin !== undefined) wire.margin = margin;
@@ -530,7 +654,7 @@ export function Scroll(content: Renderable, options: ScrollOptions = {}): Node {
   return sized({ kind: "scroll", id, callbacks: {}, children: { content }, build }, options);
 }
 
-interface TabSpec {
+export interface TabSpec {
   content: Renderable;
   title: string;
   id?: string;
@@ -787,6 +911,19 @@ export interface TreeOptions extends Omit<LayoutOptions, "style"> {
   onSelect?: (path: TreePath) => void;
   onSelection?: (paths: TreePath[]) => void;
   onContextMenu?: (path: TreePath, position: Point) => void;
+  /**
+   * Per-row action buttons, by row path: each entry's `actions` paint at
+   * that row's right edge, before its badge, and a click on one fires
+   * `onRowAction` instead of clicking the row. A tree with any sends the
+   * `row_action_tree` wire kind; one without sends a plain `tree`.
+   */
+  rowActions?: TreeRowActions[];
+  /**
+   * Fires on `RowAction`: a click on one of that row's `rowActions`
+   * buttons. The row itself is not activated, selected, or
+   * expanded/collapsed.
+   */
+  onRowAction?: (path: TreePath, actionId: string) => void;
   /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
   onScroll?: (scrollOffset: number) => void;
   /**
@@ -808,8 +945,9 @@ export interface TreeOptions extends Omit<LayoutOptions, "style"> {
  * `onActivate` on `RowDoubleClicked`; `onSelect` on `SelectionChanged`;
  * `onSelection(paths)` on `SelectionSet` (with `selectionMode: "Multi"`, a
  * Ctrl/Cmd or Shift click); `onContextMenu(path, position)` on
- * `ContextMenuRequested` (a right-click); `onScroll(scrollOffset)` on
- * `ScrollChanged` -- see `scrollOffset`'s own doc.
+ * `ContextMenuRequested` (a right-click); `onRowAction(path, actionId)` on
+ * `RowAction` (a click on a row's `rowActions` button); `onScroll(scrollOffset)`
+ * on `ScrollChanged` -- see `scrollOffset`'s own doc.
  *
  * With `window` set, the tree asks for more rows through
  * `onRowsRequested(start, count)` (`RowsRequested`), the same protocol
@@ -826,12 +964,14 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     scrollOffset,
     scrollPx,
     window,
+    rowActions,
     onClick,
     onToggleExpand,
     onActivate,
     onSelect,
     onSelection,
     onContextMenu,
+    onRowAction,
     onScroll,
     onRowsRequested,
   } = options;
@@ -848,6 +988,9 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
     if (scrollPx !== undefined) payload.scroll_px = scrollPx;
     if (window !== undefined) payload.items_window = window;
+    if (rowActions !== undefined && rowActions.length > 0) {
+      return { id: nodeId, row_action_tree: { tree: payload, row_actions: rowActions } };
+    }
     return { id: nodeId, tree: payload };
   }
 
@@ -858,6 +1001,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     on_select: onSelect as AnyCallback | undefined,
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
+    on_row_action: onRowAction as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
     on_rows_requested: onRowsRequested as AnyCallback | undefined,
   });
@@ -935,17 +1079,49 @@ export interface TableOptions extends LayoutOptions, DragRoleOptions {
    * is one row); when set it wins over `scrollOffset`.
    */
   scrollPx?: number | null;
-  onActivate?: (idx: number) => void;
+  /**
+   * The in-progress inline edit of the keyboard column cursor's cell, if
+   * any -- `onEditStart`/`onEditChange`'s last `edit`, `null` after a
+   * commit or cancel. The same uncontrolled-unless-pinned convention
+   * `CellGrid.editing` documents.
+   */
+  editing?: CellEditState | null;
+  /**
+   * Fires on `RowDoubleClicked` or `RowActivated` (a mouse double-click
+   * and an Enter-to-activate both mean "open this row"). `col` is the
+   * last column a press or Left/Right (`onColumnFocus`) landed the
+   * keyboard's column cursor on -- `undefined` when the table has never
+   * reported one.
+   */
+  onActivate?: (idx: number, col?: number) => void;
   onSelect?: (idx: number) => void;
   onHeaderClick?: (col: number) => void;
   onSort?: (col: number, ascending: boolean) => void;
   onColumnResized?: (col: number, overrides: (number | null)[]) => void;
   onRowsRequested?: (start: number, count: number) => void;
   onSelection?: (indices: number[]) => void;
-  onContextMenu?: (idx: number, position: Point) => void;
-  onClick?: (idx: number, button: MouseButton) => void;
+  /** `col` is the column under the pointer, `undefined` when the press landed outside every column. */
+  onContextMenu?: (idx: number, position: Point, col?: number) => void;
+  /** `col` is the column under the pointer, `undefined` when the press landed outside every column. */
+  onClick?: (idx: number, button: MouseButton, col?: number) => void;
   /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
   onScroll?: (scrollOffset: number) => void;
+  /**
+   * Fires on `ColumnFocused`: Left/Right moved the keyboard's column
+   * cursor, or a press (a click, a right-click, a double-click) landed
+   * on a column other than the one it was last on.
+   */
+  onColumnFocus?: (col: number) => void;
+  /** F2 at the keyboard cursor with no edit already active -- answer by setting `editing` (`CellEditRequested`). */
+  onEditRequest?: (row: number, col: number) => void;
+  /** An inline edit began, self-seeded with that cell's own current text (`CellEditStarted`). */
+  onEditStart?: (row: number, col: number, edit: CellEditState) => void;
+  /** Each keystroke of the in-progress edit (`CellEditChanged`). */
+  onEditChange?: (row: number, col: number, edit: CellEditState) => void;
+  /** Enter or Tab confirmed the in-progress edit (`CellEditCommitted`). */
+  onEditCommit?: (row: number, col: number, text: string) => void;
+  /** Escape cancelled the in-progress edit (`CellEditCancelled`). */
+  onEditCancel?: (row: number, col: number) => void;
 }
 
 function sortWire(sort: TableSort | undefined): [number, SortDirection] | null {
@@ -986,12 +1162,18 @@ function nextSortAscending(sort: [number, SortDirection] | null, col: number): b
  * With `selectionMode: "Multi"`, Ctrl/Cmd and Shift clicks, Shift+Up/Down,
  * Ctrl/Cmd+A and Ctrl+Space/Insert grow a multi-selection and fire
  * `onSelection(indices)` (`SelectionSet`); pass the set back as
- * `selectedIndices` to paint it. `onContextMenu(idx, position)` fires on a
- * right-click (`ContextMenuRequested`), and `onClick(idx, button)` on a
- * middle or back/forward press (`RowClicked`). `onScroll(scrollOffset)`
+ * `selectedIndices` to paint it. `onContextMenu(idx, position, col)` fires on a
+ * right-click (`ContextMenuRequested`), and `onClick(idx, button, col)` on a
+ * middle or back/forward press (`RowClicked`) -- `col` is the column under
+ * the pointer. `onScroll(scrollOffset)`
  * fires on `ScrollChanged` -- see `TableOptions.scrollOffset`'s own doc;
  * write it back onto `scrollOffset` to keep the position across a
  * re-render, including one that remounts this id after it left the tree.
+ *
+ * `onColumnFocus(col)` fires on `ColumnFocused`: Left/Right moving the
+ * keyboard's column cursor, or a press landing on a different column than
+ * it was last on. `onActivate`'s own `col` is this same last-focused
+ * column, not a field of `RowDoubleClicked`/`RowActivated` themselves.
  *
  * `draggable: true` arms this table as a drag source, `dropTarget: true`/
  * `"rows"` as a drop target -- see {@link DragRoleOptions} for
@@ -1002,6 +1184,21 @@ function nextSortAscending(sort: [number, SortDirection] | null, col: number): b
  * viewport is narrower -- a horizontal scrollbar appears instead of
  * crushing a `Flex` column to its minimum; `hScroll` is the scroll
  * position along it.
+ *
+ * `editing` carries the in-progress inline edit of the keyboard column
+ * cursor's cell, the same uncontrolled-unless-pinned shape
+ * {@link CellGridOptions.editing} documents. F2 with no edit already
+ * active fires `onEditRequest(row, col)` (`CellEditRequested`); unlike
+ * {@link CellGridOptions.onEditStart}'s own self-seeded start, the table
+ * does not know the cell's text itself, so the host answers by setting
+ * `editing` to a fresh `CellEditState` seeded from its own data.
+ * `onEditStart(row, col, edit)` (`CellEditStarted`) is reserved the same
+ * way for a gesture that already knows the cell's text and needs no
+ * round trip. Each keystroke of an open edit fires `onEditChange(row,
+ * col, edit)` (`CellEditChanged`); keep writing the latest `edit` back as
+ * `editing`. Enter or Tab fires `onEditCommit(row, col, text)`
+ * (`CellEditCommitted`) and Escape fires `onEditCancel(row, col)`
+ * (`CellEditCancelled`) -- both clear `editing` back to `null`.
  */
 /**
  * The `DataTable` wire object {@link Table}'s own `build` embeds under
@@ -1034,6 +1231,7 @@ function dataTablePayload(
     selectedIndices,
     scrollOffset,
     scrollPx,
+    editing,
   } = options;
   const table: Record<string, unknown> = {
     id: widgetId,
@@ -1057,12 +1255,31 @@ function dataTablePayload(
   if (window !== undefined) table.items_window = window;
   if (scrollOffset !== undefined) table.scroll_offset = scrollOffset;
   if (scrollPx !== undefined) table.scroll_px = scrollPx;
+  if (editing !== undefined) table.editing = editing;
   return table;
 }
 
 export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableOptions = {}): Node {
-  const { id = null, sort, onActivate, onSelect, onHeaderClick, onSort, onColumnResized, onRowsRequested, onSelection, onContextMenu, onClick, onScroll } =
-    options;
+  const {
+    id = null,
+    sort,
+    onActivate,
+    onSelect,
+    onHeaderClick,
+    onSort,
+    onColumnResized,
+    onRowsRequested,
+    onSelection,
+    onContextMenu,
+    onClick,
+    onScroll,
+    onColumnFocus,
+    onEditRequest,
+    onEditStart,
+    onEditChange,
+    onEditCommit,
+    onEditCancel,
+  } = options;
   const wireSort = sortWire(sort);
 
   function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
@@ -1090,6 +1307,12 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
+    on_column_focus: onColumnFocus as AnyCallback | undefined,
+    on_edit_request: onEditRequest as AnyCallback | undefined,
+    on_edit_start: onEditStart as AnyCallback | undefined,
+    on_edit_change: onEditChange as AnyCallback | undefined,
+    on_edit_commit: onEditCommit as AnyCallback | undefined,
+    on_edit_cancel: onEditCancel as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
   return sized({ kind: "data_table", id, callbacks, children: {}, build }, options);
@@ -1131,8 +1354,26 @@ export type TableBodyOptions = Omit<TableOptions, keyof LayoutOptions | keyof Dr
  * `extraCallbacks`.
  */
 export function TableBody(columns: ColumnDescriptor[], rows: DataRowDescriptor[], options: TableBodyOptions): MsvBody {
-  const { id, sort, onActivate, onSelect, onHeaderClick, onSort, onColumnResized, onRowsRequested, onSelection, onContextMenu, onClick, onScroll } =
-    options;
+  const {
+    id,
+    sort,
+    onActivate,
+    onSelect,
+    onHeaderClick,
+    onSort,
+    onColumnResized,
+    onRowsRequested,
+    onSelection,
+    onContextMenu,
+    onClick,
+    onScroll,
+    onColumnFocus,
+    onEditRequest,
+    onEditStart,
+    onEditChange,
+    onEditCommit,
+    onEditCancel,
+  } = options;
   const wireSort = sortWire(sort);
   const headerClick =
     onSort === undefined
@@ -1151,6 +1392,12 @@ export function TableBody(columns: ColumnDescriptor[], rows: DataRowDescriptor[]
     on_context_menu: onContextMenu as AnyCallback | undefined,
     on_click: onClick as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
+    on_column_focus: onColumnFocus as AnyCallback | undefined,
+    on_edit_request: onEditRequest as AnyCallback | undefined,
+    on_edit_start: onEditStart as AnyCallback | undefined,
+    on_edit_change: onEditChange as AnyCallback | undefined,
+    on_edit_commit: onEditCommit as AnyCallback | undefined,
+    on_edit_cancel: onEditCancel as AnyCallback | undefined,
   });
   return { wire: { Table: dataTablePayload(id, columns, rows, options, wireSort) }, id, callbacks };
 }

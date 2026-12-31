@@ -3,7 +3,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { ShellApp, Button, Column, Text } = require("@quadraui/node/app");
+const { ShellApp, Button, Column, Row, Text } = require("@quadraui/node/app");
 const { harness } = require("@quadraui/node/testing");
 
 const SHELL_CONFIG = {
@@ -113,6 +113,32 @@ test("titleBarView and statusBarView paint into the title and status bars and re
   assert.deepEqual(state, { title: 1, status: 1 });
 });
 
+test("the config title paints into the title bar when no titleBarView is given", () => {
+  const app = new ShellApp(100, 30, {
+    view: () => Text("main content"),
+    shell: { config: FULL_CONFIG },
+  });
+  const h = harness(app);
+  h.assertText(SHELL_CONFIG.title, "main content");
+  const lines = h.screenLines();
+  assert.ok(lines[0].includes(SHELL_CONFIG.title), "title bar is the top row");
+});
+
+test("a narrow titleBarView owns the whole band, and the config title does not bleed through", () => {
+  const app = new ShellApp(100, 30, {
+    view: () => Text("main content"),
+    shell: {
+      config: FULL_CONFIG,
+      // A `Row` paints only the cells its children take, unlike a bare
+      // `Text`, which fills its whole rect and would hide any bleed-through.
+      titleBarView: () => Row([Text("ab")]),
+    },
+  });
+  const h = harness(app);
+  h.assertText("main content");
+  assert.equal(h.screenLines()[0].trim(), "ab");
+});
+
 test("shell control shows, hides and toggles the sidebar and bottom panel", () => {
   const app = new ShellApp(100, 30, { view: () => Text("main content"), shell: { config: SHELL_CONFIG } });
   const h = harness(app);
@@ -152,6 +178,106 @@ test("shell control switches the sidebar panel and the bottom-panel tab, notifyi
   app.shell.showBottomTab("bp:b");
   app.qui.step();
   assert.ok(bottom.some((e) => JSON.stringify(e).includes("bp:b")));
+});
+
+test("activity-bar panels are addressable by id and tooltip, with the active one flagged", () => {
+  const { app } = newApp();
+  const h = harness(app);
+  const items = h.findAll({ role: "activity_item" });
+  assert.equal(items.length, 2, "one activity_item per panel");
+
+  const files = h.find({ id: "panel:files" });
+  assert.equal(files.role, "activity_item");
+  assert.ok(files.text.includes("Files"), "tooltip text is readable even though TUI paints only the glyph");
+  assert.equal(files.get("is_active"), true, "the first panel is active by default");
+
+  const search = h.find({ id: "panel:search" });
+  assert.equal(search.get("is_active"), false);
+
+  // Findable by its tooltip text too, not only by id.
+  assert.equal(h.find({ role: "activity_item", text: "Search" }).id, "panel:search");
+});
+
+test("a plain App has no activity bar to query", () => {
+  const { App } = require("@quadraui/node/app");
+  const h = harness(new App({ view: () => Text("plain only") }));
+  assert.equal(h.findAll({ role: "activity_item" }).length, 0);
+});
+
+test("h.clickPanel switches the sidebar panel through a real click, not a direct shell-control call", () => {
+  const events: unknown[] = [];
+  const app = new ShellApp(100, 30, {
+    view: () => Text("main content"),
+    shell: { config: SHELL_CONFIG, onShellEvent: (e: unknown) => events.push(e) },
+  });
+  const h = harness(app);
+  h.assertText("FILES");
+  h.clickPanel("panel:search");
+  h.refresh();
+  h.assertText("SEARCH");
+  assert.ok(events.some((e) => JSON.stringify(e).includes("panel:search")));
+  assert.equal(h.find({ id: "panel:search" }).get("is_active"), true);
+  assert.equal(h.find({ id: "panel:files" }).get("is_active"), false);
+});
+
+test("h.clickPanel raises on an id with nothing painted", () => {
+  const { app } = newApp();
+  const h = harness(app);
+  assert.throws(() => h.clickPanel("panel:does-not-exist"));
+});
+
+test("a short viewport that overflows the activity bar still resolves every row to its own panel, not a shifted neighbour", () => {
+  // Three top panels and three bottom items, but a viewport short enough
+  // that the rail has no room for the last panel: bottom items win the
+  // collision and pin to the trailing edge in full, so "panel:c" is the
+  // one row that doesn't fit and drops. A fixed `bottomItems.length + i`
+  // offset would have pointed at this dropped row's old static index
+  // regardless of what actually painted; resolving from the real
+  // painted layout instead answers `null` for the row that isn't on
+  // screen and the correct row for everything that is.
+  const config = {
+    title: "Overflow",
+    panels: [
+      { id: "panel:a", icon: "A", tooltip: "Alpha", title: "ALPHA" },
+      { id: "panel:b", icon: "B", tooltip: "Bravo", title: "BRAVO" },
+      { id: "panel:c", icon: "C", tooltip: "Charlie", title: "CHARLIE" },
+    ],
+    bottom_items: [
+      { id: "bottom:x", icon: "X", tooltip: "X-ray" },
+      { id: "bottom:y", icon: "Y", tooltip: "Yankee" },
+      { id: "bottom:z", icon: "Z", tooltip: "Zulu" },
+    ],
+  };
+  const events: unknown[] = [];
+  const app = new ShellApp(80, 5, {
+    view: () => Text("main"),
+    shell: { config, onShellEvent: (e: unknown) => events.push(e) },
+  });
+  const h = harness(app);
+
+  // The dropped row: no rect to click, and `find` must not pretend
+  // otherwise -- `clickPanel` raises instead of landing on a neighbour.
+  assert.throws(() => h.clickPanel("panel:c"));
+
+  // The still-on-screen rows resolve to their own, distinct rects.
+  const rectOf = (id: string) => app.qui.activityBarItemRect(id);
+  const a = rectOf("panel:a");
+  const bottomX = rectOf("bottom:x");
+  const bottomY = rectOf("bottom:y");
+  const bottomZ = rectOf("bottom:z");
+  for (const rect of [a, bottomX, bottomY, bottomZ]) {
+    assert.ok(rect, "every on-screen row must have a rect");
+  }
+  const ys = [a, bottomX, bottomY, bottomZ].map((r: { y: number }) => r.y);
+  assert.equal(new Set(ys).size, ys.length, "every on-screen row paints at its own row");
+
+  // Switching to a row that IS on screen reaches that row, not a
+  // neighbour a stale static offset would have landed on instead.
+  h.clickPanel("panel:b");
+  h.refresh();
+  assert.ok(events.some((e) => JSON.stringify(e).includes("panel:b")));
+  assert.equal(h.find({ id: "panel:b" }).get("is_active"), true);
+  assert.equal(h.find({ id: "panel:a" }).get("is_active"), false);
 });
 
 test("shell control can be driven from inside a callback", () => {

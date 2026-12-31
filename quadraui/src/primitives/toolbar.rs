@@ -73,6 +73,17 @@
 //! an ASCII fallback registers the pair in a [`ToolbarIcons`] side table
 //! and calls [`ToolbarIcons::apply`] to bake the right half into the
 //! `Toolbar` it hands to the backend.
+//!
+//! ## Image-backed icons
+//!
+//! For an icon outside the bundled codicon font's coverage, set
+//! [`ToolbarButton::Action::spec`] to a [`crate::primitives::button::ButtonSpec`]
+//! whose `icon` is [`Icon::from_image`]. GTK/macOS/Win paint it through
+//! [`crate::primitives::button::native_surface_paint::paint`] (the same
+//! painter a `spec`-backed action already uses); TUI has no inline
+//! per-glyph graphics slot in its `[ icon label (k) ]` cell run, so set
+//! `Action::icon` (the plain string field above) to the same fallback
+//! text — TUI reads that field directly and never consults `spec.icon`.
 
 // The cell-grid half of this widget, split out of one file because the
 // terminal rasteriser is the largest single painter here: `cell_layout`
@@ -104,6 +115,119 @@ fn default_true() -> bool {
     true
 }
 
+fn default_stack_rows() -> u8 {
+    2
+}
+
+// ── Stacked group children ───────────────────────────────────────────────────
+
+/// A [`ToolbarButton::Stack`]'s effective row count: `rows`, floored at 1.
+fn stack_row_count(rows: u8) -> usize {
+    usize::from(rows.max(1))
+}
+
+/// A [`ToolbarButton::Group`]'s children as group-child indices address
+/// them: every item in `items` order, with each [`ToolbarButton::Stack`]
+/// replaced by its own `items` (column-major — see that variant's doc).
+/// A group with no Stack yields `items` unchanged, so
+/// [`GroupChildBounds::item_idx`] is the plain `items` index there.
+pub fn group_leaves(items: &[ToolbarButton]) -> Vec<&ToolbarButton> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            ToolbarButton::Stack { items: inner, .. } => out.extend(inner.iter()),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Per [`group_leaves`] entry: `Some((row, rows))` for a button inside a
+/// [`ToolbarButton::Stack`] (its row within the stack, and the stack's
+/// row count), `None` for a child that spans the group's full height.
+pub(crate) fn group_leaf_rows(items: &[ToolbarButton]) -> Vec<Option<(usize, usize)>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            ToolbarButton::Stack { items: inner, rows } => {
+                let rows = stack_row_count(*rows);
+                out.extend((0..inner.len()).map(|i| Some((i % rows, rows))));
+            }
+            _ => out.push(None),
+        }
+    }
+    out
+}
+
+/// How many text rows a [`ToolbarButton::Group`]'s content needs, caption
+/// excluded: 1 for plain buttons, 2 when it holds a
+/// [`crate::primitives::button::ButtonSize::Large`] child (icon over
+/// label), and a [`ToolbarButton::Stack`]'s own `rows` when that is more.
+/// [`Toolbar`]'s natural height and both caption-row resolvers read it,
+/// so measure, layout and paint agree on where the content ends.
+pub fn group_content_rows(items: &[ToolbarButton]) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            ToolbarButton::Action { spec, .. } if is_large_action(spec) => 2,
+            ToolbarButton::Stack { rows, .. } => stack_row_count(*rows),
+            _ => 1,
+        })
+        .max()
+        .unwrap_or(1)
+}
+
+/// The `(y, height)` of row `row` of `rows` within the span `[y, y + h)`:
+/// row boundaries round down, and the last row takes the remainder, so
+/// the rows tile the span exactly and a terminal row never straddles two
+/// buttons. Shared by [`Toolbar::layout_with_options`] (the full slot)
+/// and both caption-carving passes (the carved content span).
+pub fn stack_row_span(y: f32, h: f32, row: usize, rows: usize) -> (f32, f32) {
+    let rows = rows.max(1);
+    let row = row.min(rows - 1);
+    let edge = |r: usize| (h * r as f32 / rows as f32).floor();
+    let top = edge(row);
+    let bottom = if row + 1 == rows { h } else { edge(row + 1) };
+    (y + top, (bottom - top).max(0.0))
+}
+
+/// Re-split every stacked child in `children` (a group's resolved child
+/// bounds over `items`) into its own row of the span `[y, y + h)`, keeping
+/// its column's `x`/`width` — run after a caption pass shrinks the
+/// group's content span, so stacked buttons tile the carved span instead
+/// of the original slot.
+pub(crate) fn restack_group_children(
+    children: &mut [GroupChildBounds],
+    items: &[ToolbarButton],
+    y: f32,
+    h: f32,
+) {
+    let leaf_rows = group_leaf_rows(items);
+    for child in children {
+        if let Some(Some((row, rows))) = leaf_rows.get(child.item_idx) {
+            let (ry, rh) = stack_row_span(y, h, *row, *rows);
+            child.bounds.y = ry;
+            child.bounds.height = rh;
+        }
+    }
+}
+
+/// The main-axis width of a [`ToolbarButton::Stack`] holding `items` in
+/// columns of `rows`: each column as wide as its widest button (`width`
+/// measures one), plus `gap` between adjacent columns.
+fn stack_width(
+    items: &[ToolbarButton],
+    rows: u8,
+    gap: f32,
+    width: impl Fn(&ToolbarButton) -> f32,
+) -> f32 {
+    let columns: Vec<f32> = items
+        .chunks(stack_row_count(rows))
+        .map(|col| col.iter().map(&width).fold(0.0, f32::max))
+        .collect();
+    columns.iter().sum::<f32>() + gap * columns.len().saturating_sub(1) as f32
+}
+
 // ── Data model ───────────────────────────────────────────────────────────────
 
 /// Declarative description of a horizontal toolbar.
@@ -121,7 +245,8 @@ fn default_true() -> bool {
 /// [`ToolbarButton`] variants first: `Action { is_active, .. }` for a
 /// toggle, [`ToolbarButton::Field`] for a search/filter box (embeds a
 /// `TextField` specifically, not an arbitrary widget), `MenuButton` for
-/// a dropdown picker, `Group` for a labelled cluster. If none fit, that's
+/// a dropdown picker, [`ToolbarButton::Combo`] for a value picked from a
+/// list (font, size, number format), `Group` for a labelled cluster. If none fit, that's
 /// a real gap — flag it, don't hand-roll around it.
 ///
 /// # Examples
@@ -190,7 +315,9 @@ pub struct Toolbar {
     /// Group-child counterpart of [`Self::hovered_index`]: which child of
     /// a top-level [`ToolbarButton::Group`] a host wants painted hovered,
     /// named `(group's own index in `Self::buttons`, child's index in
-    /// that group's own `items`)` — the same `(item, child)` pair
+    /// that group's [`group_leaves`])` — its own `items`, with a
+    /// [`ToolbarButton::Stack`]'s buttons expanded in place, so stepping
+    /// the child index walks a Stack column-major — the same `(item, child)` pair
     /// [`crate::primitives::toolbar::contract::ToolbarSubPart::GroupChild`]
     /// already addresses a group child by.
     ///
@@ -636,7 +763,8 @@ pub enum ToolbarButton {
     /// A bordered cluster of buttons — back/forward sharing one pill, or
     /// a view-mode segmented control where exactly one child is on.
     ///
-    /// `items` holds [`Self::Action`]/[`Self::Label`] children only; a
+    /// `items` holds [`Self::Action`]/[`Self::Label`]/[`Self::Stack`]/
+    /// [`Self::MenuButton`]/[`Self::SplitButton`] children only; a
     /// nested `Group`/`Separator`/`Spacer` is never painted and never
     /// clickable (defensive — a well-behaved caller never nests one).
     /// Every backend lays the group out as one slot in the main-axis
@@ -674,6 +802,40 @@ pub enum ToolbarButton {
         /// the extra line it needs).
         #[serde(default)]
         caption: Option<String>,
+    },
+    /// A column-stacked run of small buttons inside a [`Self::Group`] —
+    /// the Excel ribbon's Cut/Copy/Format Painter column beside a
+    /// [`crate::primitives::button::ButtonSize::Large`] Paste, or its
+    /// Bold/Italic/Underline block as two rows of three.
+    ///
+    /// `items` ([`Self::Action`]/[`Self::Label`] children) fill columns
+    /// of `rows` buttons each, top to bottom then left to right — so
+    /// `items` order is column-major, and that is the order every
+    /// group-child index ([`GroupChildBounds::item_idx`],
+    /// [`Toolbar::focused_group_child`], [`Toolbar::hovered_group_child`])
+    /// walks them in. Each column is as wide as its widest button; the
+    /// stack spans the group's full content height, split evenly into
+    /// `rows` rows ([`stack_row_span`]), so a stack of `rows` buttons is
+    /// exactly as tall as a `Large` button beside it. A Stack adds one
+    /// row per button to [`Toolbar`]'s natural height
+    /// ([`group_content_rows`]), the same way a `Large` child adds its
+    /// stacked label row.
+    ///
+    /// Every inner button is its own group child: it hit-tests to its
+    /// own [`ToolbarHit::Button`] id, paints its own hover/press/focus/
+    /// active state, and is listed in [`group_leaves`] — the flattened
+    /// child list group-child indices address. Under width pressure the
+    /// owning group's degrade ladder applies to it too: icon-only drops
+    /// its buttons' labels, and flat splices them into the bar as one
+    /// row of ordinary buttons.
+    ///
+    /// Only meaningful as a `Group` child: a top-level Stack is inert
+    /// (measured, never painted, never clickable). `rows` is usually 2
+    /// or 3; `0` reads as `1`.
+    Stack {
+        items: Vec<ToolbarButton>,
+        #[serde(default = "default_stack_rows")]
+        rows: u8,
     },
     /// An embedded [`crate::primitives::text_field::TextField`] — the
     /// Finder-style trailing-edge search box. `width` resolves how much
@@ -719,9 +881,110 @@ pub enum ToolbarButton {
         icon: Option<String>,
         menu: Vec<crate::primitives::context_menu::ContextMenuItem>,
     },
+    /// A split button — Excel's Paste / Insert / Sum — whose body runs an
+    /// action and whose `▾` chevron opens a pull-down: an
+    /// [`Self::Action`] and a [`Self::MenuButton`] sharing one pill, one
+    /// hover/pressed look and one keyboard focus stop.
+    ///
+    /// The fields are [`Self::Action`]'s (minus `key_hint`) plus
+    /// [`Self::MenuButton`]'s `menu`, with the same meaning. `spec`
+    /// carries the size: a [`crate::primitives::button::ButtonSize::Large`]
+    /// split stacks its icon over its label like a `Large` action, with
+    /// the chevron after the label; any other size paints one row with
+    /// the chevron trailing. Valid at the top level and as a
+    /// [`Self::Group`]/[`Self::Stack`] child, like an `Action`.
+    ///
+    /// A click hit-tests to [`ToolbarHit::SplitButton`], whose
+    /// [`ToolbarSplitPart`] names the half under the pointer:
+    /// [`ToolbarSplitPart::Primary`] reports the same event an `Action`
+    /// click does ([`Toolbar::click`]: [`ToolbarEvent::ButtonClicked`], or
+    /// [`ToolbarEvent::GroupSelected`] inside an exclusive group), and
+    /// [`ToolbarSplitPart::Menu`] reports [`ToolbarEvent::MenuRequested`]
+    /// anchored at the whole button's bounds, the same event a
+    /// `MenuButton` click reports. Enter/Space on the keyboard cursor
+    /// runs the primary action; Alt+Down opens the menu.
+    ///
+    /// Which half a point lands in: on a `Large` split the menu half is
+    /// the lower half of the slot (the label-and-chevron row), on any
+    /// other size it is the trailing chevron strip — two cells on a cell
+    /// grid, [`MENU_BUTTON_CARET_PX`] on a pixel surface (see
+    /// [`ToolbarLayout::split_chevron_extent`]).
+    SplitButton {
+        id: WidgetId,
+        label: String,
+        #[serde(default)]
+        icon: Option<String>,
+        menu: Vec<crate::primitives::context_menu::ContextMenuItem>,
+        /// When false the button renders dimmed and neither half
+        /// dispatches. Same as [`Self::Action`]'s own `enabled`.
+        #[serde(default = "default_true")]
+        enabled: bool,
+        /// Toggled visual on the whole button. Same as
+        /// [`Self::Action`]'s own `is_active`.
+        #[serde(default)]
+        is_active: bool,
+        /// Optional hover tooltip, shown over either half.
+        #[serde(default)]
+        tooltip: String,
+        /// Optional [`crate::ButtonSpec`] override — the size and variant
+        /// vocabulary [`Self::Action`]'s own `spec` carries.
+        #[serde(default)]
+        spec: Option<crate::primitives::button::ButtonSpec>,
+    },
+    /// A dropdown combo — Excel's Font (`Calibri ▾`), Size (`11 ▾`) and
+    /// Number Format (`General ▾`) boxes: the current value, a trailing
+    /// `▾` chevron, and a popup list of `combo`'s
+    /// [`ComboBox::options`](crate::ComboBox::options).
+    ///
+    /// `combo` is an ordinary [`crate::ComboBox`] descriptor and keeps its
+    /// own field meanings: [`ComboBox::text`](crate::ComboBox::text) is
+    /// what the box shows, `committed` the last confirmed value, `open`
+    /// whether the list is showing, `highlighted` the list cursor. The
+    /// list is the box's own dropdown popup, opened through
+    /// [`crate::interactive::Interactive::popups`] under this item's slot,
+    /// so it paints above the frame and routes on every backend the
+    /// runtime drives. Until the user types, the list shows every option
+    /// (not just those matching the current value); once `text` differs
+    /// from `committed` it filters the way a standalone `ComboBox` does.
+    ///
+    /// `editable` allows typing a value that is not in the list (the
+    /// Size box): printable keys edit `text` and report
+    /// [`ToolbarEvent::ComboChanged`]. A non-editable combo (the Number
+    /// Format box) only picks from its list.
+    ///
+    /// Events, all naming this item's `id`: a click (or Enter / Alt+Down
+    /// on the keyboard cursor) reports [`ToolbarEvent::ComboOpened`];
+    /// Up/Down over the open list report [`ToolbarEvent::ComboHighlighted`];
+    /// a click on a list row, or Enter, reports
+    /// [`ToolbarEvent::ComboCommitted`]; Escape or an outside press
+    /// reports [`ToolbarEvent::ComboCancelled`]. [`Toolbar::apply_combo_event`]
+    /// applies any of them to the descriptor.
+    ///
+    /// `width` sizes the slot the same way a [`Self::Field`]'s does. On a
+    /// cell grid the combo paints as a bracketed `[Calibri ▾]` cell; on a
+    /// pixel surface as the `ComboBox`'s own framed field with the chevron
+    /// in its trailing [`MENU_BUTTON_CARET_PX`] strip. Valid at the top
+    /// level only — a `Group` child of this kind is never painted.
+    Combo {
+        id: WidgetId,
+        combo: crate::primitives::combo_box::ComboBox,
+        width: ToolbarItemWidth,
+        #[serde(default)]
+        editable: bool,
+    },
 }
 
-/// Main-axis width policy for a [`ToolbarButton::Field`], passed to
+/// Which half of a [`ToolbarButton::SplitButton`] a
+/// [`ToolbarHit::SplitButton`] landed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolbarSplitPart {
+    /// The body — runs the button's action.
+    Primary,
+    /// The `▾` chevron — opens the button's `menu`.
+    Menu,
+}
+
+/// Main-axis width policy for a [`ToolbarButton::Field`] or [`ToolbarButton::Combo`], passed to
 /// [`Toolbar::layout_with_options`] via [`measure_button`]/`tui_item_width`.
 ///
 /// `#[non_exhaustive]`: a future percentage-of-bar-width policy is
@@ -775,6 +1038,9 @@ impl ToolbarButton {
     /// regardless of whether an override is set.
     pub fn resolved_button_spec(&self) -> Option<crate::primitives::button::ButtonSpec> {
         match self {
+            ToolbarButton::SplitButton { .. } => {
+                split_primary_action(self).and_then(|action| action.resolved_button_spec())
+            }
             ToolbarButton::Action {
                 spec: Some(spec), ..
             } => Some(spec.clone()),
@@ -804,7 +1070,9 @@ impl ToolbarButton {
             | ToolbarButton::Label { .. }
             | ToolbarButton::Spacer
             | ToolbarButton::Group { .. }
+            | ToolbarButton::Stack { .. }
             | ToolbarButton::Field { .. }
+            | ToolbarButton::Combo { .. }
             | ToolbarButton::MenuButton { .. } => None,
         }
     }
@@ -889,6 +1157,28 @@ pub enum ToolbarEvent {
         rect: Rect,
         hidden: Vec<WidgetId>,
     },
+    /// A [`ToolbarButton::Combo`]'s list was asked open — a click on the
+    /// combo, or Enter / Alt+Down while the keyboard cursor sits on it.
+    /// The host sets the combo's `open = true`.
+    ComboOpened { id: WidgetId },
+    /// An editable [`ToolbarButton::Combo`]'s text was edited — every
+    /// keystroke. `value` is the whole new text. The host sets the
+    /// combo's `text = value` and `open = true`.
+    ComboChanged { id: WidgetId, value: String },
+    /// Up/Down moved an open [`ToolbarButton::Combo`]'s list cursor.
+    /// `index` addresses the list as it is shown. The host sets the
+    /// combo's `highlighted = Some(index)`.
+    ComboHighlighted { id: WidgetId, index: usize },
+    /// A [`ToolbarButton::Combo`] value was chosen — a click on a list
+    /// row, or Enter (the highlighted row, else an editable combo's
+    /// typed text). The host sets the combo's `committed` and `text` to
+    /// `value` and closes the list.
+    ComboCommitted { id: WidgetId, value: String },
+    /// A [`ToolbarButton::Combo`]'s list was dismissed without a choice —
+    /// Escape, an outside press, or a second click on the combo. The
+    /// host reverts the combo's `text` to `committed` and closes the
+    /// list.
+    ComboCancelled { id: WidgetId },
 }
 
 /// Which button a [`ToolbarHit`] hovers or presses — the one
@@ -906,7 +1196,11 @@ pub enum ToolbarEvent {
 /// reading as landing on empty space.
 pub(crate) fn hover_target(hit: &ToolbarHit) -> Option<WidgetId> {
     match hit {
-        ToolbarHit::Button(id) | ToolbarHit::MenuButton(id) | ToolbarHit::Field(id) => Some(*id),
+        ToolbarHit::Button(id)
+        | ToolbarHit::MenuButton(id)
+        | ToolbarHit::Field(id)
+        | ToolbarHit::Combo(id)
+        | ToolbarHit::SplitButton { id, .. } => Some(*id),
         ToolbarHit::Empty | ToolbarHit::Overflow => None,
     }
 }
@@ -1016,7 +1310,7 @@ impl ToolbarIcons {
         nerd_fonts_enabled: bool,
     ) -> Cow<'a, ToolbarButton> {
         match btn {
-            ToolbarButton::Action { id, .. } => {
+            ToolbarButton::Action { id, .. } | ToolbarButton::SplitButton { id, .. } => {
                 if let Some(icon) = self.get(id) {
                     let resolved = if nerd_fonts_enabled {
                         icon.glyph.clone()
@@ -1025,6 +1319,9 @@ impl ToolbarIcons {
                     };
                     let mut cloned = btn.clone();
                     if let ToolbarButton::Action {
+                        icon: icon_field, ..
+                    }
+                    | ToolbarButton::SplitButton {
                         icon: icon_field, ..
                     } = &mut cloned
                     {
@@ -1035,7 +1332,7 @@ impl ToolbarIcons {
                     Cow::Borrowed(btn)
                 }
             }
-            ToolbarButton::Group { items, .. } => {
+            ToolbarButton::Group { items, .. } | ToolbarButton::Stack { items, .. } => {
                 let resolved_items: Vec<Cow<'a, ToolbarButton>> = items
                     .iter()
                     .map(|child| self.resolve_button(child, nerd_fonts_enabled))
@@ -1048,6 +1345,9 @@ impl ToolbarIcons {
                 }
                 let mut cloned = btn.clone();
                 if let ToolbarButton::Group {
+                    items: items_field, ..
+                }
+                | ToolbarButton::Stack {
                     items: items_field, ..
                 } = &mut cloned
                 {
@@ -1208,6 +1508,10 @@ pub enum ToolbarItemKind {
     Field,
     /// [`ToolbarButton::MenuButton`] pull-down.
     MenuButton,
+    /// [`ToolbarButton::SplitButton`] — action body plus pull-down chevron.
+    SplitButton,
+    /// [`ToolbarButton::Combo`] dropdown combo.
+    Combo,
 }
 
 /// Resolved bounds of one [`ToolbarButton::Group`] child, inside a
@@ -1215,14 +1519,17 @@ pub enum ToolbarItemKind {
 /// see [`VisibleToolbarItem::group_children`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupChildBounds {
-    /// Index into the owning [`ToolbarButton::Group`]'s `items`.
+    /// Index into the owning [`ToolbarButton::Group`]'s [`group_leaves`]
+    /// — its `items` with each [`ToolbarButton::Stack`] expanded in
+    /// place, which is plain `items` order for a group with no Stack.
     pub item_idx: usize,
     pub bounds: Rect,
-    /// `true` iff this child is an [`ToolbarButton::Action`] with
-    /// `enabled == true`.
+    /// `true` iff this child is an enabled [`ToolbarButton::Action`] or
+    /// [`ToolbarButton::SplitButton`], or a [`ToolbarButton::MenuButton`].
     pub clickable: bool,
-    /// `id` of the underlying `Action`. `None` for a `Label` child (or
-    /// any other item kind a well-behaved `Group` never nests).
+    /// `id` of the underlying `Action`/`MenuButton`/`SplitButton`. `None`
+    /// for a `Label` child (or any other item kind a well-behaved `Group`
+    /// never nests).
     pub action_id: Option<WidgetId>,
     /// `true` iff this child is an `Action` with `is_active == true`.
     pub is_active: bool,
@@ -1280,6 +1587,15 @@ pub enum ToolbarHit {
     /// at its own bounds (look up the matching [`VisibleToolbarItem`] in
     /// [`ToolbarLayout::visible_items`] by this `id`).
     MenuButton(WidgetId),
+    /// Click landed on an enabled [`ToolbarButton::SplitButton`] —
+    /// `part` says which half. See that variant's own doc for the event
+    /// each half stands for.
+    SplitButton {
+        id: WidgetId,
+        part: ToolbarSplitPart,
+    },
+    /// Click landed on a [`ToolbarButton::Combo`] — carries its id.
+    Combo(WidgetId),
 }
 
 /// Sentinel [`VisibleToolbarItem::item_idx`] for the [`ToolbarItemKind::Overflow`]
@@ -1308,6 +1624,79 @@ pub struct ToolbarLayout {
     /// content fit without dropping anything. Read via
     /// [`Self::overflowed_items`], never directly.
     overflow_dropped: Vec<(usize, ToolbarButton)>,
+    /// `(id, is Large)` for every [`ToolbarButton::SplitButton`] the
+    /// layout was resolved from — top-level or a `Group` child — so
+    /// [`Self::hit_test`] can tell which half a point lands in. Read via
+    /// [`Self::hit_test`] only.
+    split_buttons: Vec<(WidgetId, bool)>,
+    /// Ids of every [`ToolbarButton::MenuButton`] nested in a `Group`, so
+    /// [`Self::hit_test`] reports a click on one as
+    /// [`ToolbarHit::MenuButton`] rather than an action click.
+    group_menu_buttons: Vec<WidgetId>,
+    /// Main-axis extent of a non-`Large` split button's chevron strip —
+    /// see [`Self::split_chevron_extent`].
+    split_chevron: f32,
+}
+
+/// Every [`ToolbarButton::SplitButton`] in `buttons` (top level and
+/// `Group`/`Stack` children), as `(id, is Large)`, plus the ids of every
+/// [`ToolbarButton::MenuButton`] nested in a `Group` — the per-id facts
+/// [`ToolbarLayout::hit_test`] needs and the resolved bounds don't carry.
+fn split_and_menu_ids(buttons: &[ToolbarButton]) -> (Vec<(WidgetId, bool)>, Vec<WidgetId>) {
+    let mut splits = Vec::new();
+    let mut menus = Vec::new();
+    for btn in buttons {
+        match btn {
+            ToolbarButton::SplitButton { id, spec, .. } => {
+                splits.push((*id, is_large_action(spec)));
+            }
+            ToolbarButton::Group { items, .. } => {
+                for leaf in group_leaves(items) {
+                    match leaf {
+                        ToolbarButton::SplitButton { id, spec, .. } => {
+                            splits.push((*id, is_large_action(spec)));
+                        }
+                        ToolbarButton::MenuButton { id, .. } => menus.push(*id),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (splits, menus)
+}
+
+/// The [`ToolbarButton::Action`] a [`ToolbarButton::SplitButton`]'s
+/// primary half is: same id, label, icon, state and spec, no key hint.
+/// `None` for every other variant.
+///
+/// Measuring, painting and degrading a split button go through this
+/// action plus the chevron, so a split's body never drifts from how an
+/// `Action` with the same fields looks.
+pub fn split_primary_action(btn: &ToolbarButton) -> Option<ToolbarButton> {
+    match btn {
+        ToolbarButton::SplitButton {
+            id,
+            label,
+            icon,
+            enabled,
+            is_active,
+            tooltip,
+            spec,
+            ..
+        } => Some(ToolbarButton::Action {
+            id: *id,
+            label: label.clone(),
+            icon: icon.clone(),
+            key_hint: None,
+            enabled: *enabled,
+            is_active: *is_active,
+            tooltip: tooltip.clone(),
+            spec: spec.clone(),
+        }),
+        _ => None,
+    }
 }
 
 impl ToolbarLayout {
@@ -1323,7 +1712,133 @@ impl ToolbarLayout {
             bar_bounds,
             visible_items: Vec::new(),
             overflow_dropped: Vec::new(),
+            split_buttons: Vec::new(),
+            group_menu_buttons: Vec::new(),
+            split_chevron: 0.0,
         }
+    }
+
+    /// Main-axis extent of the trailing chevron strip a single-row split
+    /// hit-tests as [`ToolbarSplitPart::Menu`], in this layout's own
+    /// unit — a non-`Large` split, or a `Large` one whose own slot has
+    /// no spare row to stack into (see [`Self::split_menu_rect`]).
+    ///
+    /// Every layout entry point derives it from its measurer: the split's
+    /// own measured width minus its [`split_primary_action`]'s — two cells
+    /// for [`cell_item_width`], [`MENU_BUTTON_CARET_PX`] for
+    /// [`measure_button`]. A host measurer that gives a split no more
+    /// room than its action leaves this `0`, and the whole button then
+    /// hit-tests as [`ToolbarSplitPart::Primary`].
+    pub fn split_chevron_extent(&self) -> f32 {
+        self.split_chevron
+    }
+
+    /// The menu half of the [`ToolbarButton::SplitButton`] `id` laid out
+    /// at `bounds`: the lower half of a `Large` split's own slot, when
+    /// that slot is tall enough for the icon-over-label stack
+    /// [`super::cell_paint::draw_toolbar_item`]/[`super::cell_paint::draw_group_horizontal`]
+    /// paint it as (`bounds.height >= 2.0` — their own
+    /// `text_row + 1 < rows.end`/`content_rows.end` check in this
+    /// layout's unit). Shorter than that — a 1-row TUI bar, a vertical
+    /// rail's one-row-per-item slot (`draw_toolbar_oriented` never
+    /// stacks), or a `Group` child with no spare row — every painter
+    /// falls back to the same single-row `[ … ▾]` shape a non-`Large`
+    /// split paints (`draw_stacked_action_fallback_row`,
+    /// `draw_group_horizontal`'s own fallback, `split_button_cells`), so
+    /// the menu half here is the same trailing
+    /// [`Self::split_chevron_extent`] strip too. `None` when `id` names
+    /// no split in this layout, or its chevron has no room. The one
+    /// geometry [`Self::hit_test`] and the widget contract's
+    /// sub-regions both classify a point against.
+    pub(crate) fn split_menu_rect(&self, id: &WidgetId, bounds: Rect) -> Option<Rect> {
+        let (_, large) = self.split_buttons.iter().find(|(sid, _)| sid == id)?;
+        if *large && bounds.height >= 2.0 {
+            let upper = (bounds.height / 2.0).floor();
+            return (bounds.height - upper > 0.0).then(|| {
+                Rect::new(
+                    bounds.x,
+                    bounds.y + upper,
+                    bounds.width,
+                    bounds.height - upper,
+                )
+            });
+        }
+        let chevron = self.split_chevron.min(bounds.width);
+        (chevron > 0.0).then(|| {
+            Rect::new(
+                bounds.x + bounds.width - chevron,
+                bounds.y,
+                chevron,
+                bounds.height,
+            )
+        })
+    }
+
+    /// Classify a hit on `id`'s `bounds` as a split-button half, when
+    /// `id` names a [`ToolbarButton::SplitButton`] this layout carries.
+    fn split_hit(&self, id: &WidgetId, bounds: &Rect, x: f32, y: f32) -> Option<ToolbarHit> {
+        if !self.split_buttons.iter().any(|(sid, _)| sid == id) {
+            return None;
+        }
+        let on_menu = self
+            .split_menu_rect(id, *bounds)
+            .is_some_and(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
+        Some(ToolbarHit::SplitButton {
+            id: *id,
+            part: if on_menu {
+                ToolbarSplitPart::Menu
+            } else {
+                ToolbarSplitPart::Primary
+            },
+        })
+    }
+
+    /// Record the split/menu facts [`Self::hit_test`] needs for
+    /// `buttons`, with the chevron extent `measure` gives a split over
+    /// its primary action.
+    fn with_split_facts<F>(mut self, buttons: &[ToolbarButton], measure: &F) -> Self
+    where
+        F: Fn(&ToolbarButton) -> ToolbarItemMeasure,
+    {
+        let (splits, menus) = split_and_menu_ids(buttons);
+        self.split_buttons = splits;
+        self.group_menu_buttons = menus;
+        let leaves: Vec<&ToolbarButton> = buttons
+            .iter()
+            .flat_map(|btn| match btn {
+                ToolbarButton::Group { items, .. } => group_leaves(items),
+                other => vec![other],
+            })
+            .collect();
+        // Prefer a non-`Large` split: its own delta is the exact strip
+        // every painter trails its chevron in. A toolbar with only
+        // `Large` splits falls back to the width a `Large` split's own
+        // appended " ▾" adds over its chevron-free stacked form — the
+        // same delta, just measured on the stacked shape — so
+        // [`Self::split_menu_rect`]'s single-row fallback still gets a
+        // non-zero, unit-correct strip instead of `0` (every click then
+        // reporting [`ToolbarSplitPart::Primary`], unreachable menu).
+        let chevron_delta = |btn: &ToolbarButton| -> Option<f32> {
+            let primary = split_primary_action(btn)?;
+            Some((measure(btn).width - measure(&primary).width).max(0.0))
+        };
+        self.split_chevron = leaves
+            .iter()
+            .copied()
+            .find_map(|btn| match btn {
+                ToolbarButton::SplitButton { spec, .. } if !is_large_action(spec) => {
+                    chevron_delta(btn)
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                leaves.iter().copied().find_map(|btn| match btn {
+                    ToolbarButton::SplitButton { .. } => chevron_delta(btn),
+                    _ => None,
+                })
+            })
+            .unwrap_or(0.0);
+        self
     }
 
     /// Test which clickable action (if any) contains point `(x, y)`.
@@ -1342,6 +1857,12 @@ impl ToolbarLayout {
                     let r = &child.bounds;
                     if x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height {
                         if let Some(id) = &child.action_id {
+                            if let Some(hit) = self.split_hit(id, r, x, y) {
+                                return hit;
+                            }
+                            if self.group_menu_buttons.contains(id) {
+                                return ToolbarHit::MenuButton(*id);
+                            }
                             return ToolbarHit::Button(*id);
                         }
                     }
@@ -1365,6 +1886,22 @@ impl ToolbarLayout {
                             return ToolbarHit::MenuButton(*id);
                         }
                     }
+                    ToolbarItemKind::Combo => {
+                        if let Some(id) = &vis.action_id {
+                            return ToolbarHit::Combo(*id);
+                        }
+                    }
+                    ToolbarItemKind::SplitButton => {
+                        if let Some(id) = &vis.action_id {
+                            if let Some(hit) = self.split_hit(id, &r, x, y) {
+                                return hit;
+                            }
+                            return ToolbarHit::SplitButton {
+                                id: *id,
+                                part: ToolbarSplitPart::Primary,
+                            };
+                        }
+                    }
                     _ => {
                         if let Some(id) = &vis.action_id {
                             return ToolbarHit::Button(*id);
@@ -1382,13 +1919,24 @@ impl ToolbarLayout {
     /// matches a [`ToolbarHit::MenuButton`] against. Feeds
     /// [`ToolbarEvent::MenuRequested`]'s own `rect`, once translated into
     /// surface-absolute space.
+    ///
+    /// Also answers for a [`ToolbarButton::SplitButton`] (its whole
+    /// bounds, the anchor its menu half opens at) and for either kind
+    /// nested in a `Group` (the child's own bounds).
     pub fn menu_button_bounds(&self, id: &WidgetId) -> Option<Rect> {
-        self.visible_items
-            .iter()
-            .find(|vis| {
-                vis.kind == ToolbarItemKind::MenuButton && vis.action_id.as_ref() == Some(id)
-            })
-            .map(|vis| vis.bounds)
+        self.visible_items.iter().find_map(|vis| match vis.kind {
+            ToolbarItemKind::MenuButton | ToolbarItemKind::SplitButton
+                if vis.action_id.as_ref() == Some(id) =>
+            {
+                Some(vis.bounds)
+            }
+            ToolbarItemKind::Group => vis
+                .group_children
+                .iter()
+                .find(|child| child.action_id.as_ref() == Some(id))
+                .map(|child| child.bounds),
+            _ => None,
+        })
     }
 
     /// Bar-relative bounds of the trailing `»` affordance, if this
@@ -1547,8 +2095,8 @@ fn toolbar_button_to_menu_item(
             label,
             caption: _,
         } => {
-            let children: Vec<ContextMenuItem> = items
-                .iter()
+            let children: Vec<ContextMenuItem> = group_leaves(items)
+                .into_iter()
                 .filter_map(|child| match child {
                     ToolbarButton::Action {
                         id,
@@ -1682,6 +2230,48 @@ pub fn valign_offset_y(
     }
 }
 
+/// Resolve the highlight-pill rect for an `Action`/`MenuButton` slot:
+/// inset from `item` by the fixed `base_margin` on every edge, with a
+/// height of `bar.button_height` when set — centred (or top/bottom-
+/// aligned, per `valign`) within the inset slot — or the slot's own
+/// full inset height otherwise. `valign` is the
+/// same [`ToolbarPaintOptions::valign`] the item's own text paints
+/// with (not `bar.valign` directly — they agree through
+/// `Primitive::paint`, but a direct `native_surface_paint::paint`
+/// caller may pass a different one, and the pill must track it).
+/// `base_margin` is [`PILL_FILL_MARGIN_PX`] for the fill, or the
+/// painter's ring margin for the focus ring. `item` itself is
+/// already [`Toolbar::button_padding`] wider/taller than the bare
+/// text measurement (see [`measure_button_slot`]), so the pill grows
+/// with it.
+///
+/// A `spec`-backed `Action` paints its own filled/bordered chrome at
+/// this same rect (with [`PILL_FILL_MARGIN_PX`]) instead of at the
+/// bare `item`, so `bar.button_height`/`valign` size and position its
+/// pill identically to the plain pill/label path's highlight, and its
+/// label — centred within the returned rect by
+/// `button::native_surface_paint::paint` — keeps `button_padding` of
+/// clearance from the pill's edges.
+pub(crate) fn pill_rect(
+    bar: &Toolbar,
+    item: Rect,
+    base_margin: f32,
+    valign: ToolbarVAlign,
+) -> Rect {
+    let x = item.x + base_margin;
+    let w = (item.width - 2.0 * base_margin).max(0.0);
+    let avail_y = item.y + base_margin;
+    let avail_h = (item.height - 2.0 * base_margin).max(0.0);
+    match bar.button_height {
+        Some(h) => {
+            let h = h.min(avail_h).max(0.0);
+            let y = valign_offset_y(valign, avail_y, avail_h, h);
+            Rect::new(x, y, w, h)
+        }
+        None => Rect::new(x, avail_y, w, avail_h),
+    }
+}
+
 /// Compute the pixel/DIP width of a single toolbar item via `measure`.
 ///
 /// This is the shared button-measure formula for every pixel backend.
@@ -1719,6 +2309,12 @@ pub fn valign_offset_y(
 /// (`spec: None`) action keeps measuring its own `label`/`icon`/
 /// `key_hint` fields, unchanged — it paints centred on the bare slot
 /// `item`, never the shrunken pill, so it needs no such inset.
+///
+/// A [`crate::primitives::button::ButtonSize::Large`] spec measures the
+/// wider of its stacked icon and label ([`large_stacked_content`])
+/// instead of `content_width`'s side-by-side total, with the same two
+/// insets — the stack paints one above the other, so the slot need only
+/// fit the wider row.
 pub fn measure_button(
     measure: &dyn crate::primitives::layout_metrics::TextMeasure,
     btn: &ToolbarButton,
@@ -1732,9 +2328,14 @@ pub fn measure_button(
             ..
         } => {
             if let Some(spec) = spec {
-                return spec.content_width(measure)
-                    + 2.0 * ACTION_H_PAD
-                    + 2.0 * PILL_FILL_MARGIN_PX;
+                let content_w = if spec.size == crate::primitives::button::ButtonSize::Large {
+                    let (icon, label) = large_stacked_content(label, icon.as_deref(), spec);
+                    icon.map_or(0.0, |i| measure.width_of(i))
+                        .max(measure.width_of(label))
+                } else {
+                    spec.content_width(measure)
+                };
+                return content_w + 2.0 * ACTION_H_PAD + 2.0 * PILL_FILL_MARGIN_PX;
             }
             let text = action_text(label, icon.as_deref(), key_hint.as_deref());
             measure.width_of(&text) + 2.0 * ACTION_H_PAD
@@ -1755,14 +2356,32 @@ pub fn measure_button(
             let child_sum: f32 = items.iter().map(|c| measure_button(measure, c)).sum();
             child_sum + GROUP_CHROME_PX * (items.len() as f32 + 1.0)
         }
+        // Columns of `rows`, each as wide as its widest button, with one
+        // `GROUP_CHROME_PX` divider between columns — the same per-gap
+        // chrome the owning group charges between its own children.
+        ToolbarButton::Stack { items, rows } => stack_width(items, *rows, GROUP_CHROME_PX, |c| {
+            measure_button(measure, c)
+        }),
         // The baseline (un-grown) width — `width`'s own minimum.
         // `distribute_flex_width` is what grows a `Flex` field past this
         // once every other item's size is known.
-        ToolbarButton::Field { width, .. } => width.min_width().max(0.0),
+        ToolbarButton::Field { width, .. } | ToolbarButton::Combo { width, .. } => {
+            width.min_width().max(0.0)
+        }
         ToolbarButton::MenuButton { label, icon, .. } => {
             let text = action_text(label, icon.as_deref(), None);
             measure.width_of(&text) + 2.0 * ACTION_H_PAD + MENU_BUTTON_CARET_PX
         }
+        // A `Large` split measures as the `Large` action it paints as
+        // (chevron on the label row); any other size is its primary
+        // action plus the trailing chevron strip.
+        ToolbarButton::SplitButton { .. } => match split_large_action(btn) {
+            Some(large) => measure_button(measure, &large),
+            None => {
+                split_primary_action(btn).map_or(0.0, |primary| measure_button(measure, &primary))
+                    + MENU_BUTTON_CARET_PX
+            }
+        },
     }
 }
 
@@ -1786,11 +2405,287 @@ pub fn measure_button_slot(
 ) -> f32 {
     let base = measure_button(measure, btn);
     match btn {
-        ToolbarButton::Action { .. } | ToolbarButton::MenuButton { .. } => {
-            base + 2.0 * button_padding
-        }
+        ToolbarButton::Action { .. }
+        | ToolbarButton::MenuButton { .. }
+        | ToolbarButton::SplitButton { .. } => base + 2.0 * button_padding,
         _ => base,
     }
+}
+
+// ── Group degrade tiers (unit-agnostic) ───────────────────────────────
+//
+// A horizontal `Group` too wide for its bar degrades the same ladder on
+// every backend: [`crate::primitive::Primitive::layout`]'s
+// `Units::Cells` branch (via [`cell_layout`]) feeds it [`cell_item_width`],
+// its `Units::Pixels` branch feeds it [`measure_button_slot`] fed by the
+// calling backend's own `measure_text` — one algorithm, parametrised by
+// whichever measurer names the unit, so a terminal session and a
+// GTK/macOS/Win-GUI one pick the same tier for the same relative
+// overflow, each in its own unit.
+
+/// How a horizontal [`ToolbarButton::Group`] degrades when the bar is too
+/// narrow to paint it at full size — tried in this order by
+/// [`choose_group_tiers`], independently per group (see that function's
+/// own doc):
+///
+/// 1. [`Self::Full`]: every child keeps its icon, label and key hint.
+/// 2. [`Self::IconOnly`]: child labels/key-hints drop, icons stay — same
+///    `[ icon ]` compaction a standalone icon-only `Action` already gets
+///    from its own measurer. A [`ToolbarButton::Stack`] child keeps its
+///    columns; its buttons drop their labels the same way.
+/// 3. [`Self::Flat`]: the group itself disappears — its children splice
+///    into the bar as ordinary top-level items, each painting its own
+///    `[ … ]` bracket, with no shared border or divider at all. A Stack
+///    child flattens with it: its buttons splice in as one row
+///    ([`group_leaves`] order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupDegradeTier {
+    Full,
+    IconOnly,
+    Flat,
+}
+
+/// [`GroupDegradeTier::IconOnly`]'s per-child transform: clear `label`/
+/// `key_hint` on an [`ToolbarButton::Action`] that has an icon to fall
+/// back to (an icon-less child can't shrink further, so it's left
+/// untouched and stays at [`GroupDegradeTier::Full`] size even inside an
+/// `IconOnly` group).
+pub(crate) fn group_child_icon_only(btn: &ToolbarButton) -> ToolbarButton {
+    match btn {
+        ToolbarButton::Action {
+            id,
+            icon: Some(icon),
+            enabled,
+            is_active,
+            tooltip,
+            spec,
+            ..
+        } => ToolbarButton::Action {
+            id: *id,
+            label: String::new(),
+            icon: Some(icon.clone()),
+            key_hint: None,
+            enabled: *enabled,
+            is_active: *is_active,
+            tooltip: tooltip.clone(),
+            spec: spec.clone(),
+        },
+        ToolbarButton::Stack { items, rows } => ToolbarButton::Stack {
+            items: items.iter().map(group_child_icon_only).collect(),
+            rows: *rows,
+        },
+        // A split keeps its chevron and menu; only the label drops.
+        ToolbarButton::SplitButton { icon: Some(_), .. } => {
+            let mut split = btn.clone();
+            if let ToolbarButton::SplitButton { label, .. } = &mut split {
+                label.clear();
+            }
+            split
+        }
+        other => other.clone(),
+    }
+}
+
+/// `btn` as it paints at [`GroupDegradeTier::IconOnly`] — a no-op clone
+/// for anything but a [`ToolbarButton::Group`], whose children each go
+/// through [`group_child_icon_only`]. The single place that builds this
+/// variant, so [`group_full_and_icon_only_width`] (measuring it) and
+/// [`tiered_buttons`] (splicing it into the bar) can't drift apart on
+/// what "icon-only" means for a group.
+fn group_icon_only_variant(btn: &ToolbarButton) -> ToolbarButton {
+    match btn {
+        ToolbarButton::Group {
+            id,
+            items,
+            exclusive,
+            label,
+            caption,
+        } => ToolbarButton::Group {
+            id: *id,
+            items: items.iter().map(group_child_icon_only).collect(),
+            exclusive: *exclusive,
+            label: label.clone(),
+            caption: caption.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Build `buttons` as it paints with each top-level item at its own
+/// `tiers[i]` (one entry per `buttons` index — a non-`Group` item's own
+/// tier is ignored, so a caller may leave it at [`GroupDegradeTier::Full`]
+/// unconditionally), plus a map from each original top-level index to its
+/// new index (`None` when that index doesn't name a single item — only
+/// possible for a flattened `Group`, which has no slot of its own once its
+/// children splice into the bar).
+pub(crate) fn tiered_buttons(
+    buttons: &[ToolbarButton],
+    tiers: &[GroupDegradeTier],
+) -> (Vec<ToolbarButton>, Vec<Option<usize>>) {
+    let mut out = Vec::with_capacity(buttons.len());
+    let mut map = Vec::with_capacity(buttons.len());
+    for (b, tier) in buttons.iter().zip(tiers.iter()) {
+        match (b, tier) {
+            (ToolbarButton::Group { .. }, GroupDegradeTier::IconOnly) => {
+                map.push(Some(out.len()));
+                out.push(group_icon_only_variant(b));
+            }
+            (ToolbarButton::Group { items, .. }, GroupDegradeTier::Flat) => {
+                map.push(None);
+                // A Stack flattens with its group: its buttons splice in
+                // as one row of ordinary items, in column-major order.
+                out.extend(group_leaves(items).into_iter().cloned());
+            }
+            (other, _) => {
+                map.push(Some(out.len()));
+                out.push(other.clone());
+            }
+        }
+    }
+    (out, map)
+}
+
+/// `btn`'s own contribution to the bar's width at
+/// [`GroupDegradeTier::Full`] vs. [`GroupDegradeTier::IconOnly`], under
+/// `measure` — the unit [`choose_group_tiers`]'s caller lays out in. A
+/// non-`Group` `btn` (never actually passed by [`choose_group_tiers`],
+/// which only calls this for a top-level `Group`) measures equal for
+/// both, since [`group_icon_only_variant`] is a no-op for it.
+///
+/// Measuring the whole (possibly icon-only) `Group` through `measure`
+/// rather than re-deriving its shared-chrome arithmetic here means this
+/// can never drift from however `measure` itself charges a `Group`'s
+/// border/divider chrome (`cell_item_width`'s own `Group` arm, or
+/// `measure_button`'s).
+///
+/// An icon-less child has no label to drop, so `IconOnly` is a no-op for a
+/// group whose children are all icon-less — this returns equal widths for
+/// `Full` and `IconOnly` in that case, which [`choose_group_tiers`] reads
+/// as "don't bother stepping this group; it buys nothing".
+pub(crate) fn group_full_and_icon_only_width(
+    btn: &ToolbarButton,
+    measure: impl Fn(&ToolbarButton) -> f32,
+) -> (f32, f32) {
+    let icon_only = group_icon_only_variant(btn);
+    (measure(btn), measure(&icon_only))
+}
+
+/// Pick the narrowest-fitting [`GroupDegradeTier`] for each top-level item
+/// in `bar.buttons` (one entry per index; a non-`Group` item's own entry is
+/// always [`GroupDegradeTier::Full`] and never read by [`tiered_buttons`])
+/// so the whole bar fits inside `width` — in whichever unit `measure`
+/// reports — degrading as few groups as little as possible.
+///
+/// Two passes, each walking groups right-to-left — the stable order every
+/// other overflow/priority rule in this widget already uses for "degrade
+/// the trailing item first":
+///
+/// 1. Step every group that [`group_full_and_icon_only_width`] says
+///    actually gets narrower at [`GroupDegradeTier::IconOnly`] to that
+///    tier, stopping as soon as the bar fits. A group whose children are
+///    all icon-less (so the step would be a no-op) is left at `Full`
+///    rather than relabelled `IconOnly` for no visual change.
+/// 2. Only if the bar still doesn't fit once every such group has made
+///    that step: step every remaining group to [`GroupDegradeTier::Flat`]
+///    in turn, right-to-left, unconditionally — `Flat` keeps every
+///    child's full label and only drops the group's own shared
+///    `[`/`]`/divider chrome, so for a group whose children have icons to
+///    fall back to it is typically *wider* than `IconOnly`, not narrower;
+///    it's still the last tier available once step 1 has spent every
+///    group's cheaper option and the bar remains too wide.
+///
+/// Running every group's step 1 before any group's step 2 matters: since
+/// `Flat` isn't always narrower than `IconOnly`, stepping the trailing
+/// group straight to `Flat` before trying `IconOnly` on the others could
+/// make the bar *wider* and overflow it instead of fitting. A bar that
+/// fits once exactly one group drops to `IconOnly` leaves every other
+/// group at `Full` — captions and `Large` stacking survive on every group
+/// that doesn't itself need to shrink, rather than the whole bar dropping
+/// together.
+pub(crate) fn choose_group_tiers(
+    bar: &Toolbar,
+    width: f32,
+    measure: impl Fn(&ToolbarButton) -> f32 + Copy,
+) -> Vec<GroupDegradeTier> {
+    let total_width = |buttons: &[ToolbarButton]| -> f32 { buttons.iter().map(measure).sum() };
+    let mut tiers = vec![GroupDegradeTier::Full; bar.buttons.len()];
+    let fits = |tiers: &[GroupDegradeTier]| -> bool {
+        let (tiered, _) = tiered_buttons(&bar.buttons, tiers);
+        total_width(&tiered) <= width
+    };
+    if fits(&tiers) {
+        return tiers;
+    }
+    let group_indices: Vec<usize> = bar
+        .buttons
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| matches!(b, ToolbarButton::Group { .. }))
+        .map(|(i, _)| i)
+        .rev()
+        .collect();
+    for &idx in &group_indices {
+        let (full, icon_only) = group_full_and_icon_only_width(&bar.buttons[idx], measure);
+        if icon_only < full {
+            tiers[idx] = GroupDegradeTier::IconOnly;
+            if fits(&tiers) {
+                return tiers;
+            }
+        }
+    }
+    for &idx in &group_indices {
+        tiers[idx] = GroupDegradeTier::Flat;
+        if fits(&tiers) {
+            return tiers;
+        }
+    }
+    tiers
+}
+
+/// `bar` as it actually paints inside `width` — in whichever unit
+/// `measure` reports — unchanged when everything fits, otherwise degraded
+/// per-group per [`choose_group_tiers`], with [`Toolbar::focused_index`]
+/// and [`Toolbar::hovered_index`] both remapped to match (or cleared, for
+/// a flattened `Group`'s own now-nonexistent slot).
+///
+/// [`Toolbar::focused_group_child`] and [`Toolbar::hovered_group_child`]
+/// name their group by its index in [`Toolbar::buttons`] — the same index
+/// space [`Toolbar::focused_index`]/[`Toolbar::hovered_index`] use — so
+/// their `item` half is remapped through the same `index_map` those two
+/// fields use: unchanged for a group still at [`GroupDegradeTier::Full`]
+/// or `IconOnly` (only shifted if an earlier, now-flattened group spliced
+/// extra items in front of it), and cleared when the pair's own group
+/// flattened to [`GroupDegradeTier::Flat`] and so has no slot of its own
+/// — same as that group's own `focused_index`/`hovered_index` slot
+/// above.
+pub(crate) fn toolbar_effective(
+    bar: &Toolbar,
+    width: f32,
+    measure: impl Fn(&ToolbarButton) -> f32 + Copy,
+) -> Toolbar {
+    if !bar
+        .buttons
+        .iter()
+        .any(|b| matches!(b, ToolbarButton::Group { .. }))
+    {
+        return bar.clone();
+    }
+    let tiers = choose_group_tiers(bar, width, measure);
+    if tiers.iter().all(|t| *t == GroupDegradeTier::Full) {
+        return bar.clone();
+    }
+    let (buttons, index_map) = tiered_buttons(&bar.buttons, &tiers);
+    let remap = |i: Option<usize>| i.and_then(|i| index_map.get(i).copied().flatten());
+    let remap_group_child = |pair: Option<(usize, usize)>| {
+        pair.and_then(|(item, child)| remap(Some(item)).map(|item| (item, child)))
+    };
+    let mut effective = bar.clone();
+    effective.buttons = buttons;
+    effective.focused_index = remap(bar.focused_index);
+    effective.hovered_index = remap(bar.hovered_index);
+    effective.focused_group_child = remap_group_child(bar.focused_group_child);
+    effective.hovered_group_child = remap_group_child(bar.hovered_group_child);
+    effective
 }
 
 /// Compute the cell-unit width of a single toolbar item.
@@ -1858,10 +2753,16 @@ pub(crate) fn cell_item_width(btn: &ToolbarButton) -> f32 {
             let child_sum: f32 = items.iter().map(cell_item_width).sum();
             child_sum + items.len() as f32 + 1.0
         }
+        // Columns of `rows`, each as wide as its widest button, with a
+        // 1-cell `│` divider between columns — the same gap the owning
+        // group's own arm above reserves between its children.
+        ToolbarButton::Stack { items, rows } => stack_width(items, *rows, 1.0, cell_item_width),
         // The baseline (un-grown) cell width — `width`'s own minimum.
         // `distribute_flex_width` grows a `Flex` field past this once
         // every other item's width is known.
-        ToolbarButton::Field { width, .. } => width.min_width().max(0.0),
+        ToolbarButton::Field { width, .. } | ToolbarButton::Combo { width, .. } => {
+            width.min_width().max(0.0)
+        }
         ToolbarButton::MenuButton { label, icon, .. } => {
             let label_w = display_width(label);
             let icon_w = icon.as_ref().map(|s| display_width(s)).unwrap_or(0);
@@ -1873,7 +2774,51 @@ pub(crate) fn cell_item_width(btn: &ToolbarButton) -> f32 {
             // "[ " + icon_block + label + " ▾" + " ]"
             (4 + icon_block + label_w + 2) as f32
         }
+        // `[ icon label │▾]`: the primary action's own `[ … ]` plus the
+        // `│▾` divider and chevron, so the trailing two cells (`▾]`) are
+        // the chevron strip `ToolbarLayout::split_chevron_extent` reads
+        // back as the width difference. A `Large` split is the stacked
+        // action it paints as.
+        ToolbarButton::SplitButton { .. } => match split_large_action(btn) {
+            Some(large) => cell_item_width(&large),
+            None => {
+                split_primary_action(btn).map_or(0.0, |primary| cell_item_width(&primary))
+                    + SPLIT_CHEVRON_CELLS
+            }
+        },
     }
+}
+
+/// Cell width a non-`Large` [`ToolbarButton::SplitButton`] adds over its
+/// primary action — the `│▾` its painter inserts before the closing `]`.
+pub(crate) const SPLIT_CHEVRON_CELLS: f32 = 2.0;
+
+/// The `▾` glyph a [`ToolbarButton::SplitButton`]/[`ToolbarButton::MenuButton`]
+/// paints as its pull-down affordance.
+pub(crate) const MENU_CHEVRON: &str = "\u{25BE}";
+
+/// The [`ToolbarButton::Action`] a [`crate::primitives::button::ButtonSize::Large`]
+/// [`ToolbarButton::SplitButton`] paints and measures as: its
+/// [`split_primary_action`] with ` ▾` appended to the label, so the
+/// stacked label row carries the chevron. `None` for any other button,
+/// including a split of another size.
+pub(crate) fn split_large_action(btn: &ToolbarButton) -> Option<ToolbarButton> {
+    let ToolbarButton::SplitButton { spec, .. } = btn else {
+        return None;
+    };
+    if !is_large_action(spec) {
+        return None;
+    }
+    let mut action = split_primary_action(btn)?;
+    if let ToolbarButton::Action { label, .. } = &mut action {
+        if label.is_empty() {
+            label.push_str(MENU_CHEVRON);
+        } else {
+            label.push(' ');
+            label.push_str(MENU_CHEVRON);
+        }
+    }
+    Some(action)
 }
 
 /// Cell-unit width of a [`crate::primitives::button::ButtonSize::Large`]
@@ -1898,6 +2843,28 @@ pub(crate) fn is_large_action(spec: &Option<crate::primitives::button::ButtonSpe
         spec.as_ref().map(|s| s.size),
         Some(crate::primitives::button::ButtonSize::Large)
     )
+}
+
+/// The icon glyph and label a
+/// [`crate::primitives::button::ButtonSize::Large`] `Action` stacks on
+/// a pixel surface: the `Action`'s own `icon`/`label` (the fields the
+/// cell painter stacks too), each falling back to the `spec`'s own
+/// `icon.glyph`/`label` when the `Action` leaves it unset or empty.
+/// [`measure_button`] (slot width) and
+/// `native_surface_paint::paint_large_action` (paint) both read it, so
+/// the slot is always as wide as the wider of the two rows it paints.
+pub(crate) fn large_stacked_content<'a>(
+    label: &'a str,
+    icon: Option<&'a str>,
+    spec: &'a crate::primitives::button::ButtonSpec,
+) -> (Option<&'a str>, &'a str) {
+    let icon = icon.or_else(|| spec.icon.as_ref().map(|i| i.glyph.as_str()));
+    let label = if label.is_empty() {
+        spec.label.as_str()
+    } else {
+        label
+    };
+    (icon, label)
 }
 
 /// An empty toolbar with an empty `WidgetId` — the `new(required…)`/
@@ -2098,14 +3065,31 @@ impl Toolbar {
                         is_active: !is_active,
                     });
                 }
+                ToolbarButton::SplitButton {
+                    id: button_id,
+                    enabled,
+                    is_active,
+                    ..
+                } if *button_id == id && *enabled => {
+                    return Some(ToolbarEvent::ButtonClicked {
+                        id,
+                        is_active: !is_active,
+                    });
+                }
                 ToolbarButton::Group {
                     id: group_id,
                     items,
                     exclusive,
                     ..
                 } => {
-                    for item in items {
+                    for item in group_leaves(items) {
                         if let ToolbarButton::Action {
+                            id: child_id,
+                            enabled,
+                            is_active,
+                            ..
+                        }
+                        | ToolbarButton::SplitButton {
                             id: child_id,
                             enabled,
                             is_active,
@@ -2134,6 +3118,77 @@ impl Toolbar {
         None
     }
 
+    /// Apply a [`ToolbarButton::Combo`] event to the combo it names, per
+    /// each `Combo*` variant's own documented contract: open the list
+    /// (highlighting the committed value), take typed text, move the
+    /// highlight, commit a value, or revert and close. Returns `true`
+    /// when `event` is a `Combo*` event naming a top-level combo on this
+    /// bar; any other event leaves the bar untouched and returns `false`.
+    ///
+    /// ```
+    /// use quadraui::{ComboBox, Toolbar, ToolbarButton, ToolbarEvent, ToolbarItemWidth, WidgetId};
+    ///
+    /// let id = WidgetId::new("font");
+    /// let mut combo = ComboBox::new(id, vec!["Arial".into(), "Calibri".into()]);
+    /// combo.text = "Calibri".into();
+    /// combo.committed = "Calibri".into();
+    /// let mut bar = Toolbar::new(WidgetId::new("bar")).with_buttons(vec![ToolbarButton::Combo {
+    ///     id,
+    ///     combo,
+    ///     width: ToolbarItemWidth::Fixed(12.0),
+    ///     editable: false,
+    /// }]);
+    ///
+    /// assert!(bar.apply_combo_event(&ToolbarEvent::ComboOpened { id }));
+    /// assert!(bar.apply_combo_event(&ToolbarEvent::ComboCommitted { id, value: "Arial".into() }));
+    /// let ToolbarButton::Combo { combo, .. } = &bar.buttons[0] else { unreachable!() };
+    /// assert_eq!((combo.committed.as_str(), combo.open), ("Arial", false));
+    /// ```
+    pub fn apply_combo_event(&mut self, event: &ToolbarEvent) -> bool {
+        let target = match event {
+            ToolbarEvent::ComboOpened { id }
+            | ToolbarEvent::ComboChanged { id, .. }
+            | ToolbarEvent::ComboHighlighted { id, .. }
+            | ToolbarEvent::ComboCommitted { id, .. }
+            | ToolbarEvent::ComboCancelled { id } => *id,
+            _ => return false,
+        };
+        let Some(combo) = self.buttons.iter_mut().find_map(|btn| match btn {
+            ToolbarButton::Combo { id, combo, .. } if *id == target => Some(combo),
+            _ => None,
+        }) else {
+            return false;
+        };
+        match event {
+            ToolbarEvent::ComboOpened { .. } => {
+                combo.open = true;
+                combo.highlighted = contract::combo_list(combo)
+                    .filtered_indices()
+                    .iter()
+                    .position(|&i| combo.options[i] == combo.committed);
+            }
+            ToolbarEvent::ComboChanged { value, .. } => {
+                combo.text = value.clone();
+                combo.open = true;
+                combo.highlighted = None;
+            }
+            ToolbarEvent::ComboHighlighted { index, .. } => combo.highlighted = Some(*index),
+            ToolbarEvent::ComboCommitted { value, .. } => {
+                combo.committed = value.clone();
+                combo.text = value.clone();
+                combo.open = false;
+                combo.highlighted = None;
+            }
+            ToolbarEvent::ComboCancelled { .. } => {
+                combo.text = combo.committed.clone();
+                combo.open = false;
+                combo.highlighted = None;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// The semantic event Enter/Space on the keyboard-focused button
     /// ([`Self::focused_index`]) stands for.
     ///
@@ -2145,17 +3200,22 @@ impl Toolbar {
     pub fn activate_focused(&self) -> Option<ToolbarEvent> {
         let idx = self.focused_index?;
         match self.buttons.get(idx)? {
-            ToolbarButton::Action { id, .. } => self.click(*id),
+            ToolbarButton::Action { id, .. } | ToolbarButton::SplitButton { id, .. } => {
+                self.click(*id)
+            }
             // Enter while a `Field` has focus commits it — the same
             // "activation" an `Action` gets, in `TextField` vocabulary.
             ToolbarButton::Field { id, field, .. } => Some(ToolbarEvent::FieldCommitted {
                 id: *id,
                 value: field.value.clone(),
             }),
+            // Enter on a closed combo opens its list.
+            ToolbarButton::Combo { id, .. } => Some(ToolbarEvent::ComboOpened { id: *id }),
             ToolbarButton::Separator
             | ToolbarButton::Label { .. }
             | ToolbarButton::Spacer
             | ToolbarButton::Group { .. }
+            | ToolbarButton::Stack { .. }
             // Enter has no keyboard equivalent for opening a menu here —
             // the host's own key router maps Enter/Down on a focused
             // `MenuButton` to the same `ToolbarHit::MenuButton` path a
@@ -2278,12 +3338,24 @@ impl Toolbar {
             // A group is never itself clickable — only its children are,
             // via `group_children` below.
             ToolbarButton::Group { .. } => (ToolbarItemKind::Group, false, None),
+            // Inert outside a `Group` — see `ToolbarButton::Stack`'s doc.
+            ToolbarButton::Stack { .. } => (ToolbarItemKind::Label, false, None),
             ToolbarButton::Field { id, .. } => {
                 (ToolbarItemKind::Field, visible_main > 0.0, Some(*id))
             }
+            ToolbarButton::Combo { id, combo, .. } => (
+                ToolbarItemKind::Combo,
+                !combo.disabled && visible_main > 0.0,
+                Some(*id),
+            ),
             ToolbarButton::MenuButton { id, .. } => {
                 (ToolbarItemKind::MenuButton, visible_main > 0.0, Some(*id))
             }
+            ToolbarButton::SplitButton { id, enabled, .. } => (
+                ToolbarItemKind::SplitButton,
+                *enabled && visible_main > 0.0,
+                Some(*id),
+            ),
         };
         // `measure(group_btn).width` is the group's own *ideal* (unclipped)
         // width — the same quantity `classify`'s `visible_main` clips
@@ -2459,7 +3531,11 @@ impl Toolbar {
             bar_bounds,
             visible_items,
             overflow_dropped: Vec::new(),
+            split_buttons: Vec::new(),
+            group_menu_buttons: Vec::new(),
+            split_chevron: 0.0,
         }
+        .with_split_facts(&self.buttons, &measure)
     }
 
     /// [`Self::layout_with_options`], plus [`ToolbarOverflow`]:
@@ -2562,7 +3638,11 @@ impl Toolbar {
             bar_bounds: Rect::new(origin_x, origin_y, bar_width, bar_height),
             visible_items,
             overflow_dropped: Vec::new(),
+            split_buttons: Vec::new(),
+            group_menu_buttons: Vec::new(),
+            split_chevron: 0.0,
         }
+        .with_split_facts(&self.buttons, &measure)
     }
 
     /// [`ToolbarOverflow::Menu`]'s layout: when everything fits, identical
@@ -2701,7 +3781,11 @@ impl Toolbar {
             bar_bounds: Rect::new(origin_x, origin_y, bar_width, bar_height),
             visible_items,
             overflow_dropped,
+            split_buttons: Vec::new(),
+            group_menu_buttons: Vec::new(),
+            split_chevron: 0.0,
         }
+        .with_split_facts(&self.buttons, &measure)
     }
 }
 
@@ -2806,6 +3890,11 @@ fn toolbar_item_priority(btn: &ToolbarButton, priorities: &ToolbarOverflowPriori
 /// trailing edge) mirrors the main packing loop's trailing-edge clip —
 /// a group that itself got clipped against the bar's edge degrades by
 /// dropping its own trailing children first, same as any other item.
+///
+/// A [`ToolbarButton::Stack`] child takes one slot in that pack and
+/// emits one entry per inner button ([`group_leaves`] order, so each
+/// entry's `item_idx` is its leaf index): its column's `x`/`width` and
+/// its own row of `group_bounds`'s height ([`stack_row_span`]).
 fn layout_group_children<F>(
     items: &[ToolbarButton],
     group_bounds: Rect,
@@ -2828,25 +3917,69 @@ where
     let group_edge = group_bounds.x + group_bounds.width;
     let mut cursor = group_bounds.x + pad;
     let mut out = Vec::with_capacity(items.len());
-    for (i, item) in items.iter().enumerate() {
-        let width = child_widths[i];
-        let visible = (group_edge - cursor).max(0.0).min(width);
-        let (clickable, action_id, is_active) = match item {
+    let mut leaf_idx = 0;
+    // One child's bounds entry, clipped against the group's trailing edge.
+    let mut push_leaf = |leaf: &ToolbarButton, x: f32, width: f32, y: f32, h: f32| {
+        let visible = (group_edge - x).max(0.0).min(width);
+        let (clickable, action_id, is_active) = match leaf {
             ToolbarButton::Action {
                 id,
                 enabled,
                 is_active,
                 ..
             } => (*enabled && visible > 0.0, Some(*id), *is_active),
+            ToolbarButton::SplitButton {
+                id,
+                enabled,
+                is_active,
+                ..
+            } => (*enabled && visible > 0.0, Some(*id), *is_active),
+            ToolbarButton::MenuButton { id, .. } => (visible > 0.0, Some(*id), false),
             _ => (false, None, false),
         };
         out.push(GroupChildBounds {
-            item_idx: i,
-            bounds: Rect::new(cursor, group_bounds.y, visible, group_bounds.height),
+            item_idx: leaf_idx,
+            bounds: Rect::new(x, y, visible, h),
             clickable,
             action_id,
             is_active,
         });
+        leaf_idx += 1;
+    };
+    for (i, item) in items.iter().enumerate() {
+        let width = child_widths[i];
+        match item {
+            // Each column takes its widest button's width; whatever the
+            // stack's own measured width has left over is its
+            // inter-column chrome, split evenly — the same recovery the
+            // group's own `pad` above makes, so this stays unit-agnostic.
+            ToolbarButton::Stack { items: inner, rows } => {
+                let rows = stack_row_count(*rows);
+                let columns: Vec<&[ToolbarButton]> = inner.chunks(rows).collect();
+                let col_widths: Vec<f32> = columns
+                    .iter()
+                    .map(|col| {
+                        col.iter()
+                            .map(|c| measure(c).width.max(0.0))
+                            .fold(0.0, f32::max)
+                    })
+                    .collect();
+                let col_gap = if columns.len() > 1 {
+                    (width - col_widths.iter().sum::<f32>()).max(0.0) / (columns.len() - 1) as f32
+                } else {
+                    0.0
+                };
+                let mut col_x = cursor;
+                for (col, col_w) in columns.iter().zip(&col_widths) {
+                    for (row, leaf) in col.iter().enumerate() {
+                        let (y, h) = stack_row_span(group_bounds.y, group_bounds.height, row, rows);
+                        push_leaf(leaf, col_x, *col_w, y, h);
+                    }
+                    col_x += col_w + col_gap;
+                }
+            }
+            _ => push_leaf(item, cursor, width, group_bounds.y, group_bounds.height),
+        }
         cursor += width + pad;
     }
     out
@@ -2896,6 +4029,10 @@ fn distribute_flex_width(sizes: &mut [f32], buttons: &[ToolbarButton], extra: &m
         if let ToolbarButton::Field {
             width: ToolbarItemWidth::Flex { min, max },
             ..
+        }
+        | ToolbarButton::Combo {
+            width: ToolbarItemWidth::Flex { min, max },
+            ..
         } = btn
         {
             let room = (max - min).max(0.0);
@@ -2919,9 +4056,9 @@ fn distribute_flex_width(sizes: &mut [f32], buttons: &[ToolbarButton], extra: &m
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
     use super::{
-        action_text, overflow_indicator_button, valign_offset_y, GroupChildBounds, Toolbar,
-        ToolbarButton, ToolbarItemKind, ToolbarLayout, ToolbarPaintOptions, ToolbarRailStyle,
-        ToolbarVAlign, PILL_FILL_MARGIN_PX,
+        action_text, overflow_indicator_button, pill_rect, valign_offset_y, GroupChildBounds,
+        Toolbar, ToolbarButton, ToolbarItemKind, ToolbarLayout, ToolbarPaintOptions,
+        ToolbarRailStyle, PILL_FILL_MARGIN_PX,
     };
     use crate::backend::PressableVisual;
     use crate::event::{Point, Rect};
@@ -2942,43 +4079,6 @@ pub(crate) mod native_surface_paint {
     // so `measure_button` can count it for a spec-backed `Action`'s pill
     // inset too — see its own doc.
     const PILL_RING_MARGIN_PX: f32 = 1.5;
-
-    /// Resolve the highlight-pill rect for an `Action`/`MenuButton` slot:
-    /// inset from `item` by the fixed `base_margin` on every edge, with a
-    /// height of `bar.button_height` when set — centred (or top/bottom-
-    /// aligned, per `valign`) within the inset slot — or the slot's own
-    /// full inset height otherwise, today's behaviour. `valign` is the
-    /// same [`ToolbarPaintOptions::valign`] the item's own text paints
-    /// with (not `bar.valign` directly — they agree through
-    /// `Primitive::paint`, but a direct `native_surface_paint::paint`
-    /// caller may pass a different one, and the pill must track it).
-    /// `base_margin` is [`PILL_FILL_MARGIN_PX`] for the fill, or
-    /// [`PILL_RING_MARGIN_PX`] for the focus ring. `item` itself is
-    /// already [`Toolbar::button_padding`] wider/taller than the bare
-    /// text measurement (see [`measure_button_slot`]), so the pill grows
-    /// with it.
-    ///
-    /// A `spec`-backed `Action` paints its own filled/bordered chrome at
-    /// this same rect (with [`PILL_FILL_MARGIN_PX`]) instead of at the
-    /// bare `item`, so `bar.button_height`/`valign` size and position its
-    /// pill identically to the plain pill/label path's highlight, and its
-    /// label — centred within the returned rect by
-    /// `button::native_surface_paint::paint` — keeps `button_padding` of
-    /// clearance from the pill's edges.
-    fn pill_rect(bar: &Toolbar, item: Rect, base_margin: f32, valign: ToolbarVAlign) -> Rect {
-        let x = item.x + base_margin;
-        let w = (item.width - 2.0 * base_margin).max(0.0);
-        let avail_y = item.y + base_margin;
-        let avail_h = (item.height - 2.0 * base_margin).max(0.0);
-        match bar.button_height {
-            Some(h) => {
-                let h = h.min(avail_h).max(0.0);
-                let y = valign_offset_y(valign, avail_y, avail_h, h);
-                Rect::new(x, y, w, h)
-            }
-            None => Rect::new(x, avail_y, w, avail_h),
-        }
-    }
 
     /// Lay `bar` out in `rect`, measuring every item through `surface`'s
     /// own text measurement, and paint it at rest, clipped to `rect` —
@@ -3092,6 +4192,10 @@ pub(crate) mod native_surface_paint {
                     None => continue,
                 },
             };
+            // A `Large` split paints as the `Large` action whose label row
+            // carries the chevron — see `super::split_large_action`.
+            let large_split = super::split_large_action(btn);
+            let btn = large_split.as_ref().unwrap_or(btn);
             match btn {
                 ToolbarButton::Action {
                     id,
@@ -3143,6 +4247,22 @@ pub(crate) mod native_surface_paint {
                         resolved.disabled = resolved.disabled || !*enabled;
                         let resolved_button = resolved.to_button(*id, is_focused);
                         let pill = pill_rect(bar, item, PILL_FILL_MARGIN_PX, options.valign);
+                        if spec.size == button::ButtonSize::Large {
+                            let (icon, label) =
+                                super::large_stacked_content(label, icon.as_deref(), spec);
+                            paint_large_action(
+                                &resolved_button,
+                                icon,
+                                label,
+                                pill,
+                                surface,
+                                theme,
+                                style,
+                                is_hovered,
+                                is_pressed || *is_active,
+                            );
+                            continue;
+                        }
                         button::native_surface_paint::paint(
                             &resolved_button,
                             surface,
@@ -3155,24 +4275,19 @@ pub(crate) mod native_surface_paint {
                         continue;
                     }
 
-                    // Highlight background: pressed/active > hovered > none.
-                    let highlight =
-                        match PressableVisual::resolve(is_pressed, *is_active, is_hovered) {
-                            PressableVisual::PressedOrActive => Some(theme.selected_bg),
-                            PressableVisual::Hovered => Some(theme.hover_bg),
-                            PressableVisual::Resting => None,
-                        };
-                    if let Some(bg) = highlight {
-                        let inset = pill_rect(bar, item, PILL_FILL_MARGIN_PX, options.valign);
-                        surface.surface_fill_rounded_rect(inset, CORNER_RADIUS, bg);
-                    }
-
-                    // Focus ring: only when not already visually
-                    // dominated by hover / pressed / active.
-                    if is_focused && !is_hovered && !is_pressed && !*is_active {
-                        let ring = pill_rect(bar, item, PILL_RING_MARGIN_PX, options.valign);
-                        surface.surface_stroke_rect(ring, theme.accent_fg, 1.0);
-                    }
+                    paint_pill_state(
+                        bar,
+                        item,
+                        surface,
+                        theme,
+                        options,
+                        PillState {
+                            pressed: is_pressed,
+                            active: *is_active,
+                            hovered: is_hovered,
+                            focused: is_focused,
+                        },
+                    );
 
                     let fg = if !*enabled {
                         theme.muted_fg
@@ -3213,8 +4328,9 @@ pub(crate) mod native_surface_paint {
                     );
                 }
                 // Invisible by definition — see `ToolbarButton::Spacer`'s
-                // own doc.
-                ToolbarButton::Spacer => {}
+                // own doc. A top-level `Stack` is inert the same way; it
+                // paints only as a `Group` child (see `paint_group`).
+                ToolbarButton::Spacer | ToolbarButton::Stack { .. } => {}
                 ToolbarButton::Group { items, caption, .. } => {
                     paint_group(
                         vis.item_idx,
@@ -3235,6 +4351,12 @@ pub(crate) mod native_surface_paint {
                 ToolbarButton::Field { field, .. } => {
                     paint_field(item, field, surface, theme);
                 }
+                ToolbarButton::Combo { id, combo, .. } => {
+                    let focused = bar.focused_index == Some(vis.item_idx)
+                        || hovered_id == Some(id)
+                        || pressed_id == Some(id);
+                    paint_combo(item, combo, focused, surface, theme, options);
+                }
                 ToolbarButton::MenuButton {
                     id, label, icon, ..
                 } => {
@@ -3243,19 +4365,19 @@ pub(crate) mod native_surface_paint {
                     let is_pressed = pressed_id == Some(id);
                     let is_focused = bar.focused_index == Some(vis.item_idx);
 
-                    let highlight = match PressableVisual::resolve(is_pressed, false, is_hovered) {
-                        PressableVisual::PressedOrActive => Some(theme.selected_bg),
-                        PressableVisual::Hovered => Some(theme.hover_bg),
-                        PressableVisual::Resting => None,
-                    };
-                    if let Some(bg) = highlight {
-                        let inset = pill_rect(bar, item, PILL_FILL_MARGIN_PX, options.valign);
-                        surface.surface_fill_rounded_rect(inset, CORNER_RADIUS, bg);
-                    }
-                    if is_focused && !is_hovered && !is_pressed {
-                        let ring = pill_rect(bar, item, PILL_RING_MARGIN_PX, options.valign);
-                        surface.surface_stroke_rect(ring, theme.accent_fg, 1.0);
-                    }
+                    paint_pill_state(
+                        bar,
+                        item,
+                        surface,
+                        theme,
+                        options,
+                        PillState {
+                            pressed: is_pressed,
+                            active: false,
+                            hovered: is_hovered,
+                            focused: is_focused,
+                        },
+                    );
 
                     let fg = if is_hovered {
                         theme.hover_fg
@@ -3280,7 +4402,259 @@ pub(crate) mod native_surface_paint {
                         fg,
                     );
                 }
+                // A non-`Large` split (a `Large` one became its action
+                // above): one pill across both halves, so a hover or
+                // press on either tints the whole button, then the
+                // label centred in the primary half and the chevron in
+                // the trailing `MENU_BUTTON_CARET_PX` strip.
+                ToolbarButton::SplitButton {
+                    id,
+                    label,
+                    icon,
+                    enabled,
+                    is_active,
+                    spec,
+                    ..
+                } => {
+                    let is_hovered = *enabled
+                        && (hovered_id == Some(id) || bar.hovered_index == Some(vis.item_idx));
+                    let is_pressed = *enabled && pressed_id == Some(id);
+                    let is_focused = *enabled && bar.focused_index == Some(vis.item_idx);
+                    paint_pill_state(
+                        bar,
+                        item,
+                        surface,
+                        theme,
+                        options,
+                        PillState {
+                            pressed: is_pressed,
+                            active: *is_active,
+                            hovered: is_hovered,
+                            focused: is_focused,
+                        },
+                    );
+                    let fg = if !*enabled {
+                        theme.muted_fg
+                    } else if is_hovered {
+                        theme.hover_fg
+                    } else {
+                        theme.foreground
+                    };
+                    let indicator = spec.as_ref().and_then(|s| s.indicator).filter(|_| *enabled);
+                    paint_split_content(
+                        item,
+                        icon.as_deref(),
+                        label,
+                        fg,
+                        indicator,
+                        surface,
+                        theme,
+                        options,
+                    );
+                }
             }
+        }
+    }
+
+    /// Live interaction state of one pill-shaped toolbar slot.
+    #[derive(Clone, Copy)]
+    struct PillState {
+        pressed: bool,
+        active: bool,
+        hovered: bool,
+        focused: bool,
+    }
+
+    /// The highlight pill and focus ring a plain `Action`, a
+    /// `MenuButton` and a `SplitButton` slot share: pressed/active >
+    /// hovered > none for the fill, and the focus ring only when nothing
+    /// else already dominates.
+    fn paint_pill_state(
+        bar: &Toolbar,
+        item: Rect,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        options: ToolbarPaintOptions,
+        state: PillState,
+    ) {
+        let highlight = match PressableVisual::resolve(state.pressed, state.active, state.hovered) {
+            PressableVisual::PressedOrActive => Some(theme.selected_bg),
+            PressableVisual::Hovered => Some(theme.hover_bg),
+            PressableVisual::Resting => None,
+        };
+        if let Some(bg) = highlight {
+            let inset = pill_rect(bar, item, PILL_FILL_MARGIN_PX, options.valign);
+            surface.surface_fill_rounded_rect(inset, CORNER_RADIUS, bg);
+        }
+        if state.focused && !state.hovered && !state.pressed && !state.active {
+            let ring = pill_rect(bar, item, PILL_RING_MARGIN_PX, options.valign);
+            surface.surface_stroke_rect(ring, theme.accent_fg, 1.0);
+        }
+    }
+
+    /// A non-`Large` split button's content in `slot`: `icon`+`label`
+    /// centred in the primary half, a 1px divider, and the `▾` centred
+    /// in the trailing [`MENU_BUTTON_CARET_PX`] strip — the same strip
+    /// [`ToolbarLayout::split_chevron_extent`] hit-tests as the menu
+    /// half. `indicator`, when set, paints
+    /// [`button::native_surface_paint::paint_indicator_bar`] flush with
+    /// `slot`'s own bottom edge under the icon's span — the same
+    /// Excel-style swatch a spec-backed `Action`'s own
+    /// [`crate::primitives::button::ButtonSpec::indicator`] paints,
+    /// since a split button's primary half is otherwise painted
+    /// through `Action` (see [`split_primary_action`]'s own doc) for
+    /// everything but this one-row path.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_split_content(
+        slot: Rect,
+        icon: Option<&str>,
+        label: &str,
+        fg: Color,
+        indicator: Option<Color>,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        options: ToolbarPaintOptions,
+    ) {
+        let caret_w = super::MENU_BUTTON_CARET_PX.min(slot.width);
+        let body_w = slot.width - caret_w;
+        let (iw, ih) = icon.map_or((0.0, 0.0), |i| surface.surface_measure_text(i));
+        let (lw, lh) = if label.is_empty() {
+            (0.0, 0.0)
+        } else {
+            surface.surface_measure_text(label)
+        };
+        let (gap_w, _) = if icon.is_some() && !label.is_empty() {
+            surface.surface_measure_text(" ")
+        } else {
+            (0.0, 0.0)
+        };
+        let content_w = iw + gap_w + lw;
+        let content_h = ih.max(lh);
+        let mut x = slot.x + ((body_w - content_w).max(0.0)) / 2.0;
+        let ty = valign_offset_y(options.valign, slot.y, slot.height, content_h);
+        let mut icon_rect = None;
+        if let Some(icon) = icon {
+            let r = Rect::new(x, ty, iw, content_h);
+            surface.surface_draw_text_run(r, icon, fg);
+            icon_rect = Some(r);
+            x += iw + gap_w;
+        }
+        if !label.is_empty() {
+            surface.surface_draw_text_run(Rect::new(x, ty, lw.max(0.0), content_h), label, fg);
+        }
+        if let (Some(color), Some(icon_rect)) = (indicator, icon_rect) {
+            button::native_surface_paint::paint_indicator_bar(surface, icon_rect, slot, color);
+        }
+        let divider_x = slot.x + body_w;
+        let pad_y = (slot.height * 0.25).max(2.0);
+        surface.surface_fill_rect(
+            Rect::new(
+                divider_x,
+                slot.y + pad_y,
+                1.0,
+                (slot.height - 2.0 * pad_y).max(0.0),
+            ),
+            theme.separator,
+        );
+        let (cw, ch) = surface.surface_measure_text(super::MENU_CHEVRON);
+        let cx = divider_x + ((caret_w - cw).max(0.0)) / 2.0;
+        let cy = valign_offset_y(options.valign, slot.y, slot.height, ch);
+        surface.surface_draw_text_run(
+            Rect::new(cx, cy, cw.max(0.0), ch.max(0.0)),
+            super::MENU_CHEVRON,
+            fg,
+        );
+    }
+
+    /// Paint a [`button::ButtonSize::Large`] `Action` into `rect`: the
+    /// shared `Button` chrome (fill, border, focus ring — `button`
+    /// painted with no content of its own), then `icon` centred on the
+    /// upper row and `label` centred on the row below it, the pair
+    /// centred vertically in `rect` — the pixel twin of the cell grid's
+    /// stacked `Large` action. `icon`/`label` come from
+    /// [`super::large_stacked_content`], the same pair
+    /// [`super::measure_button`] sized the slot for.
+    ///
+    /// A `rect` shorter than two of the surface's text lines paints
+    /// `button`'s ordinary single-row layout instead, clipped to `rect` so a slot
+    /// sized for the stack never spills into its neighbour.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_large_action(
+        button: &button::Button,
+        icon: Option<&str>,
+        label: &str,
+        rect: Rect,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        style: &Style,
+        is_hovered: bool,
+        is_pressed: bool,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let label = style.text_transform.apply(label);
+        let (iw, ih) = icon.map_or((0.0, 0.0), |i| surface.surface_measure_text(i));
+        let (lw, lh) = if label.is_empty() {
+            (0.0, 0.0)
+        } else {
+            surface.surface_measure_text(&label)
+        };
+        // An active indicator reserves its own fixed-height gap between
+        // the icon and label rows — this painter otherwise stacks them
+        // flush against each other, with no room for a bar in between.
+        let bar_h = if icon.is_some() && button.indicator.filter(|_| !button.disabled).is_some() {
+            button::native_surface_paint::INDICATOR_BAR_HEIGHT
+        } else {
+            0.0
+        };
+        // The fit check counts in `surface_line_height` — the same unit
+        // `Primitive::measure` reserves the stack's rows in — not the
+        // glyphs' own measured heights, which a font's ascent/descent can
+        // push slightly past one line.
+        let rows = f32::from(u8::from(icon.is_some()) + u8::from(!label.is_empty()));
+        if rect.height + 0.5 < rows * surface.surface_line_height() + bar_h {
+            surface.surface_push_clip(rect);
+            button::native_surface_paint::paint(
+                button, surface, theme, rect, style, is_hovered, is_pressed,
+            );
+            surface.surface_pop_clip();
+            return;
+        }
+
+        let mut chrome = button.clone();
+        chrome.label.clear();
+        chrome.icon = None;
+        button::native_surface_paint::paint(
+            &chrome, surface, theme, rect, style, is_hovered, is_pressed,
+        );
+
+        let top = rect.y + ((rect.height - ih - lh - bar_h) / 2.0).max(0.0);
+        let label_y = (top + ih + bar_h).min(rect.y + rect.height - lh);
+        if let Some(icon) = icon {
+            let icon_rect = Rect::new(rect.x + (rect.width - iw) / 2.0, top, iw, ih);
+            surface.surface_draw_text_run(
+                icon_rect,
+                icon,
+                button::native_surface_paint::icon_fg(button, theme),
+            );
+            // `Button::indicator`'s bar sits in the gap just reserved
+            // between the icon and the label row rather than at `rect`'s
+            // own bottom edge (which the label itself occupies) — the
+            // stacked twin of `native_surface_paint::paint`'s own
+            // bottom-edge placement.
+            if let Some(color) = button.indicator.filter(|_| !button.disabled) {
+                let gap_top = top + ih;
+                let gap = Rect::new(rect.x, gap_top, rect.width, (label_y - gap_top).max(0.0));
+                button::native_surface_paint::paint_indicator_bar(surface, icon_rect, gap, color);
+            }
+        }
+        if !label.is_empty() {
+            surface.surface_draw_text_run(
+                Rect::new(rect.x + (rect.width - lw) / 2.0, label_y, lw, lh),
+                &label,
+                button::native_surface_paint::content_fg(button, theme),
+            );
         }
     }
 
@@ -3345,6 +4719,66 @@ pub(crate) mod native_surface_paint {
         paint_text_field_gui(surface, item, &layout, field, theme, true);
     }
 
+    /// Paint a [`ToolbarButton::Combo`] at `item`: the held
+    /// [`crate::ComboBox`]'s own framed field (through its own pixel
+    /// painter, so the box reads the same as a standalone one), one text
+    /// line tall and placed per `options.valign`, with the `▾` chevron
+    /// centred in its trailing [`super::MENU_BUTTON_CARET_PX`] strip.
+    /// `highlighted` paints the field's focused border — the keyboard
+    /// cursor, a hover or a press on the slot.
+    fn paint_combo(
+        item: Rect,
+        combo: &crate::primitives::combo_box::ComboBox,
+        highlighted: bool,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        options: ToolbarPaintOptions,
+    ) {
+        if item.width <= 0.0 || item.height <= 0.0 {
+            return;
+        }
+        let line_h = surface.surface_line_height().max(1.0);
+        let box_h = (line_h + 2.0 * PILL_FILL_MARGIN_PX).min(item.height);
+        let box_y = valign_offset_y(options.valign, item.y, item.height, box_h);
+        let field = Rect::new(item.x, box_y, item.width, box_h);
+        let caret_w = super::MENU_BUTTON_CARET_PX.min(field.width);
+        let mut shown = combo.clone();
+        shown.focused = highlighted || combo.focused;
+        // A toolbar combo insets its text off the frame unless the
+        // descriptor picks its own inset.
+        if shown.padding_x.is_none() {
+            shown.padding_x = Some(PILL_FILL_MARGIN_PX * 2.0);
+        }
+        // The text stops short of the chevron strip.
+        surface.surface_push_clip(Rect::new(
+            field.x,
+            field.y,
+            (field.width - caret_w).max(0.0),
+            field.height,
+        ));
+        crate::primitives::combo_box::native_surface_paint::field(&shown, field, surface, theme);
+        surface.surface_pop_clip();
+        let border = if shown.focused && !combo.disabled {
+            theme.accent_fg
+        } else {
+            theme.border_fg
+        };
+        surface.surface_stroke_rect(field, border, 1.0);
+        let fg = if combo.disabled {
+            theme.muted_fg
+        } else {
+            theme.surface_fg
+        };
+        let (cw, ch) = surface.surface_measure_text(super::MENU_CHEVRON);
+        let cx = field.x + field.width - caret_w + ((caret_w - cw).max(0.0)) / 2.0;
+        let cy = field.y + ((field.height - ch).max(0.0)) / 2.0;
+        surface.surface_draw_text_run(
+            Rect::new(cx, cy, cw.max(0.0), ch.max(0.0)),
+            super::MENU_CHEVRON,
+            fg,
+        );
+    }
+
     /// Paint one [`ToolbarButton::Group`] slot: a shared border around
     /// `item` (the group's own bounds), a 1px divider between adjacent
     /// children, the active child filled with `theme.selected_bg` (the
@@ -3395,23 +4829,46 @@ pub(crate) mod native_surface_paint {
         );
         surface.surface_stroke_rounded_rect(item, style.corner_radius, theme.separator, 1.0);
 
-        let content_bounds = group_children.first().map(|c| c.bounds).unwrap_or(item);
+        // The vertical span the children occupy — every child's own span
+        // for a plain group, the union of a Stack's rows otherwise.
+        let content_bounds = group_children
+            .iter()
+            .map(|c| c.bounds)
+            .reduce(|a, b| {
+                let top = a.y.min(b.y);
+                let bottom = (a.y + a.height).max(b.y + b.height);
+                Rect::new(a.x, top, a.width, bottom - top)
+            })
+            .unwrap_or(item);
+        let leaves = super::group_leaves(items);
+        let leaf_rows = super::group_leaf_rows(items);
+        let first_x = group_children.first().map_or(item.x, |c| c.bounds.x);
 
         for child in group_children {
             let r = child.bounds;
             if r.width <= 0.0 || r.height <= 0.0 {
                 continue;
             }
-            if child.item_idx > 0 {
-                surface.surface_fill_rect(
-                    Rect::new(r.x - 1.0, content_bounds.y, 1.0, content_bounds.height),
-                    theme.separator,
-                );
+            // A stacked button is one row of its column: it is never
+            // `Large`, and its divider runs only along its own row.
+            let stacked = matches!(leaf_rows.get(child.item_idx), Some(Some(_)));
+            // A divider before every child with a neighbour to its left —
+            // not the first child, nor a leading Stack's first column.
+            if r.x > first_x + 0.5 {
+                let (dy, dh) = if stacked {
+                    (r.y, r.height)
+                } else {
+                    (content_bounds.y, content_bounds.height)
+                };
+                surface.surface_fill_rect(Rect::new(r.x - 1.0, dy, 1.0, dh), theme.separator);
             }
 
-            let Some(child_btn) = items.get(child.item_idx) else {
+            let Some(leaf) = leaves.get(child.item_idx).copied() else {
                 continue;
             };
+            // A `Large` split child paints as its `Large` action.
+            let large_split = super::split_large_action(leaf);
+            let child_btn = large_split.as_ref().unwrap_or(leaf);
             let this_child = (group_item_idx, child.item_idx);
             let is_hovered = child.clickable
                 && (hovered_id == child.action_id.as_ref()
@@ -3428,6 +4885,8 @@ pub(crate) mod native_surface_paint {
             // with a `spec`.
             if let ToolbarButton::Action {
                 id,
+                label,
+                icon,
                 enabled,
                 is_active,
                 spec: Some(spec),
@@ -3437,6 +4896,21 @@ pub(crate) mod native_surface_paint {
                 let mut resolved = spec.clone();
                 resolved.disabled = resolved.disabled || !*enabled;
                 let resolved_button = resolved.to_button(*id, is_focused);
+                if spec.size == button::ButtonSize::Large && !stacked {
+                    let (icon, label) = super::large_stacked_content(label, icon.as_deref(), spec);
+                    paint_large_action(
+                        &resolved_button,
+                        icon,
+                        label,
+                        r,
+                        surface,
+                        theme,
+                        style,
+                        is_hovered,
+                        is_pressed || *is_active,
+                    );
+                    continue;
+                }
                 button::native_surface_paint::paint(
                     &resolved_button,
                     surface,
@@ -3491,13 +4965,52 @@ pub(crate) mod native_surface_paint {
                     (action_text(label, icon.as_deref(), key_hint.as_deref()), fg)
                 }
                 ToolbarButton::Label { text, fg } => (text.clone(), fg.unwrap_or(theme.muted_fg)),
+                ToolbarButton::MenuButton { label, icon, .. } => {
+                    let fg = if is_hovered {
+                        theme.hover_fg
+                    } else {
+                        theme.foreground
+                    };
+                    let mut text = action_text(label, icon.as_deref(), None);
+                    text.push(' ');
+                    text.push_str(super::MENU_CHEVRON);
+                    (text, fg)
+                }
+                ToolbarButton::SplitButton {
+                    label,
+                    icon,
+                    enabled,
+                    spec,
+                    ..
+                } => {
+                    let fg = if !*enabled {
+                        theme.muted_fg
+                    } else if is_hovered {
+                        theme.hover_fg
+                    } else {
+                        theme.foreground
+                    };
+                    let indicator = spec.as_ref().and_then(|s| s.indicator).filter(|_| *enabled);
+                    paint_split_content(
+                        r,
+                        icon.as_deref(),
+                        label,
+                        fg,
+                        indicator,
+                        surface,
+                        theme,
+                        options,
+                    );
+                    continue;
+                }
                 // A well-behaved `Group` never nests one of these; skip
                 // rather than paint something a caller never asked for.
                 ToolbarButton::Separator
                 | ToolbarButton::Spacer
                 | ToolbarButton::Group { .. }
+                | ToolbarButton::Stack { .. }
                 | ToolbarButton::Field { .. }
-                | ToolbarButton::MenuButton { .. } => {
+                | ToolbarButton::Combo { .. } => {
                     continue;
                 }
             };
@@ -3659,7 +5172,9 @@ pub(crate) mod native_surface_paint {
         use super::*;
         use crate::backend::ImagePaintResult;
         use crate::event::Viewport;
-        use crate::primitives::toolbar::{ToolbarItemMeasure, ToolbarVAlign};
+        use crate::primitives::toolbar::{
+            ToolbarHit, ToolbarItemMeasure, ToolbarSplitPart, ToolbarVAlign,
+        };
         use crate::types::Color;
         use crate::Image;
 
@@ -4487,6 +6002,431 @@ pub(crate) mod native_surface_paint {
             );
         }
 
+        /// A ribbon-style bar: one captioned (or uncaptioned) `Group`
+        /// holding a [`button::ButtonSize::Large`] "Paste" child (icon
+        /// `P`) beside a plain "Cut" one.
+        fn mk_large_group_bar(caption: Option<&str>) -> Toolbar {
+            let mut spec = crate::primitives::button::ButtonSpec::new("Paste");
+            spec.size = button::ButtonSize::Large;
+            Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Group {
+                id: WidgetId::new("clipboard"),
+                exclusive: false,
+                label: None,
+                caption: caption.map(str::to_string),
+                items: vec![
+                    ToolbarButton::Action {
+                        spec: Some(spec),
+                        id: WidgetId::new("paste"),
+                        label: "Paste".to_string(),
+                        icon: Some("P".to_string()),
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    },
+                    ToolbarButton::Action {
+                        spec: None,
+                        id: WidgetId::new("cut"),
+                        label: "Cut".to_string(),
+                        icon: None,
+                        key_hint: None,
+                        enabled: true,
+                        is_active: false,
+                        tooltip: String::new(),
+                    },
+                ],
+            }])
+        }
+
+        /// Lay `bar` out through [`crate::primitive::Primitive`] at its own
+        /// measured pixel height (14px lines, 7px glyphs — the same
+        /// metrics [`RecordingSurface`] measures with) and paint it.
+        fn paint_measured(bar: &Toolbar, height: Option<f32>) -> (ToolbarLayout, RecordingSurface) {
+            use crate::primitive::Primitive;
+            let ctx = crate::LayoutCtx::new(14.0, 7.0, false);
+            let natural = Primitive::measure(bar, &ctx, crate::primitive::Size::new(400.0, 400.0));
+            let h = height.unwrap_or_else(|| natural.height.expect("toolbar reports a height"));
+            let layout = Primitive::layout(bar, &ctx, Rect::new(0.0, 0.0, 400.0, h)).layout;
+            let mut surface = RecordingSurface::default();
+            paint(
+                bar,
+                &layout,
+                &mut surface,
+                &Theme::default(),
+                &Style::default(),
+                None,
+                None,
+                ToolbarPaintOptions::default(),
+            );
+            (layout, surface)
+        }
+
+        fn run<'a>(surface: &'a RecordingSurface, text: &str) -> &'a (Rect, String, Color) {
+            surface
+                .text_runs
+                .iter()
+                .find(|(_, t, _)| t == text)
+                .unwrap_or_else(|| panic!("no {text:?} run in {:?}", surface.text_runs))
+        }
+
+        fn mk_split(id: &str, label: &str) -> ToolbarButton {
+            ToolbarButton::SplitButton {
+                id: WidgetId::new(id),
+                label: label.into(),
+                icon: None,
+                menu: vec![],
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+                spec: None,
+            }
+        }
+
+        /// A top-level split "Paste", then a group of a split "Sum" and a
+        /// pull-down "Format".
+        fn mk_split_bar() -> Toolbar {
+            Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+                mk_split("tb:paste", "Paste"),
+                ToolbarButton::Group {
+                    id: WidgetId::new("tb:grp"),
+                    items: vec![
+                        mk_split("tb:sum", "Sum"),
+                        ToolbarButton::MenuButton {
+                            id: WidgetId::new("tb:fmt"),
+                            label: "Format".into(),
+                            icon: None,
+                            menu: vec![],
+                        },
+                    ],
+                    exclusive: false,
+                    label: None,
+                    caption: None,
+                },
+            ])
+        }
+
+        /// The bounds of `id`, top-level or a group child.
+        fn bounds_in(layout: &ToolbarLayout, id: &str) -> Rect {
+            let id = WidgetId::new(id);
+            layout
+                .visible_items
+                .iter()
+                .find_map(|vis| {
+                    if vis.action_id == Some(id) {
+                        return Some(vis.bounds);
+                    }
+                    vis.group_children
+                        .iter()
+                        .find(|c| c.action_id == Some(id))
+                        .map(|c| c.bounds)
+                })
+                .expect("the button lays out")
+        }
+
+        /// Each split paints its label in the primary half and a `▾` in
+        /// the trailing strip the layout hit-tests as its menu half.
+        #[test]
+        fn a_split_paints_its_chevron_in_the_strip_its_menu_half_hit_tests() {
+            let bar = mk_split_bar();
+            let (layout, surface) = paint_measured(&bar, None);
+            let chevrons: Vec<&Rect> = surface
+                .text_runs
+                .iter()
+                .filter(|(_, t, _)| t == super::super::MENU_CHEVRON)
+                .map(|(r, _, _)| r)
+                .collect();
+            for (id, label) in [("tb:paste", "Paste"), ("tb:sum", "Sum")] {
+                let b = bounds_in(&layout, id);
+                let strip_x = b.x + b.width - super::super::MENU_BUTTON_CARET_PX;
+                let (label_rect, _, _) = run(&surface, label);
+                assert!(
+                    label_rect.x + label_rect.width <= strip_x,
+                    "{label} clears the strip"
+                );
+                let chevron = chevrons
+                    .iter()
+                    .find(|r| r.x >= strip_x && r.x < b.x + b.width)
+                    .unwrap_or_else(|| panic!("{id} paints a chevron in its strip"));
+                assert_eq!(
+                    layout.hit_test(chevron.x + 1.0, chevron.y + 1.0),
+                    ToolbarHit::SplitButton {
+                        id: WidgetId::new(id),
+                        part: ToolbarSplitPart::Menu
+                    }
+                );
+                assert_eq!(
+                    layout.hit_test(label_rect.x + 1.0, label_rect.y + 1.0),
+                    ToolbarHit::SplitButton {
+                        id: WidgetId::new(id),
+                        part: ToolbarSplitPart::Primary
+                    }
+                );
+            }
+        }
+
+        /// A pull-down inside a group paints its label and `▾` rather
+        /// than a blank slot.
+        #[test]
+        fn a_grouped_menu_button_paints_its_label_and_chevron() {
+            let (_, surface) = paint_measured(&mk_split_bar(), None);
+            run(&surface, "Format \u{25BE}");
+        }
+
+        /// A hover on a split tints one pill spanning both halves.
+        #[test]
+        fn a_hovered_split_tints_one_pill_across_both_halves() {
+            let bar = mk_split_bar();
+            let (layout, _) = paint_measured(&bar, None);
+            let mut surface = RecordingSurface::default();
+            let theme = Theme::default();
+            let hovered = WidgetId::new("tb:paste");
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                Some(&hovered),
+                None,
+                ToolbarPaintOptions::default(),
+            );
+            let b = bounds_in(&layout, "tb:paste");
+            let pill = surface
+                .fills
+                .iter()
+                .find(|(r, c)| *c == theme.hover_bg && r.x >= b.x && r.x < b.x + b.width)
+                .map(|(r, _)| *r)
+                .expect("a hover pill paints");
+            assert!(
+                pill.x + pill.width > b.x + b.width - super::super::MENU_BUTTON_CARET_PX,
+                "the pill reaches into the chevron strip: {pill:?} in {b:?}"
+            );
+        }
+
+        /// A `Normal`-size [`ToolbarButton::SplitButton`]'s
+        /// [`crate::primitives::button::ButtonSpec::indicator`] — the
+        /// colour buttons' own shape, since Font colour and Fill colour
+        /// are split buttons with a swatch popup — paints a bar under
+        /// the icon the same way a spec-backed `Action`'s own indicator
+        /// does, not just the `Large`-stacked form.
+        #[test]
+        fn split_button_indicator_paints_a_bar_under_the_icon() {
+            let indicator = Color::rgb(220, 20, 20);
+            let mut spec = crate::primitives::button::ButtonSpec::new("Font Color");
+            spec.indicator = Some(indicator);
+            let bar =
+                Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::SplitButton {
+                    id: WidgetId::new("tb:fontcolor"),
+                    label: "Font Color".into(),
+                    icon: Some("A".into()),
+                    menu: vec![],
+                    enabled: true,
+                    is_active: false,
+                    tooltip: String::new(),
+                    spec: Some(spec),
+                }]);
+            let (_, surface) = paint_measured(&bar, None);
+
+            let (icon_rect, _, _) = run(&surface, "A");
+            let (bar_rect, color) = surface
+                .fills
+                .iter()
+                .find(|(_, c)| *c == indicator)
+                .map(|(r, c)| (*r, *c))
+                .expect("the indicator must paint a fill in its own colour");
+
+            assert_eq!(color, indicator);
+            assert!(
+                bar_rect.x >= icon_rect.x - 0.01
+                    && bar_rect.x + bar_rect.width <= icon_rect.x + icon_rect.width + 0.01,
+                "bar {bar_rect:?} must span the icon {icon_rect:?}"
+            );
+        }
+
+        /// A disabled split button never paints its indicator bar.
+        #[test]
+        fn disabled_split_button_paints_no_indicator_bar() {
+            let indicator = Color::rgb(220, 20, 20);
+            let mut spec = crate::primitives::button::ButtonSpec::new("Font Color");
+            spec.indicator = Some(indicator);
+            let bar =
+                Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::SplitButton {
+                    id: WidgetId::new("tb:fontcolor"),
+                    label: "Font Color".into(),
+                    icon: Some("A".into()),
+                    menu: vec![],
+                    enabled: false,
+                    is_active: false,
+                    tooltip: String::new(),
+                    spec: Some(spec),
+                }]);
+            let (_, surface) = paint_measured(&bar, None);
+
+            assert!(
+                !surface.fills.iter().any(|(_, c)| *c == indicator),
+                "a disabled split button must not paint an indicator bar"
+            );
+        }
+
+        /// A `Large` group child on a pixel surface, at the bar's own
+        /// measured height, paints its icon and label as two separate
+        /// runs — icon on the upper row, label directly below, both
+        /// centred on the child's own slot — not one `P Paste` row.
+        #[test]
+        fn large_group_child_stacks_icon_over_label_at_measured_height() {
+            let bar = mk_large_group_bar(None);
+            let (layout, surface) = paint_measured(&bar, None);
+            let child = layout.visible_items[0].group_children[0].bounds;
+            let (icon_rect, _, _) = run(&surface, "P");
+            let (label_rect, _, _) = run(&surface, "Paste");
+            assert!(
+                label_rect.y >= icon_rect.y + icon_rect.height - 0.01,
+                "label {label_rect:?} must sit below icon {icon_rect:?}"
+            );
+            let centre = child.x + child.width / 2.0;
+            for r in [icon_rect, label_rect] {
+                assert!(
+                    (r.x + r.width / 2.0 - centre).abs() < 0.01,
+                    "{r:?} must centre on child slot {child:?}"
+                );
+                assert!(r.y >= child.y && r.y + r.height <= child.y + child.height + 0.01);
+            }
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t.contains("P ")),
+                "no single-row icon+label run: {:?}",
+                surface.text_runs
+            );
+        }
+
+        /// The `Large` child's slot is as wide as the wider of its two
+        /// stacked rows (plus the usual action padding), not as wide as
+        /// the icon and label laid side by side.
+        #[test]
+        fn large_group_child_slot_fits_the_wider_row_only() {
+            let bar = mk_large_group_bar(None);
+            let (layout, _) = paint_measured(&bar, None);
+            let child = layout.visible_items[0].group_children[0].bounds;
+            let expected = "Paste".len() as f32 * 7.0
+                + 2.0 * super::super::ACTION_H_PAD
+                + 2.0 * PILL_FILL_MARGIN_PX;
+            assert!(
+                (child.width - expected).abs() < 0.01,
+                "slot width {} != {expected}",
+                child.width
+            );
+        }
+
+        /// A captioned group with a `Large` child measures three lines
+        /// tall on a pixel surface and paints the caption below the
+        /// stacked label — the Excel ribbon shape.
+        #[test]
+        fn captioned_large_group_paints_caption_below_the_stack() {
+            let bar = mk_large_group_bar(Some("Clipboard"));
+            let (_, surface) = paint_measured(&bar, None);
+            let (icon_rect, _, _) = run(&surface, "P");
+            let (label_rect, _, _) = run(&surface, "Paste");
+            let (caption_rect, _, caption_fg) = run(&surface, "Clipboard");
+            assert!(icon_rect.y < label_rect.y, "icon above label");
+            assert!(
+                caption_rect.y >= label_rect.y + label_rect.height - 0.01,
+                "caption {caption_rect:?} must sit below label {label_rect:?}"
+            );
+            assert_eq!(*caption_fg, Theme::default().muted_fg);
+        }
+
+        /// A slot only one line tall can't fit the stack: the `Large`
+        /// child paints the shared single-row `Button` content instead,
+        /// clipped to its own slot.
+        #[test]
+        fn large_group_child_falls_back_to_one_row_in_a_short_slot() {
+            let bar = mk_large_group_bar(None);
+            let (_, surface) = paint_measured(&bar, Some(14.0));
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t == "P"),
+                "no stacked icon run in a one-line slot: {:?}",
+                surface.text_runs
+            );
+            let (label_rect, _, _) = run(&surface, "Paste");
+            assert!(label_rect.y < 14.0);
+        }
+
+        /// [`button::Button::indicator`] on a [`button::ButtonSize::Large`]
+        /// `Action` paints a bar in the gap between the stacked icon and
+        /// label rows, spanning the icon's own painted width — never
+        /// flush with the slot's own bottom edge, which the label itself
+        /// occupies.
+        #[test]
+        fn large_action_indicator_paints_between_icon_and_label() {
+            let indicator = Color::rgb(220, 20, 20);
+            let mut button = button::Button::new(WidgetId::new("paste"), "Paste");
+            button.indicator = Some(indicator);
+            let theme = Theme::default();
+            let rect = Rect::new(0.0, 0.0, 60.0, 40.0);
+            let mut surface = RecordingSurface::default();
+
+            paint_large_action(
+                &button,
+                Some("P"),
+                "Paste",
+                rect,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                false,
+                false,
+            );
+
+            let (icon_rect, _, _) = run(&surface, "P");
+            let (label_rect, _, _) = run(&surface, "Paste");
+            let (bar, color) = surface
+                .fills
+                .iter()
+                .find(|(_, c)| *c == indicator)
+                .map(|(r, c)| (*r, *c))
+                .expect("the indicator must paint a fill in its own colour");
+
+            assert_eq!(color, indicator);
+            assert!(
+                bar.y >= icon_rect.y + icon_rect.height - 0.01,
+                "bar {bar:?} must sit at or below the icon {icon_rect:?}"
+            );
+            assert!(
+                bar.y + bar.height <= label_rect.y + 0.01,
+                "bar {bar:?} must not paint over the label {label_rect:?}"
+            );
+        }
+
+        /// A disabled `Large` action never paints its indicator bar.
+        #[test]
+        fn disabled_large_action_paints_no_indicator_bar() {
+            let mut button = button::Button::new(WidgetId::new("paste"), "Paste");
+            button.indicator = Some(Color::rgb(220, 20, 20));
+            button.disabled = true;
+            let theme = Theme::default();
+            let rect = Rect::new(0.0, 0.0, 60.0, 40.0);
+            let mut surface = RecordingSurface::default();
+
+            paint_large_action(
+                &button,
+                Some("P"),
+                "Paste",
+                rect,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                false,
+                false,
+            );
+
+            assert!(
+                !surface
+                    .fills
+                    .iter()
+                    .any(|(_, c)| *c == Color::rgb(220, 20, 20)),
+                "a disabled action must not paint an indicator bar"
+            );
+        }
+
         /// Regression for the caret tracking `field.cursor` rather than
         /// the painted text's own length: with the cursor parked mid-value
         /// (`"hello"` into `"hello world"`), the caret must land right
@@ -4899,15 +6839,22 @@ mod tests {
                 ToolbarItemMeasure::new(crate::text_util::display_width(text) as f32)
             }
             ToolbarButton::Spacer => ToolbarItemMeasure::new(0.0),
+            ToolbarButton::Stack { items, rows } => {
+                let inner = cell_measure();
+                ToolbarItemMeasure::new(stack_width(items, *rows, 1.0, |c| inner(c).width))
+            }
             ToolbarButton::Group { items, .. } => {
                 let inner = cell_measure();
                 let child_sum: f32 = items.iter().map(|c| inner(c).width).sum();
                 ToolbarItemMeasure::new(child_sum + items.len() as f32 + 1.0)
             }
-            ToolbarButton::Field { width, .. } => ToolbarItemMeasure::new(width.min_width()),
+            ToolbarButton::Field { width, .. } | ToolbarButton::Combo { width, .. } => {
+                ToolbarItemMeasure::new(width.min_width())
+            }
             ToolbarButton::MenuButton { label, .. } => {
                 ToolbarItemMeasure::new((4 + crate::text_util::display_width(label) + 2) as f32)
             }
+            ToolbarButton::SplitButton { .. } => ToolbarItemMeasure::new(cell_item_width(btn)),
         }
     }
 
@@ -6408,5 +8355,54 @@ mod tests {
         assert_eq!(children.len(), 2);
         assert_eq!(children[0].checked, Some(false));
         assert_eq!(children[1].checked, Some(true));
+    }
+
+    /// Stack rows tile their span exactly — whole-unit boundaries, the
+    /// last row taking the remainder — for any span and row count.
+    #[test]
+    fn stack_row_span_tiles_the_span_exactly() {
+        for (h, rows) in [(3.0, 3), (4.0, 3), (2.0, 3), (60.0, 2), (61.0, 3)] {
+            let spans: Vec<(f32, f32)> = (0..rows)
+                .map(|r| stack_row_span(10.0, h, r, rows))
+                .collect();
+            assert_eq!(spans[0].0, 10.0, "{h}/{rows}: starts at the top");
+            for pair in spans.windows(2) {
+                assert_eq!(pair[1].0, pair[0].0 + pair[0].1, "{h}/{rows}: no gap");
+            }
+            let total: f32 = spans.iter().map(|s| s.1).sum();
+            assert_eq!(total, h, "{h}/{rows}: rows sum to the span");
+            assert!(spans.iter().all(|s| s.0.fract() == 0.0), "{spans:?}");
+        }
+    }
+
+    /// `group_leaves` expands a Stack in place, column-major, and
+    /// `group_leaf_rows` tags each expanded button with its row.
+    #[test]
+    fn group_leaves_expand_a_stack_in_place() {
+        let items = vec![
+            mk_action("a", "A", true),
+            ToolbarButton::Stack {
+                rows: 2,
+                items: vec![
+                    mk_action("b", "B", true),
+                    mk_action("c", "C", true),
+                    mk_action("d", "D", true),
+                ],
+            },
+            mk_action("e", "E", true),
+        ];
+        let ids: Vec<&str> = group_leaves(&items)
+            .iter()
+            .map(|b| match b {
+                ToolbarButton::Action { id, .. } => id.as_str(),
+                _ => "?",
+            })
+            .collect();
+        assert_eq!(ids, ["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            group_leaf_rows(&items),
+            [None, Some((0, 2)), Some((1, 2)), Some((0, 2)), None]
+        );
+        assert_eq!(group_content_rows(&items), 2);
     }
 }

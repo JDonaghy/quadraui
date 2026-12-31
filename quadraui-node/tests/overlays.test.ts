@@ -907,3 +907,45 @@ test("showOverlay popover rejects a descriptor missing its content", () => {
     /MissingFieldError/,
   );
 });
+
+// `actions().showOverlay` queues a `"popover"`/`"layout_dialog"` descriptor
+// for a later flush (it has no live backend to decode the content subtree
+// against), but still validates the descriptor's own shape eagerly: a
+// malformed `float`/`dialog`/`content` key raises right from this call,
+// not from the unrelated `step()` that would otherwise apply the queued
+// action -- with the same typed exception subclass that later apply would
+// have raised. Called from top-level script code (not from inside a
+// handler), the same way `actions()`'s own doc says to.
+test("actions().showOverlay popover rejects a descriptor missing its anchor synchronously, not from a later step", () => {
+  const app = new QuiApp(60, 24);
+  const actions = app.actions();
+  assert.throws(
+    () =>
+      actions.showOverlay(
+        "popover",
+        {
+          float: { id: "p" },
+          content: { id: "x", button: { id: "x", label: "X" } },
+        },
+        { width: 10.0, height: 3.0 },
+      ),
+    /DecodeFailedError/,
+  );
+  // Nothing was queued, so a later step raises nothing for this call.
+  app.step();
+});
+
+test("actions().showOverlay layout_dialog rejects a descriptor missing its content synchronously", () => {
+  const app = new QuiApp(60, 24);
+  const actions = app.actions();
+  assert.throws(
+    () =>
+      actions.showOverlay(
+        "layout_dialog",
+        { dialog: { id: "dialog:prefs", title: "Preferences" } },
+        { width: 40.0, height: 6.0 },
+      ),
+    /MissingFieldError/,
+  );
+  app.step();
+});

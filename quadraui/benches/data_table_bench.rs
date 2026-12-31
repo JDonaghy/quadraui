@@ -39,6 +39,7 @@ const COLS: usize = 8;
 fn build_table(nrows: usize, ncols: usize) -> DataTable {
     let columns: Vec<Column> = (0..ncols)
         .map(|i| Column {
+            detail: None,
             title: format!("Column {i}"),
             width: ColumnWidth::Flex(1.0),
             align: ColumnAlign::Left,
@@ -78,6 +79,7 @@ fn build_table(nrows: usize, ncols: usize) -> DataTable {
         glyphs: None,
         row_height: None,
         cell_padding_x: None,
+        editing: None,
     }
 }
 

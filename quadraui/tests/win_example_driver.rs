@@ -28,6 +28,7 @@
 //!   respect for their own backends' equivalent internals.
 #![cfg(all(feature = "win", target_os = "windows"))]
 
+use quadraui::app::Run;
 use quadraui::testing::ConformanceDriver;
 use quadraui::win::testing::{driver_with_shell, WinDriver};
 use quadraui::{
@@ -111,6 +112,10 @@ use form_groups::FormGroupsApp;
 #[path = "../examples/common/hscroll_editor.rs"]
 mod hscroll_editor;
 use hscroll_editor::HScrollEditor;
+
+#[path = "../examples/common/editor_widget.rs"]
+mod editor_widget;
+use editor_widget::EditorDemo;
 
 #[path = "../examples/common/indicators_app.rs"]
 mod indicators_app;
@@ -1440,6 +1445,88 @@ fn hscroll_zero_key_after_dollar_returns_to_start() {
         driver.screen_contains("scroll_left 0"),
         "jumping back to column 0 should scroll the view back to 0: {:?}",
         driver.painted_texts()
+    );
+}
+
+// ─── EditorDemo: default OS clipboard wiring on `win` ─────────────────────
+//
+// `quadraui::app::editor`'s `default_os_clipboard` picks
+// `crate::win::services::WinClipboard` on a `win` build with nothing
+// installed through `install_os_clipboard` — the same per-backend default
+// `tui`/`gtk`/`macos` already had. Like
+// `platform_services_clipboard_round_trips_through_the_real_win32_clipboard`
+// above, this reads/writes the *real*, live Win32 clipboard (no window
+// handle needed), so it mutates real desktop/session clipboard state on
+// whatever machine runs it; suspect another concurrently-running test or
+// process touching the clipboard if this ever flakes.
+
+const EDITOR_DEMO_W: u32 = 700;
+const EDITOR_DEMO_H: u32 = 200;
+
+fn editor_demo_driver() -> WinDriver<Run<EditorDemo>> {
+    WinDriver::new(Run::new(EditorDemo::new()), EDITOR_DEMO_W, EDITOR_DEMO_H)
+}
+
+/// Clicks the editor's first line, giving it keyboard focus, then moves
+/// the cursor to column 0 with vim's `0`.
+///
+/// The keyword highlighter paints `fn` as its own styled run, and the Win
+/// text-run recording keeps each run separate, so the needle is the
+/// non-keyword run `main()` rather than `fn main`.
+fn focus_editor_demo(driver: &mut WinDriver<Run<EditorDemo>>) {
+    let (x, y) = driver
+        .find("main()")
+        .unwrap_or_else(|| panic!("editor text painted: {:?}", driver.painted_texts()));
+    driver.click(x, y);
+    driver.type_char('0');
+}
+
+#[test]
+fn editor_widget_vim_plus_yy_writes_the_real_win32_clipboard_by_default() {
+    let mut driver = editor_demo_driver();
+    focus_editor_demo(&mut driver);
+
+    // `"+yy`: select register `+`, then yank the current line — with no
+    // `install_os_clipboard` call anywhere in this test, so the write
+    // goes through whatever `default_os_clipboard` lazily builds.
+    for c in "\"+yy".chars() {
+        driver.type_char(c);
+    }
+
+    let clipboard = driver.backend().services().clipboard();
+    assert_eq!(
+        clipboard.read_text().as_deref(),
+        Some("fn main() {\n"),
+        "vim's \"+yy should land the whole line on the real system clipboard \
+         through the default `win` clipboard leg, with nothing installed"
+    );
+}
+
+#[test]
+fn editor_widget_vim_plus_p_reads_text_placed_there_externally_by_default() {
+    let mut driver = editor_demo_driver();
+    const PAYLOAD: &str = "quadraui#3886 editor_widget default win clipboard";
+    // Simulate another application populating the clipboard, through the
+    // same `WinPlatformServices::clipboard()` the default leg resolves
+    // to — not through this widget at all.
+    driver.backend().services().clipboard().write_text(PAYLOAD);
+
+    focus_editor_demo(&mut driver);
+    // `"+p`: select register `+`, then paste after the cursor.
+    for c in "\"+p".chars() {
+        driver.type_char(c);
+    }
+
+    assert!(
+        driver
+            .app()
+            .editor
+            .text()
+            .starts_with(&format!("f{PAYLOAD}")),
+        "vim's \"+p should paste whatever another application just put on \
+         the real system clipboard, through the default `win` clipboard \
+         leg, with nothing installed: {:?}",
+        driver.app().editor.text()
     );
 }
 

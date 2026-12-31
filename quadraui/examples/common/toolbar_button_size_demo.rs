@@ -1,13 +1,17 @@
-//! `ButtonSize`/`ButtonSpec::size` `AppLogic` ([`tui_toolbar_button_size`]).
+//! `ButtonSize`/`ButtonSpec::size` `AppLogic` ([`tui_toolbar_button_size`],
+//! [`gtk_toolbar_button_size`]).
 //!
-//! A two-row [`Toolbar`] with one plain `Action` ("Open", side-by-side
-//! icon + label), one top-level `Action` whose `spec.size` toggles
-//! between [`ButtonSize::Normal`] and [`ButtonSize::Large`], and a
-//! `ToolbarButton::Group` holding a permanently-`Large` "Bold" child
-//! beside a plain "Italic" one — the icon-above-label stacked layout
-//! `cell_paint` resolves for a `Large` item, top-level or inside a
-//! `Group`, whenever the toolbar area actually has a second row to
-//! stack into (see `ButtonSize`'s own doc).
+//! A three-row [`Toolbar`] with one plain `Action` ("Open", side-by-side
+//! icon + label), one top-level `Action` ("New") whose `spec.size`
+//! toggles between [`ButtonSize::Normal`] and [`ButtonSize::Large`] and
+//! whose `spec` also carries an `indicator` (a red swatch, the current
+//! "font colour") at both sizes — Excel's own colour-button bar under
+//! the glyph (see `ButtonSpec::indicator`'s own doc) — and a
+//! ribbon-style `ToolbarButton::Group` captioned "Font" holding a
+//! permanently-`Large` "Bold" child beside a plain "Italic" one — the
+//! icon-above-label stacked layout a `Large` item resolves whenever the
+//! toolbar area has room to stack into, with the group's caption on the
+//! row below (see `ButtonSize`'s own doc for each backend's story).
 //!
 //! Controls:
 //! - l          toggle the "New" button between `Normal` and `Large`
@@ -16,7 +20,7 @@
 
 use quadraui::primitives::button::{ButtonSize, ButtonSpec};
 use quadraui::{
-    AppLogic, Backend, Color, DrawsPrimitives, Key, NamedKey, Reaction, Rect, StatusBar,
+    AppLogic, Backend, Color, DrawsPrimitives, Key, LayoutCtx, NamedKey, Reaction, Rect, StatusBar,
     StatusBarSegment, Toolbar, ToolbarButton, ToolbarHit, UiEvent, WidgetId,
 };
 
@@ -34,16 +38,21 @@ impl ToolbarButtonSizeDemo {
         }
     }
 
-    /// Reserved height of the toolbar slot, in rows — 2 rows so the
-    /// `Large` size actually has a second row to stack its label into
-    /// (see `ButtonSize::Large`'s own doc for the 1-row fallback this
-    /// demo deliberately avoids by always reserving 2).
-    const TOOLBAR_ROWS: f32 = 2.0;
+    /// Reserved height of the toolbar slot, in text lines — one each
+    /// for a `Large` item's icon, its label, and the "Font" group's
+    /// caption below them (see `ButtonSize::Large`'s own doc for the
+    /// single-row fallback a shorter slot gets).
+    const TOOLBAR_ROWS: f32 = 3.0;
 
+    /// The toolbar's slot, one title line down. Each of its
+    /// [`Self::TOOLBAR_ROWS`] is the row height the toolbar's own layout
+    /// counts lines in — the chrome line height floored at the style's
+    /// `row_height` on a pixel backend, one cell on a terminal.
     fn toolbar_rect(backend: &dyn Backend) -> Rect {
         let viewport = backend.viewport();
         let lh = backend.line_height();
-        Rect::new(0.0, lh, viewport.width, lh * Self::TOOLBAR_ROWS)
+        let row = LayoutCtx::resolve_row_height(backend.chrome_line_height(), &backend.style());
+        Rect::new(0.0, lh, viewport.width, row * Self::TOOLBAR_ROWS)
     }
 
     fn toolbar(&self) -> Toolbar {
@@ -53,6 +62,7 @@ impl ToolbarButtonSizeDemo {
         } else {
             ButtonSize::Normal
         };
+        new_spec.indicator = Some(Color::rgb(220, 20, 20));
         let mut bold_spec = ButtonSpec::new("Bold");
         bold_spec.size = ButtonSize::Large;
         Toolbar::new(WidgetId::new("demo:toolbar")).with_buttons(vec![
@@ -76,15 +86,14 @@ impl ToolbarButtonSizeDemo {
                 is_active: false,
                 tooltip: "Open an existing document".into(),
             },
-            // A `Group` whose `Large` child ("Bold") stacks icon over
-            // label into its own two `content_rows`, the same shape the
-            // top-level "New" button gets when `self.large` — proof the
-            // stacked layout isn't a top-level-only special case.
+            // A captioned `Group` whose `Large` child ("Bold") stacks
+            // icon over label above the "Font" caption — the ribbon
+            // group shape.
             ToolbarButton::Group {
                 id: WidgetId::new("demo:format"),
                 exclusive: false,
                 label: None,
-                caption: None,
+                caption: Some("Font".into()),
                 items: vec![
                     ToolbarButton::Action {
                         spec: Some(bold_spec),

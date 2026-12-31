@@ -38,13 +38,20 @@
 // button is clicked through the engine's own hit test:
 // `h.clickText("Refresh")` (and `button.click()`) finds the label on the
 // rendered frame and pushes a `MouseDown` at those coordinates, so the
-// test never hardcodes one.
+// test never hardcodes one. A shell app's activity bar is addressable the
+// same way a sidebar or bottom-panel tab is: `find({ id: "panel:files" })`
+// / `find({ role: "activity_item", text: "Files" })` locates a panel's
+// row by its own id or tooltip, and `h.clickPanel("panel:files")` switches
+// to it without depending on the glyph painted in its single TUI cell.
 //
 // **Asserting.** `h.screen()` is the rendered frame's text,
 // `h.contains(...)` a substring check, and `h.assertText(...)` /
 // `h.assertNotText(...)` the same checks with the whole frame printed in
 // the failure message. Widget-level state the app itself does not track
 // (scroll offset, active tab, split ratio) reads off `widget.state`.
+// `h.cellStyle(x, y)` / `h.styleOf(text)` read a cell's colours and text
+// modifiers (bold/italic/underline/reversed/...), for a selection
+// highlight or a status colour `screen()`'s plain text can't tell apart.
 //
 // **Staleness.** A `Widget`/`Row`/`Tab` is a snapshot of one frame. Any
 // action re-renders, so re-query after acting rather than reusing a
@@ -81,7 +88,15 @@ export class WidgetNotFoundError extends Error {
 
 // Layout nodes that hold other nodes rather than painting a primitive; every
 // other non-meta key on a node names the primitive kind it paints.
-const CONTAINER_ROLES = new Set(["row", "column", "split", "tabs", "sidebar_panel", "split_tree"]);
+const CONTAINER_ROLES = new Set([
+  "row",
+  "column",
+  "split",
+  "tabs",
+  "sidebar_panel",
+  "split_tree",
+  "activity_bar",
+]);
 
 // Every wire key a node dict may carry alongside its one role key, taken
 // from `quadraui-binding-core`'s own decoder rather than guessed: the six
@@ -187,6 +202,27 @@ export type ClickOptions = { button?: MouseButtonName; clicks?: 1 | 2; modifiers
 
 /** An absolute rect on the rendered frame, in cell units -- `Harness.widgetRect`'s own shape. */
 export type Rect = { x: number; y: number; width: number; height: number };
+
+/**
+ * Everything painted at one cell of the rendered frame -- `Harness.cellStyle`'s
+ * own shape, straight off `QuiApp.cellStyle`. `fg`/`bg` are `[r, g, b]`;
+ * the rest are ratatui's own text modifiers, so a selection highlight, a
+ * bold header or an italic preview tab is assertable by more than its text.
+ */
+export type CellPaint = {
+  ch: string;
+  fg: [number, number, number];
+  bg: [number, number, number];
+  bold: boolean;
+  dim: boolean;
+  italic: boolean;
+  underline: boolean;
+  reversed: boolean;
+  crossedOut: boolean;
+  slowBlink: boolean;
+  rapidBlink: boolean;
+  hidden: boolean;
+};
 
 /** The wire `Key` for a key named the way a person says it: `"Down"`, `"Enter"`, `"F2"`, or any single character. */
 function keyPayload(key: string): unknown {
@@ -372,7 +408,7 @@ export class Tab {
   }
 
   get title(): string {
-    return textOf(this.descriptor.title);
+    return textOf(this.descriptor.title ?? this.descriptor.label);
   }
 
   get active(): boolean {
@@ -431,6 +467,31 @@ export class ToolbarButton {
     }
     this.harness.clickToolbarButton(this.barId, this.item, this.child);
   }
+}
+
+/**
+ * Flattens a `tree_table_controller` node's hierarchical `nodes` into the
+ * same row-per-visible-line shape `rows`/`rowTexts`/`row()` already give a
+ * `tree`/`data_table`/`list`: one entry per node, descending into `children`
+ * only for a branch whose id is in `expanded` -- the loaded slice is never
+ * wider than what the descriptor actually sent, and a collapsed branch's
+ * (possibly unloaded) children never appear.
+ */
+function flattenTreeTableControllerNodes(nodes: unknown, expanded: Set<string>): any[] {
+  const out: any[] = [];
+  for (const node of (nodes as any[] | undefined) ?? []) {
+    const isExpanded = node.has_children === true && expanded.has(node.id);
+    // `children`/`children_window` are dropped from the flattened row itself --
+    // otherwise `Row.text` (which reads every string anywhere in its
+    // descriptor) would also pick up a branch's own, still-unflattened
+    // children, collapsed or not.
+    const { children: _children, children_window: _childrenWindow, ...own } = node;
+    out.push({ ...own, is_expanded: isExpanded });
+    if (isExpanded && Array.isArray(node.children)) {
+      out.push(...flattenTreeTableControllerNodes(node.children, expanded));
+    }
+  }
+  return out;
 }
 
 /**
@@ -500,8 +561,21 @@ export class Widget {
 
   // --- rows ----------------------------------------------------------------
 
-  /** Every row this widget renders, in render order. */
+  /**
+   * Every row this widget renders, in render order. For a `tree_table_controller`
+   * this flattens the hierarchical `nodes` into one row per visible line, the
+   * same shape every other row-bearing role already gives. A windowed widget
+   * (`items_window` set) only ever holds the loaded slice: `row({ index })`
+   * addresses a row by its position in that slice, the same position
+   * `Row.index` reports, not by its absolute index into the real collection --
+   * use `selectedRow` for the absolute-indexed selection.
+   */
   get rows(): Row[] {
+    if (this.role === "tree_table_controller") {
+      const expanded = new Set<string>(this.descriptor?.expanded ?? []);
+      const flat = flattenTreeTableControllerNodes(this.descriptor?.nodes, expanded);
+      return flat.map((row, i) => new Row(this, i, row));
+    }
     const rows = this.descriptor?.rows ?? this.descriptor?.items;
     if (rows === undefined) {
       throw new TypeError(`a ${JSON.stringify(this.role)} widget has no rows`);
@@ -545,17 +619,31 @@ export class Widget {
     return row;
   }
 
-  /** The row the app rendered as selected, or `null` when nothing is. */
+  /**
+   * The row the app rendered as selected, or `null` when nothing is. A
+   * `tree`'s `selected_path` and a `tree_table_controller`'s `selected_id`
+   * both name a row directly, so they resolve against whatever `rows` loaded.
+   * A flat table/list's `selected_idx` (and the engine's own tracked
+   * `state.selectedIndex`) is always an absolute index into the *real*
+   * collection -- when `items_window` is set, `rows` only holds the loaded
+   * slice starting at `items_window.start`, so that offset is subtracted
+   * before indexing into it.
+   */
   get selectedRow(): Row | null {
     if (this.descriptor?.selected_path !== undefined) {
       const wanted = JSON.stringify(this.descriptor.selected_path);
       return this.rows.find((row) => JSON.stringify(row.path) === wanted) ?? null;
     }
+    if (this.descriptor?.selected_id !== undefined && this.descriptor?.selected_id !== null) {
+      const wanted = this.descriptor.selected_id;
+      return this.rows.find((row) => row.descriptor?.id === wanted) ?? null;
+    }
     const selected = this.state.selectedIndex ?? this.descriptor?.selected_idx;
     if (selected === undefined || selected === null) {
       return null;
     }
-    return this.rows[selected] ?? null;
+    const windowStart = this.descriptor?.items_window?.start ?? 0;
+    return this.rows[selected - windowStart] ?? null;
   }
 
   // --- tabs ----------------------------------------------------------------
@@ -812,6 +900,17 @@ export class Harness {
       return main;
     });
     this.refresh();
+    // Settles the first render's own queued focus move -- most notably
+    // an `autoFocus` node's one-shot `actions.setFocus` call
+    // (`App._renderOnce`, `./app/runtime.ts`) -- before this harness's
+    // first dispatch. A live session already settles that move in the
+    // background, ticking long before a real key could physically
+    // arrive; this gives a headless harness the same head start, so a
+    // test's very first `press`/`type` lands on the focused widget
+    // instead of nothing. See `QuiApp.settle`'s own doc
+    // (`quadraui-node/src/lib.rs`) for why this never runs a registered
+    // `onTick` the way stepping with nothing queued would.
+    this.qui.settle();
   }
 
   // --- the frame ------------------------------------------------------------
@@ -827,6 +926,21 @@ export class Harness {
     this.rootWidget = null;
   }
 
+  /**
+   * Flushes any focus move (or dialog/toast/overlay action) the last
+   * render queued, and repaints if anything applied -- `QuiApp.settle`'s
+   * own doc has the full rationale. The constructor already calls this
+   * once so a fresh harness's first dispatch sees an `autoFocus` id
+   * already focused; call it again after a render that might queue a
+   * fresh move of its own, such as a `resize` that swaps in a different
+   * `autoFocus` node. Returns whether anything was applied.
+   */
+  settle(): boolean {
+    const applied = this.qui.settle();
+    this.invalidate();
+    return applied;
+  }
+
   /** The rendered frame as text, exactly as the terminal shows it. */
   screen(): string {
     return this.qui.screen();
@@ -834,6 +948,16 @@ export class Harness {
 
   screenLines(): string[] {
     return this.screen().split("\n");
+  }
+
+  /**
+   * Everything painted at one cell of the rendered frame -- glyph, colours
+   * and text modifiers -- or `null` outside the viewport. `screen()`/
+   * `contains()` only see the glyph; this is how a test proves a selection
+   * highlight, a bold header or an italic preview tab actually painted.
+   */
+  cellStyle(x: number, y: number): CellPaint | null {
+    return this.qui.cellStyle(Math.floor(x), Math.floor(y)) as CellPaint | null;
   }
 
   /** Whether `text` is somewhere on the rendered frame. */
@@ -870,7 +994,20 @@ export class Harness {
       if (this.wire === null) {
         this.refresh();
       }
-      this.rootWidget = buildTree(this, this.wire);
+      // The activity bar is chrome, not app-rendered content: its items
+      // come straight off the shell config (id/tooltip/title/active
+      // state), so it is read fresh from the native side here rather than
+      // staged into `this.wire` by the render callback above -- calling
+      // back into the native app from inside its own render callback
+      // would double-borrow it. `null`/`undefined` on a plain app with no
+      // shell config.
+      const activityBar =
+        typeof this.qui.activityBarWire === "function" ? this.qui.activityBarWire() : null;
+      const wire =
+        activityBar === null || activityBar === undefined
+          ? this.wire
+          : [...(Array.isArray(this.wire) ? this.wire : [this.wire]), activityBar];
+      this.rootWidget = buildTree(this, wire);
     }
     return this.rootWidget;
   }
@@ -1045,6 +1182,24 @@ export class Harness {
   }
 
   /**
+   * Switches to shell-chrome panel `id` by clicking its activity-bar row
+   * -- the same real `MouseDown`/`MouseUp` round trip a user's click
+   * sends, resolved through the row's own painted icon cell rather than
+   * its (not on-screen in TUI) tooltip text. `id` is a top panel's or a
+   * bottom item's own id (`config.panels[i].id` / `config.bottom_items[j].id`
+   * in `shell.config`). Throws `WidgetNotFoundError` on a plain app with
+   * no shell config, or when `id` names neither a panel nor a bottom item
+   * currently on screen.
+   */
+  clickPanel(id: string): void {
+    const rect = (this.qui.activityBarItemRect?.(id) as Rect | null | undefined) ?? null;
+    if (rect === null) {
+      throw new WidgetNotFoundError(`no activity-bar item ${JSON.stringify(id)} on screen`);
+    }
+    this.clickRect(rect);
+  }
+
+  /**
    * Clicks one button of the `Toolbar` whose own wire id is `bar`: top-level
    * item `item` of its `buttons`, or (`child` given) that item's `Group`
    * child `child`. The way `ToolbarButton.click()` clicks a toolbar button.
@@ -1072,6 +1227,25 @@ export class Harness {
       }
     });
     return out;
+  }
+
+  /**
+   * `cellStyle` at the centre of where `text` painted -- `locateAll`'s own
+   * cell, plus a style read, so a selection highlight, a bold header or
+   * an italic preview tab is assertable by the text's own name instead of
+   * a coordinate. Throws, printing the whole frame, unless `text` appears
+   * at least `nth + 1` times.
+   */
+  styleOf(text: string, nth = 0): CellPaint | null {
+    const found = this.locateAll(text);
+    const at = found[nth];
+    if (at === undefined) {
+      throw new WidgetNotFoundError(
+        `${JSON.stringify(text)} appears ${found.length} time(s) on screen, no occurrence ${nth}` +
+          `\n--- screen ---\n${this.screen()}`,
+      );
+    }
+    return this.cellStyle(at[0], at[1]);
   }
 
   /** Pumps one event-loop iteration without pushing anything. */
@@ -1201,6 +1375,13 @@ function appendChildren(harnessRef: Harness, widget: Widget, role: string, paylo
     });
   } else if (role === "split_tree") {
     appendSplitTree(harnessRef, widget, payload.root, visible);
+  } else if (role === "activity_bar") {
+    // Each panel/bottom item becomes its own addressable `activity_item`
+    // widget -- `find({ id: "panel:pipeline" })`, or by its tooltip/title
+    // text -- instead of only the bar's single-cell glyph `clickText` hits.
+    for (const item of [...(payload.top_items ?? []), ...(payload.bottom_items ?? [])]) {
+      appendNode(harnessRef, widget, { activity_item: item }, visible);
+    }
   }
 }
 

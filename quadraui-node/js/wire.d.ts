@@ -190,6 +190,7 @@ export interface Button {
   icon_gap?: number; // Gap, in surface-native pixels, between `Button::icon` and `Button::label`.
   icon_position?: ButtonIconPosition; // Where `Button::icon` paints relative to `Button::label`.
   id: WidgetId;
+  indicator?: Color | null; // Current-colour swatch painted as a bar under `Button::icon`.
   label: string; // Visible label.
   tooltip?: string | null; // Hover tooltip text, shown via a host's own `crate::compose::HoverTooltipTracker` after `crate::Style::tooltip_delay_ms` of continuous pointer hover and hidden on pointer leave, a click, or a timeout.
   variant?: ButtonVariant;
@@ -223,6 +224,7 @@ export interface ButtonSpec {
   icon?: Icon | null;
   icon_gap?: number;
   icon_position?: ButtonIconPosition;
+  indicator?: Color | null; // Current-colour swatch painted as a bar under `Self::icon` — the Excel-style font-colour/fill-colour toolbar button, whose bar shows the colour a click would apply.
   label: string;
   size?: ButtonSize; // Single-row (the default) or two-row icon-above-label stacked layout — see `ButtonSize`'s own doc for which rasteriser reads this today.
   tooltip?: string | null;
@@ -434,6 +436,7 @@ export interface Color {
 /** Column definition for a `DataTable`. */
 export interface Column {
   align?: ColumnAlign; // Horizontal text alignment within the column.
+  detail?: string | null; // A second, muted part painted after `title` with a space between — a column's type or unit ("id INTEGER", with "INTEGER" dimmed).
   title: string;
   width?: ColumnWidth; // Sizing strategy for this column.
 }
@@ -543,6 +546,7 @@ export interface DataTable {
   cell_padding_x?: number | null; // Horizontal padding inside every header, body and footer cell, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell).
   column_overrides?: (number | null)[]; // Per-column width overrides from user drag.
   columns: Column[];
+  editing?: CellEditState | null; // Active inline edit of the keyboard column cursor's cell, if any — F2 requests it (`DataTableEvent::CellEditRequested`), typing edits it through `DataTableEvent::CellEditChanged`, Enter/Tab commit (`DataTableEvent::CellEditCommitted`), Escape cancels (`DataTableEvent::CellEditCancelled`).
   footer?: DataRow | null; // Optional pinned summary/totals row, laid out against the same resolved columns as the body.
   glyphs?: DataTableGlyphs | null; // Sort-direction glyph overrides for the header — see `DataTableGlyphs`.
   h_scroll?: number; // Horizontal scroll offset in surface-native units (pixels for GTK, cells for TUI).
@@ -563,7 +567,7 @@ export interface DataTable {
 }
 
 /** Events a `DataTable` emits back to the app. */
-export type DataTableEvent = { HeaderClicked: _DataTableEventHeaderClicked; } | { RowActivated: _DataTableEventRowActivated; } | { RowSelected: _DataTableEventRowSelected; } | { RowDoubleClicked: _DataTableEventRowDoubleClicked; } | { Scroll: _DataTableEventScroll; } | { ColumnResized: _DataTableEventColumnResized; } | { SelectionSet: _DataTableEventSelectionSet; } | { ScrollChanged: _DataTableEventScrollChanged; } | { ColumnFocused: _DataTableEventColumnFocused; } | { ContextMenuRequested: _DataTableEventContextMenuRequested; } | { HeaderContextMenuRequested: _DataTableEventHeaderContextMenuRequested; } | { RowClicked: _DataTableEventRowClicked; } | { KeyPressed: _DataTableEventKeyPressed; };
+export type DataTableEvent = { HeaderClicked: _DataTableEventHeaderClicked; } | { RowActivated: _DataTableEventRowActivated; } | { RowSelected: _DataTableEventRowSelected; } | { RowDoubleClicked: _DataTableEventRowDoubleClicked; } | { Scroll: _DataTableEventScroll; } | { ColumnResized: _DataTableEventColumnResized; } | { SelectionSet: _DataTableEventSelectionSet; } | { ScrollChanged: _DataTableEventScrollChanged; } | { ColumnFocused: _DataTableEventColumnFocused; } | { ContextMenuRequested: _DataTableEventContextMenuRequested; } | { HeaderContextMenuRequested: _DataTableEventHeaderContextMenuRequested; } | { RowClicked: _DataTableEventRowClicked; } | { KeyPressed: _DataTableEventKeyPressed; } | { CellEditRequested: _DataTableEventCellEditRequested; } | { CellEditStarted: _DataTableEventCellEditStarted; } | { CellEditChanged: _DataTableEventCellEditChanged; } | { CellEditCommitted: _DataTableEventCellEditCommitted; } | { CellEditCancelled: _DataTableEventCellEditCancelled; };
 
 /** Optional app-supplied override for the sort-direction glyphs `native_surface_paint` appends to a sorted column's header title. */
 export interface DataTableGlyphs {
@@ -847,6 +851,9 @@ export interface Float {
   transparent?: boolean; // Skip the background fill entirely, leaving a border-only (when `border` is set) overlay through which whatever is already painted underneath shows.
 }
 
+/** Which font a primitive paints in. */
+export type FontRole = "Chrome" | "Editor" | "Icon" | "ChromeBold";
+
 export type FontWeightValue = "normal" | "bold";
 
 /** Declarative description of a `Form` widget. */
@@ -1081,6 +1088,7 @@ export interface LayoutLeafNode {
   pipeline_view?: PipelineView;
   progress?: ProgressBar;
   radio_group?: RadioGroup;
+  row_action_tree?: RowActionTree;
   scripted_widget?: _LayoutLeafNodeScriptedWidget; // The payload of a `"scripted_widget"` layout-tree leaf: the id the widget was registered under through `register_scripted_widget` and this frame's `"props"`, defaulting to `Value::Null` when absent.
   scroll_view?: ScrollView;
   scrollbar?: Scrollbar;
@@ -1144,6 +1152,7 @@ export interface LayoutScrollPayload {
   content: LayoutNode;
   id: string;
   offset?: number | null;
+  show_scrollbar?: boolean | null;
 }
 
 /** The sibling keys every node dict may carry. */
@@ -1315,6 +1324,7 @@ export type MessageListEvent = { Scrolled: _MessageListEventScrolled; };
 /** A single row in a `MessageList`. */
 export interface MessageRow {
   fg: Color;
+  font_role?: FontRole; // Which font this row's text paints in on a pixel backend — `crate::FontRole::Chrome` (the default) for prose, `crate::FontRole::Editor` for a row that is fenced-code-block content.
   indent?: number; // Left-indent offset in surface units (cells / pixels).
   scale?: number; // Font-scale multiplier (`1.0` = body, `2.0`/`1.5`/`1.2` for H1/H2/H3).
   spans?: StyledSpan[]; // Per-span rich styling.
@@ -1590,6 +1600,7 @@ export interface RenderFrameDict {
   pipeline_view?: PipelineView | null;
   progress?: ProgressBar | null;
   radio_group?: RadioGroup | null;
+  row_action_tree?: RowActionTree | null;
   scroll_view?: ScrollView | null;
   scrollbar?: Scrollbar | null;
   select?: Select | null;
@@ -1612,6 +1623,23 @@ export interface RenderFrameDict {
 
 /** What a render callback returns: a layout tree, or a flat frame with one optional descriptor per widget kind. */
 export type RenderOutput = LayoutNode | RenderFrameDict;
+
+/** One clickable action at a tree row's right edge (e.g. a sidebar's pin/unpin button), reported as `TreeEvent::RowAction` instead of activating, selecting, or expanding/collapsing the row. */
+export interface RowAction {
+  icon: Icon; // Painted through the same glyph/fallback resolution every other `Icon` field uses — `Icon::fallback` is what a TUI cell grid paints.
+  id: string; // Stable identifier reported back in `TreeEvent::RowAction` — an app distinguishes "pin" from "unpin" (or several actions on the same row) by this, not by position.
+  tooltip?: string | null; // Shown as a hover tooltip on backends that paint one (TUI has none to show it in).
+  visibility?: RowActionVisibility;
+}
+
+/** A `TreeView` plus the `RowAction` buttons its rows carry. See the module docs. */
+export interface RowActionTree {
+  row_actions?: TreeRowActions[]; // Each row's buttons, by `TreeRow::path`.
+  tree: TreeView; // The tree, exactly as it would paint on its own.
+}
+
+/** When a `RowAction`'s icon actually paints. */
+export type RowActionVisibility = "OnHover" | "Always";
 
 /** How an item-bearing `FieldKind`'s items (`ToggleGroup` / `ButtonRow` / `SegmentedControl` / `Toolbar`) pack within their row's available width — the space between `items_start_x` (from the field's `FormFieldMeasure`) and the row's right edge. Set on `FormSpacing::row_align` as the form-wide default, or on `FormField::row_align` to override a single field. */
 export type RowAlign = "Start" | "Center" | "End" | "Stretch";
@@ -2137,7 +2165,7 @@ export interface Toolbar {
   buttons: ToolbarButton[];
   focused_group_child?: [number, number] | null; // Group-child counterpart of `Self::focused_index`: which child of a top-level `ToolbarButton::Group` a host wants painted with the keyboard-focus highlight, in the same `(item, child)` shape as `Self::hovered_group_child`.
   focused_index?: number | null; // Index of the keyboard-focused button within `Self::buttons`.
-  hovered_group_child?: [number, number] | null; // Group-child counterpart of `Self::hovered_index`: which child of a top-level `ToolbarButton::Group` a host wants painted hovered, named `(group's own index in `Self::buttons`, child's index in that group's own `items`)` — the same `(item, child)` pair `crate::primitives::toolbar::contract::ToolbarSubPart::GroupChild` already addresses a group child by.
+  hovered_group_child?: [number, number] | null; // Group-child counterpart of `Self::hovered_index`: which child of a top-level `ToolbarButton::Group` a host wants painted hovered, named `(group's own index in `Self::buttons`, child's index in that group's `group_leaves`)` — its own `items`, with a `ToolbarButton::Stack`'s buttons expanded in place, so stepping the child index walks a Stack column-major — the same `(item, child)` pair `crate::primitives::toolbar::contract::ToolbarSubPart::GroupChild` already addresses a group child by.
   hovered_index?: number | null; // Index of the button within `Self::buttons` a host wants painted hovered, for a host that drives this widget directly rather than through `crate::interactive::Interactive`/`AppLogic::frame_tree` routing (so the ambient `crate::PaintEnv::hovered_sub` never sees a pointer position for this bar at all).
   id: WidgetId;
   item_gap?: number; // Fixed blank space inserted between each pair of adjacent top-level `Self::buttons` along the main axis — the un-grouped-items counterpart of `crate::Dialog`'s own footer `button_gap`.
@@ -2152,9 +2180,9 @@ export interface Toolbar {
 export type ToolbarButton = ("Separator" | "Spacer") | _ToolbarButtonDict;
 
 /** Semantic event a `Toolbar` click or Enter/Space activation stands for. */
-export type ToolbarEvent = { ButtonClicked: _ToolbarEventButtonClicked; } | { GroupSelected: _ToolbarEventGroupSelected; } | { FieldChanged: _ToolbarEventFieldChanged; } | { FieldCommitted: _ToolbarEventFieldCommitted; } | { FieldCleared: _ToolbarEventFieldCleared; } | { MenuRequested: _ToolbarEventMenuRequested; } | { OverflowRequested: _ToolbarEventOverflowRequested; };
+export type ToolbarEvent = { ButtonClicked: _ToolbarEventButtonClicked; } | { GroupSelected: _ToolbarEventGroupSelected; } | { FieldChanged: _ToolbarEventFieldChanged; } | { FieldCommitted: _ToolbarEventFieldCommitted; } | { FieldCleared: _ToolbarEventFieldCleared; } | { MenuRequested: _ToolbarEventMenuRequested; } | { OverflowRequested: _ToolbarEventOverflowRequested; } | { ComboOpened: _ToolbarEventComboOpened; } | { ComboChanged: _ToolbarEventComboChanged; } | { ComboHighlighted: _ToolbarEventComboHighlighted; } | { ComboCommitted: _ToolbarEventComboCommitted; } | { ComboCancelled: _ToolbarEventComboCancelled; };
 
-/** Main-axis width policy for a `ToolbarButton::Field`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`. */
+/** Main-axis width policy for a `ToolbarButton::Field` or `ToolbarButton::Combo`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`. */
 export type ToolbarItemWidth = { Fixed: number; } | { Flex: _ToolbarItemWidthFlex; };
 
 /** Main-axis direction a `Toolbar` lays its buttons out along, passed to `Toolbar::layout_with_options`. */
@@ -2175,7 +2203,7 @@ export interface ToolbarOverflowPriorityEntry {
 export type ToolbarVAlign = "Top" | "Center" | "Bottom";
 
 /** Events a `TreeView` emits back to the app. */
-export type TreeEvent = { RowClicked: _TreeEventRowClicked; } | { RowDoubleClicked: _TreeEventRowDoubleClicked; } | { RowToggleExpand: _TreeEventRowToggleExpand; } | { SelectionChanged: _TreeEventSelectionChanged; } | { KeyPressed: _TreeEventKeyPressed; } | { SelectionSet: _TreeEventSelectionSet; } | { RowRenameChanged: _TreeEventRowRenameChanged; } | { RowRenameCommitted: _TreeEventRowRenameCommitted; } | { RowRenameCancelled: _TreeEventRowRenameCancelled; } | { RowActivated: _TreeEventRowActivated; } | { ScrollChanged: _TreeEventScrollChanged; } | { ContextMenuRequested: _TreeEventContextMenuRequested; };
+export type TreeEvent = { RowClicked: _TreeEventRowClicked; } | { RowDoubleClicked: _TreeEventRowDoubleClicked; } | { RowToggleExpand: _TreeEventRowToggleExpand; } | { SelectionChanged: _TreeEventSelectionChanged; } | { KeyPressed: _TreeEventKeyPressed; } | { SelectionSet: _TreeEventSelectionSet; } | { RowRenameChanged: _TreeEventRowRenameChanged; } | { RowRenameCommitted: _TreeEventRowRenameCommitted; } | { RowRenameCancelled: _TreeEventRowRenameCancelled; } | { RowActivated: _TreeEventRowActivated; } | { ScrollChanged: _TreeEventScrollChanged; } | { ContextMenuRequested: _TreeEventContextMenuRequested; } | { RowAction: _TreeEventRowAction; };
 
 /** One visible row in a `TreeView`. */
 export interface TreeRow {
@@ -2187,6 +2215,12 @@ export interface TreeRow {
   is_expanded?: boolean | null; // `None` marks a leaf; `Some(true)` marks an expanded branch; `Some(false)` marks a collapsed branch.
   path: number[];
   text: StyledText;
+}
+
+/** The `RowAction`s of the tree row whose `TreeRow::path` is `path`, as a `RowActionTree` carries them alongside its `TreeView`. */
+export interface TreeRowActions {
+  actions: RowAction[]; // Its buttons, left to right.
+  path: number[]; // The row these actions sit on.
 }
 
 /** Inline editing state for a tree row. When present on a `TreeRow`, backends render a text input in place of the normal row label. */
@@ -2308,7 +2342,7 @@ export type Weekday = "Sunday" | "Monday" | "Tuesday" | "Wednesday" | "Thursday"
 export type WidgetId = string;
 
 /** Every leaf widget kind key a layout-tree leaf node may carry. */
-export type WidgetKind = "activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller";
+export type WidgetKind = "activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "row_action_tree" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller";
 
 /** What a binding's `widget_state(id)` reports for one id: the `quadraui::interactive::StateSummary` the widget painted under `id` keeps in its own state (selection, scroll, active tab, expansion), plus a `Split`'s divider ratio, which the host keeps. */
 export interface WidgetStateSnapshot {
@@ -2510,6 +2544,34 @@ export interface _ColumnWidthContent {
 }
 
 export type _ControlWidthDict = { Fixed: number; };
+
+export interface _DataTableEventCellEditCancelled {
+  col: number;
+  row: number;
+}
+
+export interface _DataTableEventCellEditChanged {
+  col: number;
+  edit: CellEditState;
+  row: number;
+}
+
+export interface _DataTableEventCellEditCommitted {
+  col: number;
+  row: number;
+  text: string;
+}
+
+export interface _DataTableEventCellEditRequested {
+  col: number;
+  row: number;
+}
+
+export interface _DataTableEventCellEditStarted {
+  col: number;
+  edit: CellEditState;
+  row: number;
+}
 
 export interface _DataTableEventColumnFocused {
   col: number;
@@ -3485,7 +3547,14 @@ export interface _ToolbarButtonAction {
   tooltip?: string; // Optional hover tooltip.
 }
 
-export type _ToolbarButtonDict = { Action: _ToolbarButtonAction; } | { Label: _ToolbarButtonLabel; } | { Group: _ToolbarButtonGroup; } | { Field: _ToolbarButtonField; } | { MenuButton: _ToolbarButtonMenuButton; };
+export interface _ToolbarButtonCombo {
+  combo: ComboBox;
+  editable?: boolean;
+  id: WidgetId;
+  width: ToolbarItemWidth;
+}
+
+export type _ToolbarButtonDict = { Action: _ToolbarButtonAction; } | { Label: _ToolbarButtonLabel; } | { Group: _ToolbarButtonGroup; } | { Stack: _ToolbarButtonStack; } | { Field: _ToolbarButtonField; } | { MenuButton: _ToolbarButtonMenuButton; } | { SplitButton: _ToolbarButtonSplitButton; } | { Combo: _ToolbarButtonCombo; };
 
 export interface _ToolbarButtonField {
   field: TextField;
@@ -3513,9 +3582,48 @@ export interface _ToolbarButtonMenuButton {
   menu: ContextMenuItem[];
 }
 
+export interface _ToolbarButtonSplitButton {
+  enabled?: boolean; // When false the button renders dimmed and neither half dispatches.
+  icon?: string | null;
+  id: WidgetId;
+  is_active?: boolean; // Toggled visual on the whole button.
+  label: string;
+  menu: ContextMenuItem[];
+  spec?: ButtonSpec | null; // Optional `crate::ButtonSpec` override — the size and variant vocabulary `Self::Action`'s own `spec` carries.
+  tooltip?: string; // Optional hover tooltip, shown over either half.
+}
+
+export interface _ToolbarButtonStack {
+  items: ToolbarButton[];
+  rows?: number;
+}
+
 export interface _ToolbarEventButtonClicked {
   id: WidgetId;
   is_active: boolean;
+}
+
+export interface _ToolbarEventComboCancelled {
+  id: WidgetId;
+}
+
+export interface _ToolbarEventComboChanged {
+  id: WidgetId;
+  value: string;
+}
+
+export interface _ToolbarEventComboCommitted {
+  id: WidgetId;
+  value: string;
+}
+
+export interface _ToolbarEventComboHighlighted {
+  id: WidgetId;
+  index: number;
+}
+
+export interface _ToolbarEventComboOpened {
+  id: WidgetId;
 }
 
 export interface _ToolbarEventFieldChanged {
@@ -3561,6 +3669,11 @@ export interface _TreeEventContextMenuRequested {
 export interface _TreeEventKeyPressed {
   key: string;
   modifiers: Modifiers;
+}
+
+export interface _TreeEventRowAction {
+  action_id: string;
+  path: number[];
 }
 
 export interface _TreeEventRowActivated {
@@ -3755,7 +3868,7 @@ export interface _UiEventContainerClicked {
   double_click: boolean;
 }
 
-export type _UiEventDict = { Accelerator: [AcceleratorId, Modifiers]; } | { GlobalShortcut: GlobalShortcutId; } | { KeyPressed: _UiEventKeyPressed; } | { PhysicalKey: _UiEventPhysicalKey; } | { CharTyped: string; } | { CompositionUpdated: _UiEventCompositionUpdated; } | { CompositionCommitted: string; } | { MouseDown: _UiEventMouseDown; } | { MouseUp: _UiEventMouseUp; } | { MouseMoved: _UiEventMouseMoved; } | { MouseEntered: _UiEventMouseEntered; } | { MouseLeft: _UiEventMouseLeft; } | { DoubleClick: _UiEventDoubleClick; } | { Scroll: _UiEventScroll; } | { WindowResized: _UiEventWindowResized; } | { WindowFocused: boolean; } | { DpiChanged: number; } | { WindowStateChanged: _UiEventWindowStateChanged; } | { FilesDropped: _UiEventFilesDropped; } | { ClipboardPaste: string; } | { OpenRequested: _UiEventOpenRequested; } | { TextCopied: string; } | { FocusChanged: WidgetId | null; } | { SystemThemeChanged: SystemTheme; } | { PowerStateChanged: _UiEventPowerStateChanged; } | { ScrollOffsetChanged: _UiEventScrollOffsetChanged; } | { RowsRequested: _UiEventRowsRequested; } | { ScrollbarMoved: _UiEventScrollbarMoved; } | { SwitchToggled: _UiEventSwitchToggled; } | { RadioGroupSelectionChanged: _UiEventRadioGroupSelectionChanged; } | { ButtonActivated: _UiEventButtonActivated; } | { ContainerClicked: _UiEventContainerClicked; } | { CommandCenterActivated: _UiEventCommandCenterActivated; } | { TextSelectionChanged: _UiEventTextSelectionChanged; } | { SplitDividerDragged: _UiEventSplitDividerDragged; } | { MenuActivated: WidgetId; } | { ContextMenuItemActivated: WidgetId; } | { MessageDialogResolved: WidgetId; } | { ToastActionClicked: WidgetId; } | { ToastDismissed: WidgetId; } | { CompletionItemActivated: [WidgetId, number]; } | { RichTextLinkClicked: [WidgetId, string]; } | { TrayClicked: _UiEventTrayClicked; } | { NotificationActivated: _UiEventNotificationActivated; } | { Tree: [WidgetId, TreeEvent]; } | { List: [WidgetId, ListViewEvent]; } | { Form: [WidgetId, FormEvent]; } | { Palette: [WidgetId, PaletteEvent]; } | { TabBar: [WidgetId, TabBarEvent]; } | { StatusBar: [WidgetId, StatusBarEvent]; } | { ActivityBar: [WidgetId, ActivityBarEvent]; } | { Terminal: [WidgetId, TerminalEvent]; } | { TextDisplay: [WidgetId, TextDisplayEvent]; } | { Chart: [WidgetId, ChartEvent]; } | { DataTable: [WidgetId, DataTableEvent]; } | { IconGrid: [WidgetId, IconGridEvent]; } | { TreeTable: [WidgetId, TreeTableEvent]; } | { TreeTableController: [WidgetId, TreeTableControllerWireEvent]; } | { CellGrid: [WidgetId, CellGridEvent]; } | { Breadcrumbs: [WidgetId, BreadcrumbsEvent]; } | { MultiSectionView: [WidgetId, MultiSectionViewEvent]; } | { Chat: [WidgetId, ChatEvent]; } | { Sidebar: [WidgetId, SidebarAction]; } | { TabGroup: [WidgetId, TabGroupEvent]; } | { ScrollView: [WidgetId, ScrollViewEvent]; } | { Editor: [WidgetId, EditorEvent]; } | { Minimap: [WidgetId, MinimapEvent]; } | { Board: [WidgetId, BoardAction]; } | { PipelineView: [WidgetId, PipelineEvent]; } | { DiffView: [WidgetId, DiffViewEvent]; } | { MessageList: [WidgetId, MessageListEvent]; } | { FindReplace: [WidgetId, FindReplaceEvent]; } | { HelpOverlay: [WidgetId, HelpOverlayAction]; } | { PathPicker: [WidgetId, PathPickerAction]; } | { DualModePalette: [WidgetId, DualModePaletteAction]; } | { AppMenu: [WidgetId, AppMenuEvent]; } | { ShellView: [WidgetId, ShellEvent]; } | { BottomPanel: [WidgetId, BottomPanelEvent]; } | { Workspace: [WidgetId, WorkspaceEvent]; } | { Toolbar: [WidgetId, ToolbarEvent]; } | { Canvas: [WidgetId, CanvasEvent]; } | { BackendNative: BackendNativeEvent; } | { User: UserPayload; };
+export type _UiEventDict = { Accelerator: [AcceleratorId, Modifiers]; } | { GlobalShortcut: GlobalShortcutId; } | { KeyPressed: _UiEventKeyPressed; } | { PhysicalKey: _UiEventPhysicalKey; } | { CharTyped: string; } | { CompositionUpdated: _UiEventCompositionUpdated; } | { CompositionCommitted: string; } | { MouseDown: _UiEventMouseDown; } | { MouseUp: _UiEventMouseUp; } | { MouseMoved: _UiEventMouseMoved; } | { MouseEntered: _UiEventMouseEntered; } | { MouseLeft: _UiEventMouseLeft; } | { DoubleClick: _UiEventDoubleClick; } | { Scroll: _UiEventScroll; } | { WindowResized: _UiEventWindowResized; } | { WindowFocused: boolean; } | { DpiChanged: number; } | { WindowStateChanged: _UiEventWindowStateChanged; } | { FilesDropped: _UiEventFilesDropped; } | { ClipboardPaste: string; } | { OpenRequested: _UiEventOpenRequested; } | { TextCopied: string; } | { FocusChanged: WidgetId | null; } | { SystemThemeChanged: SystemTheme; } | { PowerStateChanged: _UiEventPowerStateChanged; } | { ScrollOffsetChanged: _UiEventScrollOffsetChanged; } | { RowsRequested: _UiEventRowsRequested; } | { ScrollbarMoved: _UiEventScrollbarMoved; } | { SwitchToggled: _UiEventSwitchToggled; } | { RadioGroupSelectionChanged: _UiEventRadioGroupSelectionChanged; } | { ButtonActivated: _UiEventButtonActivated; } | { ContainerClicked: _UiEventContainerClicked; } | { CommandCenterActivated: _UiEventCommandCenterActivated; } | { TextSelectionChanged: _UiEventTextSelectionChanged; } | { SplitDividerDragged: _UiEventSplitDividerDragged; } | { MenuActivated: WidgetId; } | { ContextMenuItemActivated: WidgetId; } | { MessageDialogResolved: WidgetId; } | { ToastActionClicked: WidgetId; } | { ToastDismissed: WidgetId; } | { PopoverDismissed: WidgetId; } | { CompletionItemActivated: [WidgetId, number]; } | { RichTextLinkClicked: [WidgetId, string]; } | { TrayClicked: _UiEventTrayClicked; } | { NotificationActivated: _UiEventNotificationActivated; } | { Tree: [WidgetId, TreeEvent]; } | { List: [WidgetId, ListViewEvent]; } | { Form: [WidgetId, FormEvent]; } | { Palette: [WidgetId, PaletteEvent]; } | { TabBar: [WidgetId, TabBarEvent]; } | { StatusBar: [WidgetId, StatusBarEvent]; } | { ActivityBar: [WidgetId, ActivityBarEvent]; } | { Terminal: [WidgetId, TerminalEvent]; } | { TextDisplay: [WidgetId, TextDisplayEvent]; } | { Chart: [WidgetId, ChartEvent]; } | { DataTable: [WidgetId, DataTableEvent]; } | { IconGrid: [WidgetId, IconGridEvent]; } | { TreeTable: [WidgetId, TreeTableEvent]; } | { TreeTableController: [WidgetId, TreeTableControllerWireEvent]; } | { CellGrid: [WidgetId, CellGridEvent]; } | { Breadcrumbs: [WidgetId, BreadcrumbsEvent]; } | { MultiSectionView: [WidgetId, MultiSectionViewEvent]; } | { Chat: [WidgetId, ChatEvent]; } | { Sidebar: [WidgetId, SidebarAction]; } | { TabGroup: [WidgetId, TabGroupEvent]; } | { ScrollView: [WidgetId, ScrollViewEvent]; } | { Editor: [WidgetId, EditorEvent]; } | { Minimap: [WidgetId, MinimapEvent]; } | { Board: [WidgetId, BoardAction]; } | { PipelineView: [WidgetId, PipelineEvent]; } | { DiffView: [WidgetId, DiffViewEvent]; } | { MessageList: [WidgetId, MessageListEvent]; } | { FindReplace: [WidgetId, FindReplaceEvent]; } | { HelpOverlay: [WidgetId, HelpOverlayAction]; } | { PathPicker: [WidgetId, PathPickerAction]; } | { DualModePalette: [WidgetId, DualModePaletteAction]; } | { AppMenu: [WidgetId, AppMenuEvent]; } | { ShellView: [WidgetId, ShellEvent]; } | { BottomPanel: [WidgetId, BottomPanelEvent]; } | { Workspace: [WidgetId, WorkspaceEvent]; } | { Toolbar: [WidgetId, ToolbarEvent]; } | { Canvas: [WidgetId, CanvasEvent]; } | { BackendNative: BackendNativeEvent; } | { User: UserPayload; };
 
 export interface _UiEventDoubleClick {
   button: MouseButton;

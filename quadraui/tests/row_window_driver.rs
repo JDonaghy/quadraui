@@ -106,6 +106,7 @@ impl WindowApp {
                 selection_mode: Default::default(),
                 selected_indices: Vec::new(),
                 columns: vec![Column {
+                    detail: None,
                     title: "Name".into(),
                     width: Default::default(),
                     align: Default::default(),
@@ -133,6 +134,7 @@ impl WindowApp {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             }),
             Kind::Tree => Box::new(TreeView {
                 id: self.id,

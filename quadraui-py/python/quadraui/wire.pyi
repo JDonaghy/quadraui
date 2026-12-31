@@ -185,6 +185,7 @@ class Button(TypedDict):
     icon_gap: NotRequired[float]  # Gap, in surface-native pixels, between `Button::icon` and `Button::label`.
     icon_position: NotRequired[ButtonIconPosition]  # Where `Button::icon` paints relative to `Button::label`.
     id: WidgetId
+    indicator: NotRequired[Optional[Color]]  # Current-colour swatch painted as a bar under `Button::icon`.
     label: str  # Visible label.
     tooltip: NotRequired[Optional[str]]  # Hover tooltip text, shown via a host's own `crate::compose::HoverTooltipTracker` after `crate::Style::tooltip_delay_ms` of continuous pointer hover and hidden on pointer leave, a click, or a timeout.
     variant: NotRequired[ButtonVariant]
@@ -215,6 +216,7 @@ class ButtonSpec(TypedDict):
     icon: NotRequired[Optional[Icon]]
     icon_gap: NotRequired[float]
     icon_position: NotRequired[ButtonIconPosition]
+    indicator: NotRequired[Optional[Color]]  # Current-colour swatch painted as a bar under `Self::icon` — the Excel-style font-colour/fill-colour toolbar button, whose bar shows the colour a click would apply.
     label: str
     size: NotRequired[ButtonSize]  # Single-row (the default) or two-row icon-above-label stacked layout — see `ButtonSize`'s own doc for which rasteriser reads this today.
     tooltip: NotRequired[Optional[str]]
@@ -431,6 +433,7 @@ class Color(TypedDict):
 class Column(TypedDict):
     """Column definition for a `DataTable`."""
     align: NotRequired[ColumnAlign]  # Horizontal text alignment within the column.
+    detail: NotRequired[Optional[str]]  # A second, muted part painted after `title` with a space between — a column's type or unit ("id INTEGER", with "INTEGER" dimmed).
     title: str
     width: NotRequired[ColumnWidth]  # Sizing strategy for this column.
 
@@ -534,6 +537,7 @@ class DataTable(TypedDict):
     cell_padding_x: NotRequired[Optional[float]]  # Horizontal padding inside every header, body and footer cell, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell).
     column_overrides: NotRequired[List[Optional[float]]]  # Per-column width overrides from user drag.
     columns: List[Column]
+    editing: NotRequired[Optional[CellEditState]]  # Active inline edit of the keyboard column cursor's cell, if any — F2 requests it (`DataTableEvent::CellEditRequested`), typing edits it through `DataTableEvent::CellEditChanged`, Enter/Tab commit (`DataTableEvent::CellEditCommitted`), Escape cancels (`DataTableEvent::CellEditCancelled`).
     footer: NotRequired[Optional[DataRow]]  # Optional pinned summary/totals row, laid out against the same resolved columns as the body.
     glyphs: NotRequired[Optional[DataTableGlyphs]]  # Sort-direction glyph overrides for the header — see `DataTableGlyphs`.
     h_scroll: NotRequired[float]  # Horizontal scroll offset in surface-native units (pixels for GTK, cells for TUI).
@@ -567,6 +571,11 @@ class DataTableEvent(TypedDict):
     HeaderContextMenuRequested: NotRequired[_DataTableEventHeaderContextMenuRequested]  # The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer, `position` is where, in the same coordinates the table was laid out in.
     RowClicked: NotRequired[_DataTableEventRowClicked]  # Row `idx` was pressed with a button other than the primary and secondary ones — middle (open in a new tab), `X1`/`X2` (back / forward) or a backend-specific button.
     KeyPressed: NotRequired[_DataTableEventKeyPressed]  # A key was pressed while the table had focus.
+    CellEditRequested: NotRequired[_DataTableEventCellEditRequested]  # F2 at the keyboard cursor `(row, col)` with no edit already active.
+    CellEditStarted: NotRequired[_DataTableEventCellEditStarted]  # An inline edit began at `(row, col)`, self-seeded with that cell's own current text — a mouse gesture that already knows which cell and needs no `Self::CellEditRequested` round trip, the way `crate::CellGrid`'s own click-to-edit works.
+    CellEditChanged: NotRequired[_DataTableEventCellEditChanged]  # The in-progress edit's text buffer changed (insert/delete/select) — `edit` is what the host sets `DataTable::editing` to.
+    CellEditCommitted: NotRequired[_DataTableEventCellEditCommitted]  # The user confirmed the in-progress edit — Enter or Tab.
+    CellEditCancelled: NotRequired[_DataTableEventCellEditCancelled]  # The user cancelled the in-progress edit (Escape) — the cell's value is unchanged; the host clears `DataTable::editing`.
 
 class DataTableGlyphs(TypedDict):
     """Optional app-supplied override for the sort-direction glyphs `native_surface_paint` appends to a sorted column's header title."""
@@ -836,6 +845,9 @@ class Float(TypedDict):
     id: WidgetId
     transparent: NotRequired[bool]  # Skip the background fill entirely, leaving a border-only (when `border` is set) overlay through which whatever is already painted underneath shows.
 
+# Which font a primitive paints in.
+FontRole = Literal['Chrome', 'Editor', 'Icon', 'ChromeBold']
+
 FontWeightValue = Literal['normal', 'bold']
 
 class Form(TypedDict):
@@ -1100,6 +1112,7 @@ LayoutLeafNode = TypedDict(
         "pipeline_view": NotRequired[PipelineView],
         "progress": NotRequired[ProgressBar],
         "radio_group": NotRequired[RadioGroup],
+        "row_action_tree": NotRequired[RowActionTree],
         "scripted_widget": NotRequired[_LayoutLeafNodeScriptedWidget],  # The payload of a `"scripted_widget"` layout-tree leaf: the id the widget was registered under through `register_scripted_widget` and this frame's `"props"`, defaulting to `Value::Null` when absent.
         "scroll_view": NotRequired[ScrollView],
         "scrollbar": NotRequired[Scrollbar],
@@ -1171,6 +1184,7 @@ class LayoutScrollPayload(TypedDict):
     content: LayoutNode
     id: str
     offset: NotRequired[Optional[float]]
+    show_scrollbar: NotRequired[Optional[bool]]
 
 LayoutSidebarPanelNode = TypedDict(
     "LayoutSidebarPanelNode",
@@ -1349,6 +1363,7 @@ class MessageListEvent(TypedDict):
 class MessageRow(TypedDict):
     """A single row in a `MessageList`."""
     fg: Color
+    font_role: NotRequired[FontRole]  # Which font this row's text paints in on a pixel backend — `crate::FontRole::Chrome` (the default) for prose, `crate::FontRole::Editor` for a row that is fenced-code-block content.
     indent: NotRequired[float]  # Left-indent offset in surface units (cells / pixels).
     scale: NotRequired[float]  # Font-scale multiplier (`1.0` = body, `2.0`/`1.5`/`1.2` for H1/H2/H3).
     spans: NotRequired[List[StyledSpan]]  # Per-span rich styling.
@@ -1615,6 +1630,7 @@ class RenderFrameDict(TypedDict):
     pipeline_view: NotRequired[Optional[PipelineView]]
     progress: NotRequired[Optional[ProgressBar]]
     radio_group: NotRequired[Optional[RadioGroup]]
+    row_action_tree: NotRequired[Optional[RowActionTree]]
     scroll_view: NotRequired[Optional[ScrollView]]
     scrollbar: NotRequired[Optional[Scrollbar]]
     select: NotRequired[Optional[Select]]
@@ -1636,6 +1652,21 @@ class RenderFrameDict(TypedDict):
 
 # What a render callback returns: a layout tree, or a flat frame with one optional descriptor per widget kind.
 RenderOutput = Union[LayoutNode, RenderFrameDict]
+
+class RowAction(TypedDict):
+    """One clickable action at a tree row's right edge (e.g. a sidebar's pin/unpin button), reported as `TreeEvent::RowAction` instead of activating, selecting, or expanding/collapsing the row."""
+    icon: Icon  # Painted through the same glyph/fallback resolution every other `Icon` field uses — `Icon::fallback` is what a TUI cell grid paints.
+    id: str  # Stable identifier reported back in `TreeEvent::RowAction` — an app distinguishes "pin" from "unpin" (or several actions on the same row) by this, not by position.
+    tooltip: NotRequired[Optional[str]]  # Shown as a hover tooltip on backends that paint one (TUI has none to show it in).
+    visibility: NotRequired[RowActionVisibility]
+
+class RowActionTree(TypedDict):
+    """A `TreeView` plus the `RowAction` buttons its rows carry. See the module docs."""
+    row_actions: NotRequired[List[TreeRowActions]]  # Each row's buttons, by `TreeRow::path`.
+    tree: TreeView  # The tree, exactly as it would paint on its own.
+
+# When a `RowAction`'s icon actually paints.
+RowActionVisibility = Literal['OnHover', 'Always']
 
 # How an item-bearing `FieldKind`'s items (`ToggleGroup` / `ButtonRow` / `SegmentedControl` / `Toolbar`) pack within their row's available width — the space between `items_start_x` (from the field's `FormFieldMeasure`) and the row's right edge. Set on `FormSpacing::row_align` as the form-wide default, or on `FormField::row_align` to override a single field.
 RowAlign = Literal['Start', 'Center', 'End', 'Stretch']
@@ -2181,7 +2212,7 @@ class Toolbar(TypedDict):
     buttons: List[ToolbarButton]
     focused_group_child: NotRequired[Optional[Tuple[int, int]]]  # Group-child counterpart of `Self::focused_index`: which child of a top-level `ToolbarButton::Group` a host wants painted with the keyboard-focus highlight, in the same `(item, child)` shape as `Self::hovered_group_child`.
     focused_index: NotRequired[Optional[int]]  # Index of the keyboard-focused button within `Self::buttons`.
-    hovered_group_child: NotRequired[Optional[Tuple[int, int]]]  # Group-child counterpart of `Self::hovered_index`: which child of a top-level `ToolbarButton::Group` a host wants painted hovered, named `(group's own index in `Self::buttons`, child's index in that group's own `items`)` — the same `(item, child)` pair `crate::primitives::toolbar::contract::ToolbarSubPart::GroupChild` already addresses a group child by.
+    hovered_group_child: NotRequired[Optional[Tuple[int, int]]]  # Group-child counterpart of `Self::hovered_index`: which child of a top-level `ToolbarButton::Group` a host wants painted hovered, named `(group's own index in `Self::buttons`, child's index in that group's `group_leaves`)` — its own `items`, with a `ToolbarButton::Stack`'s buttons expanded in place, so stepping the child index walks a Stack column-major — the same `(item, child)` pair `crate::primitives::toolbar::contract::ToolbarSubPart::GroupChild` already addresses a group child by.
     hovered_index: NotRequired[Optional[int]]  # Index of the button within `Self::buttons` a host wants painted hovered, for a host that drives this widget directly rather than through `crate::interactive::Interactive`/`AppLogic::frame_tree` routing (so the ambient `crate::PaintEnv::hovered_sub` never sees a pointer position for this bar at all).
     id: WidgetId
     item_gap: NotRequired[float]  # Fixed blank space inserted between each pair of adjacent top-level `Self::buttons` along the main axis — the un-grouped-items counterpart of `crate::Dialog`'s own footer `button_gap`.
@@ -2203,9 +2234,14 @@ class ToolbarEvent(TypedDict):
     FieldCleared: NotRequired[_ToolbarEventFieldCleared]  # A `ToolbarButton::Field`'s clear (×) control was activated, or Escape was pressed while it had focus and a non-empty value — the field's value is now empty.
     MenuRequested: NotRequired[_ToolbarEventMenuRequested]  # A `ToolbarButton::MenuButton`'s pull-down was asked for — a click anywhere on its pill (body or `▾` affordance), or Enter/Space while the keyboard cursor sits on it.
     OverflowRequested: NotRequired[_ToolbarEventOverflowRequested]  # The trailing `»` affordance a `ToolbarOverflow::Menu` layout paints was activated.
+    ComboOpened: NotRequired[_ToolbarEventComboOpened]  # A `ToolbarButton::Combo`'s list was asked open — a click on the combo, or Enter / Alt+Down while the keyboard cursor sits on it.
+    ComboChanged: NotRequired[_ToolbarEventComboChanged]  # An editable `ToolbarButton::Combo`'s text was edited — every keystroke.
+    ComboHighlighted: NotRequired[_ToolbarEventComboHighlighted]  # Up/Down moved an open `ToolbarButton::Combo`'s list cursor.
+    ComboCommitted: NotRequired[_ToolbarEventComboCommitted]  # A `ToolbarButton::Combo` value was chosen — a click on a list row, or Enter (the highlighted row, else an editable combo's typed text).
+    ComboCancelled: NotRequired[_ToolbarEventComboCancelled]  # A `ToolbarButton::Combo`'s list was dismissed without a choice — Escape, an outside press, or a second click on the combo.
 
 class ToolbarItemWidth(TypedDict):
-    """Main-axis width policy for a `ToolbarButton::Field`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`."""
+    """Main-axis width policy for a `ToolbarButton::Field` or `ToolbarButton::Combo`, passed to `Toolbar::layout_with_options` via `measure_button`/`tui_item_width`."""
     Fixed: NotRequired[float]  # Always this wide: cells for TUI, device px/DIPs for GTK / macOS / Win — the same dual-unit convention `crate::primitives::form::ControlWidth::Fixed` already uses, so a single `f32` reused verbatim by `tui_item_width` (cells) and `measure_button` (px).
     Flex: NotRequired[_ToolbarItemWidthFlex]  # At least `min`, growing up to `max` to absorb main-axis room that would otherwise sit blank — see `distribute_flex_width`.
 
@@ -2239,6 +2275,7 @@ class TreeEvent(TypedDict):
     RowActivated: NotRequired[_TreeEventRowActivated]  # Enter was pressed on the selected row (typically "open").
     ScrollChanged: NotRequired[_TreeEventScrollChanged]  # A wheel, scrollbar or keyboard move scrolled the viewport: the app should store `scroll_offset` as the tree's new `TreeView::scroll_offset`.
     ContextMenuRequested: NotRequired[_TreeEventContextMenuRequested]  # Right-click on a row.
+    RowAction: NotRequired[_TreeEventRowAction]  # A click landed on one of the row's `RowAction` buttons (a `RowActionTree`'s).
 
 class TreeRow(TypedDict):
     """One visible row in a `TreeView`."""
@@ -2250,6 +2287,11 @@ class TreeRow(TypedDict):
     is_expanded: NotRequired[Optional[bool]]  # `None` marks a leaf; `Some(true)` marks an expanded branch; `Some(false)` marks a collapsed branch.
     path: List[int]
     text: StyledText
+
+class TreeRowActions(TypedDict):
+    """The `RowAction`s of the tree row whose `TreeRow::path` is `path`, as a `RowActionTree` carries them alongside its `TreeView`."""
+    actions: List[RowAction]  # Its buttons, left to right.
+    path: List[int]  # The row these actions sit on.
 
 class TreeRowEditState(TypedDict):
     """Inline editing state for a tree row. When present on a `TreeRow`, backends render a text input in place of the normal row label."""
@@ -2388,7 +2430,7 @@ Weekday = Literal['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Frida
 WidgetId = str
 
 # Every leaf widget kind key a layout-tree leaf node may carry.
-WidgetKind = Literal['activity_bar', 'board', 'breadcrumbs', 'button', 'canvas', 'cell_grid', 'chart', 'chat', 'checkbox', 'combo_box', 'command_center', 'command_line', 'context_menu', 'data_table', 'date_picker', 'diff_view', 'editor', 'find_replace', 'form', 'icon_grid', 'image', 'list', 'markdown', 'menu_bar', 'message_list', 'minimap', 'multi_section_view', 'number_input', 'palette', 'password', 'pipeline_view', 'progress', 'radio_group', 'scripted_widget', 'scroll_view', 'scrollbar', 'select', 'slider', 'spinner', 'status_bar', 'switch', 'tab_bar', 'terminal', 'text_display', 'text_field', 'text_input', 'textarea', 'toolbar', 'tree', 'tree_table', 'tree_table_controller']
+WidgetKind = Literal['activity_bar', 'board', 'breadcrumbs', 'button', 'canvas', 'cell_grid', 'chart', 'chat', 'checkbox', 'combo_box', 'command_center', 'command_line', 'context_menu', 'data_table', 'date_picker', 'diff_view', 'editor', 'find_replace', 'form', 'icon_grid', 'image', 'list', 'markdown', 'menu_bar', 'message_list', 'minimap', 'multi_section_view', 'number_input', 'palette', 'password', 'pipeline_view', 'progress', 'radio_group', 'row_action_tree', 'scripted_widget', 'scroll_view', 'scrollbar', 'select', 'slider', 'spinner', 'status_bar', 'switch', 'tab_bar', 'terminal', 'text_display', 'text_field', 'text_input', 'textarea', 'toolbar', 'tree', 'tree_table', 'tree_table_controller']
 
 class WidgetStateSnapshot(TypedDict):
     """What a binding's `widget_state(id)` reports for one id: the `quadraui::interactive::StateSummary` the widget painted under `id` keeps in its own state (selection, scroll, active tab, expansion), plus a `Split`'s divider ratio, which the host keeps."""
@@ -2586,6 +2628,29 @@ class _ColumnWidthContent(TypedDict):
 
 class _ControlWidthDict(TypedDict):
     Fixed: float  # An exact width: cells for TUI, device pixels for GTK / macOS / Win (the same dual-unit convention as `Form::label_width`/`FormField::label_width`).
+
+class _DataTableEventCellEditCancelled(TypedDict):
+    col: int
+    row: int
+
+class _DataTableEventCellEditChanged(TypedDict):
+    col: int
+    edit: CellEditState
+    row: int
+
+class _DataTableEventCellEditCommitted(TypedDict):
+    col: int
+    row: int
+    text: str
+
+class _DataTableEventCellEditRequested(TypedDict):
+    col: int
+    row: int
+
+class _DataTableEventCellEditStarted(TypedDict):
+    col: int
+    edit: CellEditState
+    row: int
 
 class _DataTableEventColumnFocused(TypedDict):
     col: int
@@ -3466,12 +3531,21 @@ class _ToolbarButtonAction(TypedDict):
     spec: NotRequired[Optional[ButtonSpec]]  # Optional `crate::ButtonSpec` override, carrying the B3a vocabulary (variant intent, icon placement/gap, a richer tooltip) this variant's own legacy fields above can't express.
     tooltip: NotRequired[str]  # Optional hover tooltip.
 
+class _ToolbarButtonCombo(TypedDict):
+    combo: ComboBox
+    editable: NotRequired[bool]
+    id: WidgetId
+    width: ToolbarItemWidth
+
 class _ToolbarButtonDict(TypedDict):
     Action: NotRequired[_ToolbarButtonAction]  # A clickable action button.
     Label: NotRequired[_ToolbarButtonLabel]  # A non-clickable label segment (e.g.
     Group: NotRequired[_ToolbarButtonGroup]  # A bordered cluster of buttons — back/forward sharing one pill, or a view-mode segmented control where exactly one child is on.
+    Stack: NotRequired[_ToolbarButtonStack]  # A column-stacked run of small buttons inside a `Self::Group` — the Excel ribbon's Cut/Copy/Format Painter column beside a `crate::primitives::button::ButtonSize::Large` Paste, or its Bold/Italic/Underline block as two rows of three.
     Field: NotRequired[_ToolbarButtonField]  # An embedded `crate::primitives::text_field::TextField` — the Finder-style trailing-edge search box.
     MenuButton: NotRequired[_ToolbarButtonMenuButton]  # A pull-down button — "Group by ▾", "Action ▾" — painted as an `Self::Action`-shaped pill plus a trailing `▾` affordance.
+    SplitButton: NotRequired[_ToolbarButtonSplitButton]  # A split button — Excel's Paste / Insert / Sum — whose body runs an action and whose `▾` chevron opens a pull-down: an `Self::Action` and a `Self::MenuButton` sharing one pill, one hover/pressed look and one keyboard focus stop.
+    Combo: NotRequired[_ToolbarButtonCombo]  # A dropdown combo — Excel's Font (`Calibri ▾`), Size (`11 ▾`) and Number Format (`General ▾`) boxes: the current value, a trailing `▾` chevron, and a popup list of `combo`'s `ComboBox::options`.
 
 class _ToolbarButtonField(TypedDict):
     field: TextField
@@ -3495,9 +3569,41 @@ class _ToolbarButtonMenuButton(TypedDict):
     label: str
     menu: List[ContextMenuItem]
 
+class _ToolbarButtonSplitButton(TypedDict):
+    enabled: NotRequired[bool]  # When false the button renders dimmed and neither half dispatches.
+    icon: NotRequired[Optional[str]]
+    id: WidgetId
+    is_active: NotRequired[bool]  # Toggled visual on the whole button.
+    label: str
+    menu: List[ContextMenuItem]
+    spec: NotRequired[Optional[ButtonSpec]]  # Optional `crate::ButtonSpec` override — the size and variant vocabulary `Self::Action`'s own `spec` carries.
+    tooltip: NotRequired[str]  # Optional hover tooltip, shown over either half.
+
+class _ToolbarButtonStack(TypedDict):
+    items: List[ToolbarButton]
+    rows: NotRequired[int]
+
 class _ToolbarEventButtonClicked(TypedDict):
     id: WidgetId
     is_active: bool
+
+class _ToolbarEventComboCancelled(TypedDict):
+    id: WidgetId
+
+class _ToolbarEventComboChanged(TypedDict):
+    id: WidgetId
+    value: str
+
+class _ToolbarEventComboCommitted(TypedDict):
+    id: WidgetId
+    value: str
+
+class _ToolbarEventComboHighlighted(TypedDict):
+    id: WidgetId
+    index: int
+
+class _ToolbarEventComboOpened(TypedDict):
+    id: WidgetId
 
 class _ToolbarEventFieldChanged(TypedDict):
     id: WidgetId
@@ -3534,6 +3640,10 @@ class _TreeEventContextMenuRequested(TypedDict):
 class _TreeEventKeyPressed(TypedDict):
     key: str
     modifiers: Modifiers
+
+class _TreeEventRowAction(TypedDict):
+    action_id: str
+    path: List[int]
 
 class _TreeEventRowActivated(TypedDict):
     path: List[int]
@@ -3729,6 +3839,7 @@ class _UiEventDict(TypedDict):
     MessageDialogResolved: NotRequired[WidgetId]  # An in-canvas message/alert/confirm `crate::Dialog` opened via `crate::compose::MessageDialog` was resolved — the user activated one of its buttons by click, Enter, or Escape resolving to the cancel/default button.
     ToastActionClicked: NotRequired[WidgetId]  # An action button on an in-canvas `crate::Toast` (painted via a binding's `show_toast`-style surface, on the same anchored-overlay slot `MessageDialogResolved` uses) was clicked.
     ToastDismissed: NotRequired[WidgetId]  # An in-canvas `crate::Toast`'s dismiss `×` affordance was clicked, closing it.
+    PopoverDismissed: NotRequired[WidgetId]  # A content-bearing float ("popover" — a `crate::Float` opened with a layout-tree subtree inside it rather than host-painted content) was dismissed on its own, by Escape (when nothing in its content subtree claimed the key first) or by a click outside its bounds.
     CompletionItemActivated: NotRequired[Tuple[WidgetId, int]]  # An item in an in-canvas `crate::Completions` popup was activated by a click or Enter.
     RichTextLinkClicked: NotRequired[Tuple[WidgetId, str]]  # A clickable link inside an in-canvas `crate::RichTextPopup` was clicked.
     TrayClicked: NotRequired[_UiEventTrayClicked]  # The user clicked the app's tray/status-bar icon (`crate::backend::TrayService::set_icon`) with no menu currently intercepting the click.

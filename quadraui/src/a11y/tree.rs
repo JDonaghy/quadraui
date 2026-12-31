@@ -1584,9 +1584,12 @@ fn toolbar_child_key(idx: usize, button: &ToolbarButton) -> String {
         ToolbarButton::Separator => format!("separator.{idx}"),
         ToolbarButton::Label { .. } => format!("label.{idx}"),
         ToolbarButton::Spacer => format!("spacer.{idx}"),
+        ToolbarButton::Stack { .. } => format!("stack.{idx}"),
         ToolbarButton::Group { id, .. } => format!("group.{}", id.as_str()),
         ToolbarButton::Field { id, .. } => format!("field.{}", id.as_str()),
+        ToolbarButton::Combo { id, .. } => format!("combo.{}", id.as_str()),
         ToolbarButton::MenuButton { id, .. } => format!("menubutton.{}", id.as_str()),
+        ToolbarButton::SplitButton { id, .. } => format!("splitbutton.{}", id.as_str()),
     }
 }
 
@@ -1596,6 +1599,9 @@ fn toolbar_child_key(idx: usize, button: &ToolbarButton) -> String {
 /// the plain [`A11yRole::Button`] a non-exclusive group's independent
 /// actions keep.
 fn toolbar_group_child_info(item: &ToolbarButton, exclusive: bool) -> A11yInfo {
+    if let Some(primary) = crate::primitives::toolbar::split_primary_action(item) {
+        return toolbar_group_child_info(&primary, exclusive);
+    }
     match item {
         ToolbarButton::Action {
             label,
@@ -1632,12 +1638,22 @@ fn toolbar_group_child_info(item: &ToolbarButton, exclusive: bool) -> A11yInfo {
             }
             info
         }
-        // A well-behaved `Group` never nests one of these.
+        ToolbarButton::MenuButton { label, .. } => {
+            let mut info = A11yInfo::new().with_role(A11yRole::Button);
+            if let Some(label) = non_empty(label.clone()) {
+                info = info.with_label(label);
+            }
+            info
+        }
+        // A well-behaved `Group` never nests one of these. A
+        // `SplitButton` returned through its primary action above.
         ToolbarButton::Separator
         | ToolbarButton::Spacer
         | ToolbarButton::Group { .. }
+        | ToolbarButton::Stack { .. }
         | ToolbarButton::Field { .. }
-        | ToolbarButton::MenuButton { .. } => A11yInfo::new().with_role(A11yRole::Presentation),
+        | ToolbarButton::Combo { .. }
+        | ToolbarButton::SplitButton { .. } => A11yInfo::new().with_role(A11yRole::Presentation),
     }
 }
 
@@ -1690,14 +1706,16 @@ fn toolbar_child(idx: usize, button: &ToolbarButton, role: ToolbarItemRole) -> A
             A11yChild::new(key, info)
         }
         // A spacer is an invisible layout gap: no node an assistive
-        // technology should ever land on.
-        ToolbarButton::Spacer => {
+        // technology should ever land on. A top-level `Stack` is inert
+        // (it paints only inside a `Group`), so it reads the same way.
+        ToolbarButton::Spacer | ToolbarButton::Stack { .. } => {
             A11yChild::new(key, A11yInfo::new().with_role(A11yRole::Presentation))
         }
         // `exclusive` picks `radiogroup` (a segmented control) over the
         // plain `group` a cluster of independent actions (back/forward)
         // reads as; each child nests underneath carrying its own role —
-        // see `toolbar_group_child_info`.
+        // see `toolbar_group_child_info`. A `Stack`'s buttons nest as
+        // ordinary children, in their column-major `group_leaves` order.
         ToolbarButton::Group {
             items,
             exclusive,
@@ -1713,8 +1731,8 @@ fn toolbar_child(idx: usize, button: &ToolbarButton, role: ToolbarItemRole) -> A
             if let Some(label) = label.clone().and_then(non_empty) {
                 info = info.with_label(label);
             }
-            let children = items
-                .iter()
+            let children = crate::primitives::toolbar::group_leaves(items)
+                .into_iter()
                 .enumerate()
                 .map(|(cidx, item)| {
                     let ckey = format!("{key}.{}", toolbar_child_key(cidx, item));
@@ -1735,6 +1753,10 @@ fn toolbar_child(idx: usize, button: &ToolbarButton, role: ToolbarItemRole) -> A
             }
             A11yChild::new(key, info)
         }
+        // A dropdown combo reads as the standalone `ComboBox` it holds.
+        ToolbarButton::Combo { combo, .. } => {
+            A11yChild::new(key, crate::a11y::A11yPrimitive::a11y_info(combo))
+        }
         // A pull-down button — reads as a plain button; the submenu it
         // opens isn't part of this static tree.
         ToolbarButton::MenuButton { label, .. } => {
@@ -1743,6 +1765,23 @@ fn toolbar_child(idx: usize, button: &ToolbarButton, role: ToolbarItemRole) -> A
                 info = info.with_label(label);
             }
             A11yChild::new(key, info)
+        }
+        // A split button reads as its primary action, with its pull-down
+        // chevron as a second, nested button — the two hit zones a
+        // pointer user sees.
+        ToolbarButton::SplitButton { label, enabled, .. } => {
+            let primary = crate::primitives::toolbar::split_primary_action(button)
+                .expect("a SplitButton has a primary action");
+            let mut chevron = A11yInfo::new()
+                .with_role(A11yRole::Button)
+                .with_disabled(!*enabled);
+            chevron = chevron.with_label(match non_empty(label.clone()) {
+                Some(label) => format!("{label} menu"),
+                None => "Menu".to_string(),
+            });
+            let mut node = toolbar_child(idx, &primary, role);
+            node.key = key.clone();
+            node.with_children(vec![A11yChild::new(format!("{key}.menu"), chevron)])
         }
     }
 }
@@ -2736,6 +2775,49 @@ mod tests {
         assert_eq!(children[0].info.a11y_role, Some(A11yRole::Presentation));
     }
 
+    /// A split button reads as its primary action with a nested menu
+    /// button; a pull-down nested in a group reads as a button.
+    #[test]
+    fn toolbar_split_button_nests_its_menu_and_a_grouped_menu_button_is_a_button() {
+        let split = ToolbarButton::SplitButton {
+            id: WidgetId::new("tb:paste"),
+            label: "Paste".into(),
+            icon: None,
+            menu: vec![],
+            enabled: true,
+            is_active: false,
+            tooltip: String::new(),
+            spec: None,
+        };
+        let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![
+            split,
+            ToolbarButton::Group {
+                id: WidgetId::new("tb:grp"),
+                items: vec![ToolbarButton::MenuButton {
+                    id: WidgetId::new("tb:fmt"),
+                    label: "Format".into(),
+                    icon: None,
+                    menu: vec![],
+                }],
+                exclusive: false,
+                label: None,
+                caption: None,
+            },
+        ]);
+        let children = bar.a11y_children();
+        assert_eq!(children[0].key, "splitbutton.tb:paste");
+        assert_eq!(children[0].info.a11y_role, Some(A11yRole::Button));
+        assert_eq!(children[0].info.a11y_label.as_deref(), Some("Paste"));
+        assert_eq!(children[0].children.len(), 1);
+        assert_eq!(
+            children[0].children[0].info.a11y_label.as_deref(),
+            Some("Paste menu")
+        );
+        let grouped = &children[1].children[0];
+        assert_eq!(grouped.info.a11y_role, Some(A11yRole::Button));
+        assert_eq!(grouped.info.a11y_label.as_deref(), Some("Format"));
+    }
+
     #[test]
     fn unmapped_primitive_is_a_labelled_group() {
         let frame = frame_with(vec![float_surface()]);
@@ -3134,11 +3216,13 @@ mod tests {
             id: WidgetId::new("files"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".to_string(),
                     width: ColumnWidth::default(),
                     align: ColumnAlign::default(),
                 },
                 Column {
+                    detail: None,
                     title: "Size".to_string(),
                     width: ColumnWidth::default(),
                     align: ColumnAlign::default(),
@@ -3161,6 +3245,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let tt = TreeTable::new(
             table.clone(),
@@ -3203,11 +3288,13 @@ mod tests {
             id: WidgetId::new("people"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".to_string(),
                     width: ColumnWidth::default(),
                     align: ColumnAlign::default(),
                 },
                 Column {
+                    detail: None,
                     title: "Age".to_string(),
                     width: ColumnWidth::default(),
                     align: ColumnAlign::default(),
@@ -3242,6 +3329,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
@@ -3281,6 +3369,7 @@ mod tests {
             selected_indices: Vec::new(),
             id: WidgetId::new("big"),
             columns: vec![Column {
+                detail: None,
                 title: "Value".to_string(),
                 width: ColumnWidth::default(),
                 align: ColumnAlign::default(),
@@ -3307,6 +3396,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
@@ -3578,6 +3668,7 @@ mod tests {
                     body: SectionBody::Table(DataTable {
                         id: WidgetId::new("results"),
                         columns: vec![Column {
+                            detail: None,
                             title: "Name".to_string(),
                             width: ColumnWidth::default(),
                             align: ColumnAlign::default(),
@@ -3604,6 +3695,7 @@ mod tests {
                         glyphs: None,
                         row_height: None,
                         cell_padding_x: None,
+                        editing: None,
                     }),
                     aux: None,
                     size: SectionSize::Weight(1.0),

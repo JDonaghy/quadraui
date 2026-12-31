@@ -23,6 +23,7 @@ const N_ROWS: usize = 30;
 
 fn column(title: &str) -> Column {
     Column {
+        detail: None,
         title: title.to_string(),
         width: ColumnWidth::Flex(1.0),
         align: ColumnAlign::Left,
@@ -62,6 +63,7 @@ fn table() -> DataTable {
         glyphs: None,
         row_height: None,
         cell_padding_x: None,
+        editing: None,
     }
 }
 
@@ -154,6 +156,32 @@ fn arrow_keys_move_the_cursor_and_scroll_it_into_view() {
     assert_eq!(driver.app().widget.scroll_offset, 0);
 }
 
+/// Left/Right still move the keyboard's column cursor and report
+/// `ColumnFocused` the way they always have — a pointer press landing in
+/// the same cursor doesn't change their own behaviour, it only seeds
+/// where they start from (see `right_click_also_focuses_its_column` and
+/// `double_click_also_focuses_its_column` below).
+#[test]
+fn left_and_right_still_report_column_focused() {
+    let mut driver = driver();
+    driver.click(TABLE.x + 2.0, row_y(&driver, 0));
+    driver.press_named(NamedKey::Right);
+    assert_eq!(
+        applied(&driver).last(),
+        Some(&DataTableEvent::ColumnFocused { col: 1 })
+    );
+    driver.press_named(NamedKey::Right);
+    assert_eq!(
+        applied(&driver).last(),
+        Some(&DataTableEvent::ColumnFocused { col: 2 })
+    );
+    driver.press_named(NamedKey::Left);
+    assert_eq!(
+        applied(&driver).last(),
+        Some(&DataTableEvent::ColumnFocused { col: 1 })
+    );
+}
+
 #[test]
 fn up_with_nothing_selected_selects_the_last_row() {
     let mut driver = driver();
@@ -173,6 +201,33 @@ fn enter_and_double_click_activate_a_row() {
     let y = row_y(&driver, 4);
     driver.double_click(TABLE.x + 2.0, y);
     assert!(applied(&driver).contains(&DataTableEvent::RowDoubleClicked { idx: 4 }));
+}
+
+/// A double-click resolves its column from the same
+/// [`quadraui::DataTableLayout`] paint uses, and reports it through
+/// `ColumnFocused` ahead of `RowDoubleClicked` — so an app wiring up
+/// double-click-to-edit a cell reads the column off the cursor move
+/// instead of re-deriving it from pixel coordinates.
+#[test]
+fn double_click_also_focuses_its_column() {
+    let mut driver = driver();
+    let y = row_y(&driver, 4);
+    // Three `Flex(1.0)` columns split the table's 40-wide body evenly, so
+    // an `x` past two thirds of it lands in the third column.
+    driver.double_click(TABLE.x + 35.0, y);
+    let events = applied(&driver);
+    let col_focus = events
+        .iter()
+        .position(|e| *e == DataTableEvent::ColumnFocused { col: 2 });
+    let activated = events
+        .iter()
+        .position(|e| *e == DataTableEvent::RowDoubleClicked { idx: 4 });
+    assert!(col_focus.is_some(), "{events:?}");
+    assert!(activated.is_some(), "{events:?}");
+    assert!(
+        col_focus < activated,
+        "column focus must land before the row event: {events:?}"
+    );
 }
 
 #[test]
@@ -425,6 +480,38 @@ fn right_click_on_a_later_column_reports_its_own_col() {
     ));
 }
 
+/// A right-click also moves the keyboard's column cursor to the pressed
+/// cell, reported through `ColumnFocused` ahead of the row's own
+/// `ContextMenuRequested` — so an app that wants a per-cell action (a
+/// "Copy cell", a "Set to NULL") reads the column off the cursor move
+/// instead of re-deriving it from `position` and the column widths.
+#[test]
+fn right_click_also_focuses_its_column() {
+    let mut driver = driver();
+    let y = row_y(&driver, 2);
+    driver.right_click(TABLE.x + 20.0, y);
+    let events = applied(&driver);
+    let col_focus = events
+        .iter()
+        .position(|e| *e == DataTableEvent::ColumnFocused { col: 1 });
+    let ctx_menu = events.iter().position(|e| {
+        matches!(
+            e,
+            DataTableEvent::ContextMenuRequested {
+                idx: 2,
+                col: Some(1),
+                ..
+            }
+        )
+    });
+    assert!(col_focus.is_some(), "{events:?}");
+    assert!(ctx_menu.is_some(), "{events:?}");
+    assert!(
+        col_focus < ctx_menu,
+        "column focus must land before the context menu: {events:?}"
+    );
+}
+
 /// Right-click on the header strip itself — distinct from a row's own
 /// context menu — asks for the header's context menu instead of a sort.
 #[test]
@@ -478,6 +565,7 @@ fn content_column_sizes_to_its_widest_cell_not_just_its_header() {
         id: WidgetId::new("table:content"),
         columns: vec![
             Column {
+                detail: None,
                 title: "ID".to_string(),
                 width: ColumnWidth::Content {
                     min: 0.0,
@@ -486,6 +574,7 @@ fn content_column_sizes_to_its_widest_cell_not_just_its_header() {
                 align: ColumnAlign::Left,
             },
             Column {
+                detail: None,
                 title: "Email".to_string(),
                 width: ColumnWidth::Content {
                     min: 0.0,
@@ -511,6 +600,7 @@ fn content_column_sizes_to_its_widest_cell_not_just_its_header() {
         glyphs: None,
         row_height: None,
         cell_padding_x: None,
+        editing: None,
     };
     let wide_table: Rect = Rect::new(1.0, 1.0, 70.0, 6.0);
     let driver = one_widget::driver(table, wide_table, 72, 8, apply);

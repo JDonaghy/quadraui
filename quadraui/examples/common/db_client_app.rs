@@ -2782,6 +2782,7 @@ impl DbClientApp {
             .cols
             .iter()
             .map(|(name, _)| Column {
+                detail: None,
                 // Uppercase to match the Electron reference's header
                 // styling (`data-table.css`'s `text-transform:
                 // uppercase`) — the underlying column name stays
@@ -3279,6 +3280,7 @@ impl DbClientApp {
                 .columns
                 .iter()
                 .map(|name| Column {
+                    detail: None,
                     // Same uppercase-header match as `build_table`'s own
                     // results columns — this reuses the shared
                     // `DataTable` widget, the same one Electron's CSS
@@ -3314,6 +3316,7 @@ impl DbClientApp {
             glyphs: None,
             row_height: Some(22.0),
             cell_padding_x: Some(1.0),
+            editing: None,
         }
     }
 
@@ -7846,6 +7849,7 @@ impl DbClientApp {
             } else {
                 1.0
             }),
+            editing: None,
         }
     }
 

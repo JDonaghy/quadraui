@@ -71,7 +71,12 @@ pub(crate) enum Op {
     /// `=` — host-owned reindent; emits `Effect::HostCommand` and makes no
     /// buffer edit of its own (`crate::operator_shift_join`).
     HostIndent,
-    /// `gq`/`gw`/`zf` — real Vim operators this crate doesn't implement.
+    /// `gq` (`keep_cursor: false`) / `gw` (`keep_cursor: true`) — reflow
+    /// to `'textwidth'` (`crate::operator_format`).
+    Format {
+        keep_cursor: bool,
+    },
+    /// `zf` — a real Vim operator this crate doesn't implement.
     /// Parses and discards a motion/text-object argument the same shape
     /// every other operator here does, through the exact same dispatch and
     /// range primitives, but neither edits the buffer nor touches a
@@ -95,6 +100,8 @@ impl Op {
             Op::ShiftLeft => '<',
             Op::ShiftRight => '>',
             Op::HostIndent => '=',
+            Op::Format { keep_cursor: false } => 'q',
+            Op::Format { keep_cursor: true } => 'w',
             // Never actually typed, so `{op}{op-key}`'s doubled-form check
             // (`c == pending.op.key()`) never fires for an operator this
             // crate doesn't otherwise know how to double.
@@ -103,10 +110,14 @@ impl Op {
     }
 
     /// Whether this operator is always linewise regardless of its motion's
-    /// own type (`:h <`) — `<`/`>`/`=`, unlike every other [`Op`], which
+    /// own type (`:h <`, `:h gq`) — `<`/`>`/`=`/`gq`/`gw`, unlike every
+    /// other [`Op`], which
     /// keep their motion's natural charwise/linewise shape.
     pub(crate) fn always_linewise(self) -> bool {
-        matches!(self, Op::ShiftLeft | Op::ShiftRight | Op::HostIndent)
+        matches!(
+            self,
+            Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Format { .. }
+        )
     }
 }
 
@@ -424,7 +435,7 @@ pub(crate) fn apply_charwise<B: TextBuffer, R: RegisterStore>(
         // Parses the same range every other operator here does, but edits
         // nothing — see [`Op::Discard`]'s own doc.
         Op::Discard => Vec::new(),
-        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent => {
+        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Format { .. } => {
             unreachable!("Op::always_linewise redirects to apply_linewise before this match")
         }
     }
@@ -506,6 +517,14 @@ pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
             1,
         ),
         Op::HostIndent => crate::operator_shift_join::host_indent(start_line, end_line),
+        Op::Format { keep_cursor } => crate::operator_format::format_lines(
+            engine,
+            buf,
+            ctx,
+            start_line,
+            end_line,
+            keep_cursor,
+        ),
         // See the charwise match's own `Op::Discard` arm above.
         Op::Discard => Vec::new(),
     }
@@ -1474,6 +1493,70 @@ pub(crate) fn put<B: TextBuffer, R: RegisterStore>(
     effects
 }
 
+/// `[p`/`[P`/`]p`/`]P`: like [`put`]'s `P`/`p`, but (only for a linewise
+/// register — `:h ]p`'s own "Like ["p"], but adjust the indent to the
+/// current line") reindents every pasted line by the delta between the
+/// current line's own indent and the register's first line's, so the
+/// pasted block picks up the destination's indentation instead of
+/// carrying its source's. A non-linewise register has no indent of its
+/// own to adjust from, so it pastes unchanged, same as plain `p`/`P`.
+pub(crate) fn put_indent_adjusted<B: TextBuffer, R: RegisterStore>(
+    engine: &mut VimEngine,
+    buf: &mut B,
+    ctx: &HostContext,
+    reg: &mut R,
+    count: usize,
+    register: Option<char>,
+    side: PutSide,
+) -> Vec<Effect> {
+    let name = register.unwrap_or(crate::register::UNNAMED);
+    let Some((text, shape)) = crate::register::read_shaped(reg, name, &engine.last_inserted_text)
+    else {
+        return Vec::new();
+    };
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if shape != Shape::Line {
+        return put(engine, buf, reg, count, register, side, false);
+    }
+    if !put_fits(&text, count) {
+        return vec![Effect::Message(format!(
+            "paste of {count} repeats would exceed the {MAX_PUT_LEN}-byte put limit; cancelled"
+        ))];
+    }
+    let ts = ctx.tabstop.max(1);
+    let pos = engine.primary_pos();
+    let (dest_cols, _) = crate::operator_shift_join::leading_indent(buf, pos.line, ts);
+    let adjusted = reindent_block(&text, ts, ctx.expandtab, dest_cols);
+    engine.curswant = None;
+    let mut effects = vec![Effect::UndoGroupBegin];
+    put_linewise(engine, buf, &adjusted, count, pos, side, false);
+    effects.push(Effect::UndoGroupEnd);
+    effects
+}
+
+/// Reindents every line of a linewise register's `text` (`\n`-terminated)
+/// by the delta between `dest_cols` and its own first line's indent,
+/// clamped at 0 so a destination shallower than the source never goes
+/// negative — the shape [`put_indent_adjusted`] hands to [`put_linewise`].
+fn reindent_block(text: &str, ts: usize, expand: bool, dest_cols: usize) -> String {
+    let (src_cols, _) =
+        crate::operator_shift_join::leading_indent_of(text.lines().next().unwrap_or(""), ts);
+    let delta = dest_cols as isize - src_cols as isize;
+    let mut out = String::new();
+    for line in text.lines() {
+        let (cols, chars) = crate::operator_shift_join::leading_indent_of(line, ts);
+        let new_cols = (cols as isize + delta).max(0) as usize;
+        out.push_str(&crate::operator_shift_join::build_indent(
+            new_cols, ts, expand,
+        ));
+        out.extend(line.chars().skip(chars));
+        out.push('\n');
+    }
+    out
+}
+
 fn put_charwise<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -1627,10 +1710,7 @@ mod tests {
     use quadraui_text::{Modifiers, VecBuffer};
 
     fn ctrl_mods() -> Modifiers {
-        Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CTRL
     }
 
     #[test]
@@ -2309,6 +2389,73 @@ mod tests {
             engine.handle_key(&mut buf, &ctx, Key::Char(c));
         }
         assert_eq!(buf.line_count(), 1, "the huge paste must never have run");
+    }
+
+    fn indent_ctx() -> HostContext {
+        HostContext {
+            shiftwidth: 4,
+            expandtab: true,
+            tabstop: 4,
+            ..HostContext::default()
+        }
+    }
+
+    #[test]
+    fn bracket_p_pastes_below_reindented_to_the_current_lines_indent() {
+        // `]p`: `:h ]p`'s own "Like \"p\", but adjust the indent to the
+        // current line" — the yanked (4-space-indented) line lands with no
+        // indent at all, matching `b`'s own.
+        let mut buf = VecBuffer::from_text("    a\nb");
+        let ctx = indent_ctx();
+        let mut engine = VimEngine::new();
+        for c in "yyj]p".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "    a\nb\na");
+        assert_eq!(engine.selections().primary().head, Pos::new(2, 0));
+    }
+
+    #[test]
+    fn bracket_lower_p_from_left_pastes_above_reindented_to_the_current_lines_indent() {
+        // `[p`: like `]p`, but lands before the current line (`:h [p`),
+        // same as plain `P` vs `p`.
+        let mut buf = VecBuffer::from_text("    a\nb");
+        let ctx = indent_ctx();
+        let mut engine = VimEngine::new();
+        for c in "yyj[p".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "    a\na\nb");
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn bracket_upper_p_from_right_pastes_above_reindented_to_the_current_lines_indent() {
+        // `]P`: `:h ]P` groups `[P`, `]P` and `[p` together under "Like
+        // "P", but adjust the indent to current line" — only `]p` lands
+        // after the cursor like plain `p`; `]P` lands before it like
+        // plain `P`.
+        let mut buf = VecBuffer::from_text("    a\nb");
+        let ctx = indent_ctx();
+        let mut engine = VimEngine::new();
+        for c in "yyj]P".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "    a\na\nb");
+        assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn bracket_p_on_a_charwise_register_pastes_unchanged() {
+        // A charwise register has no line of its own to reindent from —
+        // `]p` falls back to plain `p`.
+        let mut buf = VecBuffer::from_text("ab\nc");
+        let ctx = indent_ctx();
+        let mut engine = VimEngine::new();
+        for c in "ylj]p".chars() {
+            engine.handle_key(&mut buf, &ctx, Key::Char(c));
+        }
+        assert_eq!(buf.text(), "ab\nca");
     }
 
     /// A paragraph with no trailing blank line to close it, so `}` from

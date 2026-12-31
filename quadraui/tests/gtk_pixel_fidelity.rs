@@ -203,6 +203,7 @@ fn wide_table() -> DataTable {
         id: WidgetId::new("fidelity:table"),
         columns: vec![
             Column {
+                detail: None,
                 title: WIDE.into(),
                 width: ColumnWidth::Content {
                     min: 0.0,
@@ -211,6 +212,7 @@ fn wide_table() -> DataTable {
                 align: ColumnAlign::Left,
             },
             Column {
+                detail: None,
                 title: "Tail".into(),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,
@@ -236,6 +238,7 @@ fn wide_table() -> DataTable {
         glyphs: None,
         row_height: None,
         cell_padding_x: None,
+        editing: None,
     }
 }
 

@@ -16,7 +16,7 @@
 //!
 //! ## What's in the box
 //!
-//! 60 primitive modules (one each under `src/primitives/`) — widgets,
+//! 61 primitive modules (one each under `src/primitives/`) — widgets,
 //! each declarative + serde-friendly so apps and Lua plugins can
 //! describe UI as data, plus the `layout_metrics` and `row_stack`
 //! shared-math helpers the widget modules reuse. A representative
@@ -114,10 +114,10 @@
 //!
 //! ## Status
 //!
-//! `0.26.x` — pre-1.0, published on crates.io. Breaking changes are
+//! `0.27.x` — pre-1.0, published on crates.io. Breaking changes are
 //! grouped into scheduled minor releases and recorded in `CHANGELOG.md`;
 //! what a `0.x` release may change is D-019 in
-//! `quadraui/docs/decisions/DECISIONS.md`. 60 primitive modules
+//! `quadraui/docs/decisions/DECISIONS.md`. 61 primitive modules
 //! shipped. The TUI and GTK backends have full feature parity and are
 //! battle-tested by vimcode (5000+ tests). The macOS backend
 //! implements the whole `Backend` trait and is built/tested for real
@@ -659,9 +659,9 @@ pub use primitives::canvas::{
     Canvas, CanvasCursor, CanvasHit, CanvasLayout, CanvasRegion, CanvasState, DrawOp,
 };
 pub use primitives::cell_grid::{
-    column_letters, Cell, CellAlign, CellColumnWidth, CellEditKeymap, CellEditMode, CellGrid,
-    CellGridEvent, CellGridHit, CellGridLayout, CellGridPrimitiveLayout, CellGridState, CellKind,
-    CellStyle, CellsWindow, ResolvedSpan,
+    column_letters, Cell, CellAlign, CellColumnWidth, CellEditKeymap, CellEditMode, CellEditState,
+    CellGrid, CellGridEvent, CellGridHit, CellGridLayout, CellGridPrimitiveLayout, CellGridState,
+    CellKind, CellStyle, CellsWindow, ResolvedSpan,
 };
 pub use primitives::chart::{
     Chart, ChartEvent, ChartHit, ChartKind, ChartLayout, ChartMeasure, ChartPrimitiveLayout,
@@ -676,6 +676,9 @@ pub use primitives::command_line::{CommandLine, CommandLineLayout, CommandLineMe
 pub use primitives::completions::{
     CompletionItem, CompletionItemMeasure, CompletionKind, Completions, CompletionsHit,
     CompletionsLayout, CompletionsPlacement, VisibleCompletion,
+};
+pub use primitives::container::{
+    Child, Container, ContainerLayout, Flow, GridPlacement, PlacedChildLayout,
 };
 pub use primitives::context_menu::{
     ContextMenu, ContextMenuGlyphs, ContextMenuHit, ContextMenuItem, ContextMenuItemMeasure,
@@ -877,8 +880,9 @@ pub use primitives::tooltip::{
     TooltipMeasure, TooltipPlacement,
 };
 pub use primitives::tree::{
-    selected_paths_for_indices, TreeEvent, TreePaintState, TreeRow, TreeRowEditState,
-    TreeRowMeasure, TreeView, TreeViewHit, TreeViewLayout, VisibleTreeRow,
+    selected_paths_for_indices, RowAction, RowActionVisibility, TreeEvent, TreePaintState, TreeRow,
+    TreeRowActions, TreeRowEditState, TreeRowMeasure, TreeView, TreeViewHit, TreeViewLayout,
+    VisibleTreeRow,
 };
 pub use primitives::tree_table::{
     TreeTable, TreeTableEvent, TreeTableHit, TreeTableLayout, TreeTableModelEvent, TreeTableNode,
@@ -1009,8 +1013,16 @@ pub use shell::{ShellApp, ShellConfig, ShellContext};
 
 // Phase B.4 re-exports.
 pub use compose::markdown::{
-    render_markdown_to_styled, render_markdown_to_styled_wrapped, CodeBlockRange, RenderedMarkdown,
+    markdown_rows, render_markdown_to_styled, render_markdown_to_styled_wrapped,
+    wrap_rendered_markdown, CodeBlockRange, MarkdownRow, RenderedMarkdown,
 };
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub use compose::row_action_tree::{RowActionHit, RowActionTree, RowActionTreeLayout};
 #[cfg(any(
     feature = "gtk",
     feature = "tui",

@@ -97,7 +97,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "tui")]
 pub(crate) mod paint_cells;
 
-mod keymap_edit;
+pub(crate) mod keymap_edit;
 pub use keymap_edit::{CellEditKeymap, KeymapEditSlot};
 
 fn default_true() -> bool {
@@ -1724,6 +1724,7 @@ pub(crate) mod native_surface_paint {
     use crate::primitives::data_table::ColumnAlign;
     use crate::style::Style;
     use crate::theme::Theme;
+    use crate::types::Color;
 
     /// `col_x`/`col_w`'s text origin for a `text_w`-wide run under
     /// `align` — the same three-way split
@@ -1801,6 +1802,58 @@ pub(crate) mod native_surface_paint {
             cell.style.italic.unwrap_or(false),
             cell.style.underline.unwrap_or(false),
             1.0,
+        );
+        surface.surface_pop_clip();
+    }
+
+    /// Paint one cell's live edit buffer and caret through the pixel
+    /// text field's own run painter
+    /// ([`crate::primitives::form::paint_text_run_with_caret`]) — a solid
+    /// selection band and a thin caret bar, with `placeholder` dimmed
+    /// when `text` is empty. Takes the edit's text, caret/selection and
+    /// colors directly rather than a `&CellGrid`, so any grid-shaped
+    /// widget with its own inline cell editor (e.g.
+    /// [`crate::primitives::data_table::DataTable`]) can paint it
+    /// through the same helper [`paint`] uses for [`CellGrid::editing`]
+    /// — this module's pixel twin of
+    /// [`crate::primitives::cell_grid::paint_cells::paint_edit_cell`].
+    ///
+    /// `rect` is the cell's own resolved bounds (the same rect its plain
+    /// text would paint into when no edit is active); the run clips to
+    /// it so a buffer wider than the cell never spills into its
+    /// neighbours.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_edit_cell(
+        surface: &mut dyn PaintSurface,
+        rect: Rect,
+        text: &str,
+        placeholder: &str,
+        cursor: usize,
+        selection_anchor: Option<usize>,
+        fg: Color,
+        muted_fg: Color,
+        sel_bg: Color,
+        accent_fg: Color,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        surface.surface_push_clip(rect);
+        crate::primitives::form::paint_text_run_with_caret(
+            surface,
+            rect,
+            rect.x,
+            rect.width,
+            text,
+            placeholder,
+            Some(cursor),
+            selection_anchor,
+            fg,
+            muted_fg,
+            sel_bg,
+            accent_fg,
+            false,
+            '\0',
         );
         surface.surface_pop_clip();
     }
@@ -1952,6 +2005,7 @@ pub(crate) mod native_surface_paint {
                     continue;
                 };
                 let rect = Rect::new(area.x + col_span.start, y, col_span.size, row_span.size);
+                let is_cursor = grid.cursor == (row_span.index, col_span.index);
                 if let Some(bg) = cell.style.bg {
                     surface.surface_fill_rect(rect, bg);
                 } else if let Some(stripe) =
@@ -1982,9 +2036,41 @@ pub(crate) mod native_surface_paint {
                         false,
                         theme,
                     );
+                } else if is_cursor && grid.editing.is_some() {
+                    // The inline editor overlay below paints this span
+                    // instead, over the background `surface_fill_rect`
+                    // above already cleared it to.
                 } else {
                     paint_cell_text(surface, cell, rect, theme);
                 }
+            }
+        }
+
+        // ── Inline cell editor overlay ───────────────────────────────
+        // Painted after the body loop above, so it replaces the cursor
+        // cell's plain text rather than racing it, and before the
+        // frozen-pane dividers below, so a divider still draws on top of
+        // it exactly as it would over any other cell's text.
+        if let Some(edit) = &grid.editing {
+            let cursor_rect = layout
+                .rows
+                .iter()
+                .find(|r| r.index == grid.cursor.0)
+                .zip(layout.cols.iter().find(|c| c.index == grid.cursor.1))
+                .map(|(r, c)| Rect::new(area.x + c.start, area.y + r.start, c.size, r.size));
+            if let Some(rect) = cursor_rect {
+                paint_edit_cell(
+                    surface,
+                    rect,
+                    &edit.text,
+                    edit.placeholder.as_deref().unwrap_or(""),
+                    edit.cursor,
+                    edit.selection_anchor,
+                    theme.foreground,
+                    theme.muted_fg,
+                    theme.selection_bg,
+                    theme.accent_fg,
+                );
             }
         }
 
@@ -5910,5 +5996,50 @@ mod native_surface_paint_tests {
         assert!(!is_striped(3, 0), "the cursor cell must never stripe");
         // Row 4 is scrolled and even — no stripe.
         assert!(!is_striped(4, 0), "an even absolute row must not stripe");
+    }
+
+    /// [`CellGrid::editing`] on the pixel path: the cursor cell's own
+    /// plain text never paints while an edit is active, and the edit
+    /// buffer paints instead through [`paint_edit_cell`] — the same
+    /// pixel overlay [`crate::primitives::data_table::DataTable`]'s own
+    /// `editing` paints through.
+    #[test]
+    fn editing_cell_paints_the_overlay_buffer_in_place_of_the_plain_text() {
+        let mut grid = grid();
+        grid.editing = Some(CellEditState {
+            text: "hi".to_string(),
+            cursor: 2,
+            selection_anchor: None,
+            placeholder: None,
+        });
+        let layout = grid.resolve_layout(200.0, 100.0, 10.0, 15.0, 0.0, 0.0);
+        let area = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let mut surface = RecordingSurface::default();
+        let theme = Theme::default();
+        let style = Style::default();
+        paint(&grid, area, &layout, &mut surface, &theme, &style);
+
+        assert!(
+            surface.text_runs.iter().any(|(_, t, _, _)| t == "hi"),
+            "the edit buffer must paint over the cursor cell"
+        );
+        assert!(
+            !surface.text_runs.iter().any(|(_, t, _, _)| t == "r11"),
+            "the cursor cell's own plain text must not paint while editing"
+        );
+
+        let row = layout.rows.iter().find(|r| r.index == 1).unwrap();
+        let col = layout.cols.iter().find(|c| c.index == 1).unwrap();
+        let cell_rect = Rect::new(col.start, row.start, col.size, row.size);
+        let (rect, _, _, _) = surface
+            .text_runs
+            .iter()
+            .find(|(_, t, _, _)| t == "hi")
+            .unwrap();
+        assert!(
+            rect.x >= cell_rect.x && rect.x + rect.width <= cell_rect.x + cell_rect.width,
+            "the edit buffer must paint within the cursor cell's own rect: {rect:?} vs \
+             {cell_rect:?}"
+        );
     }
 }

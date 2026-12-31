@@ -104,14 +104,17 @@ setNativeAppFactory({
   nativeInputPollMs: NATIVE_INPUT_POLL_MS,
 });
 
-export { App, ShellApp, WIRE_VERSION, keyName, keyInfo } from "./runtime";
-export type { ShellOptions, KeyInfo, KeyModifiers } from "./runtime";
+export { App, ShellApp, WIRE_VERSION, keyName, keyInfo, progress } from "./runtime";
+export type { ShellOptions, KeyInfo, KeyModifiers, PopoverOptions } from "./runtime";
 export { Component } from "./component";
 export { defineWidget } from "./widget";
 export { CodeEditor, Document } from "./codeEditor";
 export type { CodeEditorOptions, DocPos, DocSelection, DocCommand } from "./codeEditor";
 export {
   Split,
+  SplitTree,
+  SplitTreeLeaf,
+  SplitTreeSplit,
   Column,
   Row,
   SidebarPanel,
@@ -169,10 +172,14 @@ export {
 export type { Node, Renderable, ComponentLike, LayoutOptions, SizeSpec } from "./nodes";
 export type {
   SplitOptions,
+  SplitTreeOptions,
+  SplitTreeSplitOptions,
+  SplitTreeSpec,
   ColumnOptions,
   RowOptions,
   SidebarPanelOptions,
   ScrollOptions,
+  TabSpec,
   TabOptions,
   TabsOptions,
   BreadcrumbsOptions,

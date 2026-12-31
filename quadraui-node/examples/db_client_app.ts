@@ -8,9 +8,11 @@
 // quadraui-node primitives that have a real, working `js/app/nodes.ts`
 // constructor today -- no raw wire descriptors, no workarounds.
 //
-// Left out of this port (permanently blocked -- see the plan): the AI
-// assistant panel (Chat -- no constructible wire descriptor, filed as
-// quadraui#3421) and the export wizard's embedded destination picker (no
+// The AI assistant is a `Chat` over a `ChatModel` in a second sidebar
+// panel, with scripted markdown replies and suggestion chips.
+//
+// Left out of this port (permanently blocked -- see the plan): the
+// export wizard's embedded destination picker (no
 // embeddable PathPicker descriptor, filed as quadraui#3422) -- the real
 // OS-native folder dialog is the wizard's sanctioned replacement for that
 // step, not a lesser stand-in (see Phase 3 step 3 below).
@@ -60,12 +62,12 @@
 // how this binding's App/`js/app/nodes.ts` layer actually works (not
 // workarounds -- the sanctioned shape for each):
 //
-//  1. `Editor` leaves every key unconsumed (see
-//     `tests/app_cellgrid_editor.test.ts`'s own test of this): the app
-//     tracks its own buffer/cursor and feeds the edited text back to
-//     `Editor` on the next render, the same way `CellGrid`'s in-progress
-//     edit is host state. This app's `_onKey` does exactly that for the
-//     SQL editor.
+//  1. The SQL editor is a `CodeEditor` over a `Document`, which owns the
+//     buffer, cursor, selection and undo history; the Edit menu's Undo,
+//     Redo, Cut, Copy and Select All drive that `Document`, and `_onKey`
+//     hands the focused editor every key through `Document.handleKey`.
+//     Paste stays disabled: a handler can write the clipboard but not read
+//     it.
 //  2. New Connection is a real floating modal, via `App.showDialog` (its
 //     content walked through the same callback-registration pass as the
 //     main tree on every render, so the `Form`'s per-field callbacks and
@@ -102,30 +104,35 @@
 // Interactive keys: Up/Down move the schema tree cursor, Right expands a
 // table's columns, Left collapses, Enter opens the cursored table (loads
 // its mock rows into the result table and its `SELECT` into the editor).
-// Typing while the editor is focused edits its buffer; Ctrl+Enter (or the
-// toolbar's Run button) re-runs the current table's query. `q`/Escape
+// Typing while the editor is focused edits its document; the
+// toolbar's Run button (or Query > Run Query) re-runs the current table's query. `q`/Escape
 // quits a live session.
 
 const nodeFs = require("node:fs");
 const appModule = require("@quadraui/node/app");
+const { markdownToStyled } = require("@quadraui/node");
 const {
   App,
   ShellApp,
   Button,
   Chart,
+  Chat,
+  ChatModel,
   Column,
   ComboBox,
   CommandCenter,
   Component,
   DiffView,
   DropdownField,
-  Editor,
+  CodeEditor,
+  Document,
   Form,
   IconGrid,
   Menu,
   MenuBar,
   MenuItem,
   MenuSeparator,
+  MultiSectionView,
   Palette,
   Progress,
   Row,
@@ -134,6 +141,7 @@ const {
   Terminal,
   Text,
   Table,
+  TableBody,
   PasswordField,
   TextAreaField,
   TextInputField,
@@ -232,6 +240,13 @@ const TOOLBAR_BG: Color = { r: 45, g: 45, b: 45, a: 255 };
 
 /** `Style::toolbar_height`'s default, in portable pixels. */
 const TOOLBAR_PX_HEIGHT = 35;
+/** A toolbar pill's own height, centred in the strip, and the padding inside it, in portable pixels. */
+const TOOLBAR_PX_BUTTON_HEIGHT = 28;
+const TOOLBAR_PX_BUTTON_PADDING = 6;
+/** The sidebar header row, the view-toggle pills inside it, and the inset of its label and the connection picker. */
+const SIDEBAR_HEADER_PX_HEIGHT = 30;
+const SIDEBAR_HEADER_BUTTON_PX_HEIGHT = 22;
+const SIDEBAR_INSET_PX = 8;
 
 /**
  * Requested native window size, in pixels: roomy enough for the sidebar,
@@ -387,6 +402,78 @@ const PERF_MAX_RUNS = 10;
 
 /** `onTick` cadence, in seconds -- `db_client_app.rs`'s `AI_TICK_INTERVAL`. */
 const DB_TICK_INTERVAL = 0.1;
+/** Ticks the scripted assistant "thinks" before replying (~1s). */
+const AI_THINKING_TICKS = 10;
+const AI_GREETING =
+  "Hi! I'm a scripted demo assistant \u2014 ask me about slow queries, indexes, or the schema " +
+  "and I'll show a canned, SQL-flavored reply.";
+
+/** A suggested query offered under a reply; clicking it loads `sql` into the editor. */
+interface AiChip {
+  label: string;
+  sql: string;
+}
+
+/** A scripted reply (markdown) matched loosely against the user's message. */
+function craftAiReply(userText: string): { reply: string; chips: AiChip[] } {
+  const needle = userText.toLowerCase();
+  if (["slow", "index", "perf", "speed"].some((k) => needle.includes(k))) {
+    return {
+      reply:
+        "That query is probably doing a sequential scan. A few things to check:\n" +
+        "- Is there an index on the column in your WHERE clause?\n" +
+        "- Does EXPLAIN ANALYZE show a Seq Scan instead of an Index Scan?\n" +
+        "- Are you filtering on a function result (e.g. lower(email)), which needs a matching expression index?\n" +
+        "Try one of these next:",
+      chips: [
+        {
+          label: "CREATE INDEX idx_orders_user_id",
+          sql: "CREATE INDEX CONCURRENTLY idx_orders_user_id ON orders (user_id);",
+        },
+        {
+          label: "EXPLAIN ANALYZE SELECT ...",
+          sql: "EXPLAIN ANALYZE SELECT * FROM orders WHERE user_id = 1;",
+        },
+      ],
+    };
+  }
+  if (needle.includes("join")) {
+    return {
+      reply:
+        "For joining orders to users, the usual shape is:\n" +
+        "- Join on orders.user_id = users.id\n" +
+        "- Filter early, before the join, when you can\n" +
+        "- Alias both tables (o, u) so the query reads cleanly\n" +
+        "Here's a chip with the exact query:",
+      chips: [
+        {
+          label: "SELECT u.name, o.total_cents ...",
+          sql: "SELECT u.name, o.total_cents FROM orders o JOIN users u ON u.id = o.user_id;",
+        },
+      ],
+    };
+  }
+  if (["schema", "table", "column"].some((k) => needle.includes(k))) {
+    return {
+      reply:
+        "This connection has users, orders, and products in public. Want a closer look?\n" +
+        "- Open the ER diagram tab to see how they relate\n" +
+        "- Or use Compare schema... to diff two versions",
+      chips: [
+        {
+          label: "SELECT * FROM information_schema.columns",
+          sql: "SELECT * FROM information_schema.columns WHERE table_schema = 'public';",
+        },
+      ],
+    };
+  }
+  return {
+    reply:
+      "I'm a scripted demo, so I only know a few canned topics \u2014 try asking about a slow query, a join, or the schema.",
+    chips: [],
+  };
+}
+
 /** Ticks a toast stays up before auto-dismissing (~2.4s) -- the Rust port's `TOAST_TICKS`. */
 const TOAST_TICKS = 24;
 /** Ticks the export wizard's Progress bar takes to reach 100% -- the Rust port's `EXPORT_RUN_TICKS`. */
@@ -966,6 +1053,7 @@ const ErDiagram = defineWidget<ErDiagramProps, ErDragState>(erDiagramSpec);
 
 const OUTPUT_MAX_LINES = 200;
 const PANEL_CONNECTIONS = "panel:connections";
+const PANEL_AI = "panel:ai";
 const PANEL_SEARCH = "panel:search";
 const PANEL_HISTORY = "panel:history";
 const PANEL_EXTENSIONS = "panel:extensions";
@@ -988,12 +1076,13 @@ function shellConfig(pixelHost: boolean) {
   has_status_bar: true,
   title: "quadraui SQL",
   panels: [
-    { id: PANEL_CONNECTIONS, icon: "D", tooltip: "Database Explorer", title: "EXPLORER" },
-    { id: PANEL_SEARCH, icon: "F", tooltip: "Search", title: "SEARCH" },
-    { id: PANEL_HISTORY, icon: "H", tooltip: "Query History", title: "QUERY HISTORY" },
-    { id: PANEL_EXTENSIONS, icon: "E", tooltip: "Extensions", title: "EXTENSIONS" },
+    { id: PANEL_CONNECTIONS, icon: { codicon: "database", fallback: "D" }, tooltip: "Database Explorer", title: "EXPLORER" },
+    { id: PANEL_AI, icon: { codicon: "sparkle", fallback: "A" }, tooltip: "AI Assistant", title: "AI ASSISTANT" },
+    { id: PANEL_SEARCH, icon: { codicon: "search", fallback: "F" }, tooltip: "Search", title: "SEARCH" },
+    { id: PANEL_HISTORY, icon: { codicon: "history", fallback: "H" }, tooltip: "Query History", title: "QUERY HISTORY" },
+    { id: PANEL_EXTENSIONS, icon: { codicon: "extensions", fallback: "E" }, tooltip: "Extensions", title: "EXTENSIONS" },
   ],
-  bottom_items: [{ id: SETTINGS_ITEM, icon: "S", tooltip: "Settings", title: "SETTINGS" }],
+  bottom_items: [{ id: SETTINGS_ITEM, icon: { codicon: "settings-gear", fallback: "S" }, tooltip: "Settings", title: "SETTINGS" }],
   bottom_panel: {
     tabs: [
       { id: BOTTOM_OUTPUT_TAB, label: "OUTPUT" },
@@ -1016,9 +1105,9 @@ class DbClientApp {
   selectedTable: string | null = null;
   sidebarViewMode: "Tree" | "Grid" = "Tree";
 
-  sqlLines: string[] = ["SELECT * FROM users;"];
-  cursorLine = 0;
-  cursorCol = 21;
+  doc = new Document("SELECT * FROM users;", "vscode", "sql");
+  /** Whether each multi-statement section is collapsed. */
+  multiCollapsed: boolean[] = MULTI_QUERY_RESULT_SETS.map(() => false);
 
   queryColumns: ColumnDescriptor[] = [];
   queryRows: DataRow[] = [];
@@ -1048,6 +1137,17 @@ class DbClientApp {
   perfRunSeq = PERF_INITIAL_RUN_MS.length;
   /** Ticks left before the pending benchmark run lands; non-zero while it spins. */
   perfPendingTicks = 0;
+  /** The assistant's transcript and input; the `Chat` stores its own write-back events on it. */
+  aiChat = new ChatModel({
+    status: { spans: [{ text: "AI Assistant" }] },
+    submit_on_enter: true,
+    hint: { spans: [{ text: "Enter to send \u00b7 Shift+Enter for a newline" }] },
+  });
+  /** Suggested queries under the latest reply. */
+  aiChips: AiChip[] = [];
+  /** Ticks left until the pending scripted reply lands; 0 when idle. */
+  aiThinkingTicks = 0;
+  aiPendingText = "";
   /** The benchmark `Spinner`'s `frame_idx`, advanced once per tick while a run is pending. */
   perfSpinnerFrame = 0;
   erDiagramOpen = false;
@@ -1097,6 +1197,7 @@ class DbClientApp {
 
   constructor(width = 100, height = 30, options: { pixelHost?: boolean } = {}) {
     this.pixelHost = options.pixelHost ?? false;
+    this.aiChat.pushTurn("Assistant", AI_GREETING);
     this.app = new ShellApp(width, height, {
       view: () => this._view(),
       onEvent: (event: unknown) => this.onEvent(event),
@@ -1175,6 +1276,10 @@ class DbClientApp {
       this.perfSpinnerFrame += 1;
       if (this.perfPendingTicks === 0) this._finishPerfRun();
     }
+    if (this.aiThinkingTicks > 0) {
+      this.aiThinkingTicks -= 1;
+      if (this.aiThinkingTicks === 0) this._finishAiReply();
+    }
     if (this.exportPendingTicks > 0) {
       this.exportPendingTicks -= 1;
       const done = EXPORT_RUN_TICKS - this.exportPendingTicks;
@@ -1184,6 +1289,44 @@ class DbClientApp {
       this.toastTicksLeft -= 1;
       if (this.toastTicksLeft === 0) this.app.actions.dismissOverlay(TOAST_ID);
     }
+  }
+
+  /** Shows the AI panel in the sidebar, or goes back to the explorer. */
+  private _toggleAiPanel(): void {
+    this.activePanel = this.activePanel === PANEL_AI ? PANEL_CONNECTIONS : PANEL_AI;
+    this.app.shell?.setSidebarVisible(true);
+    this.app.shell?.showPanel(this.activePanel);
+  }
+
+  /** Shows the question and a spinner; the reply (rendered from markdown) lands after `AI_THINKING_TICKS`. */
+  private _onAiSubmit(text: string): void {
+    if (this.aiThinkingTicks > 0) return;
+    this.aiChat.pushTurn("User", text);
+    this.aiChat.clearInput();
+    this.aiChat.fields.busy = true;
+    this.aiPendingText = text;
+    this.aiThinkingTicks = AI_THINKING_TICKS;
+  }
+
+  private _finishAiReply(): void {
+    const { reply, chips } = craftAiReply(this.aiPendingText);
+    this.aiChips = chips;
+    this.aiChat.pushTurn("Assistant", markdownToStyled(reply));
+    this.aiChat.fields.busy = false;
+  }
+
+  private _aiView(): Renderable {
+    const chips = this.aiChips.map((chip, i) =>
+      Button(chip.label, {
+        id: `db:ai-chip:${i}`,
+        size: "content",
+        onClick: () => {
+          this.doc.setText(chip.sql);
+          this.message = `loaded: ${chip.label}`;
+        },
+      }),
+    );
+    return Column([Chat(this.aiChat, { id: "db:ai-chat", onSubmit: (t: string) => this._onAiSubmit(t) }), ...chips]);
   }
 
   private _toggleExpand(path: TreePath): void {
@@ -1230,9 +1373,7 @@ class DbClientApp {
     this.resultsSelected = 0;
     this.columnOverrides = this.queryColumns.map(() => null);
     const sql = `SELECT * FROM ${table} LIMIT ${this.settings.rowLimit};`;
-    this.sqlLines = [sql];
-    this.cursorLine = 0;
-    this.cursorCol = sql.length;
+    this.doc.setText(sql);
     if (moveCursor) {
       const i = this._connection.tables.indexOf(table);
       if (i !== -1) this.treeCursor = [this.connectionIdx, 0, i];
@@ -1303,23 +1444,8 @@ class DbClientApp {
     this.message = `ran query against ${this.selectedTable} (${this.queryRows.length} rows)`;
   }
 
-  // --- SQL editor: host-owned buffer, per `Editor`'s own "leaves keys
-  // unconsumed" contract (`tests/app_cellgrid_editor.test.ts`). -----------
-
-  private _editorInsert(ch: string): void {
-    const line = this.sqlLines[this.cursorLine];
-    this.sqlLines[this.cursorLine] = line.slice(0, this.cursorCol) + ch + line.slice(this.cursorCol);
-    this.cursorCol += 1;
-    this._afterEdit();
-  }
-
-  private _editorBackspace(): void {
-    if (this.cursorCol === 0) return;
-    const line = this.sqlLines[this.cursorLine];
-    this.sqlLines[this.cursorLine] = line.slice(0, this.cursorCol - 1) + line.slice(this.cursorCol);
-    this.cursorCol -= 1;
-    this._afterEdit();
-  }
+  // --- SQL editor: a `Document` behind a `CodeEditor`, which owns the buffer,
+  // the cursor, the selection and the undo history. ----------------------
 
   private _afterEdit(): void {
     if (this.autoRun) this._runQuery();
@@ -1330,9 +1456,7 @@ class DbClientApp {
   private _loadSqlFile(filePath: string): void {
     try {
       const contents: string = nodeFs.readFileSync(filePath, "utf8");
-      this.sqlLines = contents.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
-      this.cursorLine = this.sqlLines.length - 1;
-      this.cursorCol = this.sqlLines[this.cursorLine].length;
+      this.doc.setText(contents.replace(/\r\n/g, "\n").replace(/\n$/, ""));
       this.message = `loaded ${filePath}`;
     } catch (err) {
       this.message = `failed to load ${filePath}: ${(err as Error).message}`;
@@ -1344,19 +1468,23 @@ class DbClientApp {
       "select", "from", "where", "order", "by", "limit", "insert", "into", "values", "update", "set",
       "delete", "join", "on", "group", "having", "and", "or", "not", "null", "as",
     ]);
-    this.sqlLines = this.sqlLines.map((line) =>
-      line
-        .split(/\s+/)
-        .filter((w) => w.length > 0)
-        .map((word) => {
-          const lower = word.toLowerCase();
-          const bare = lower.replace(/;+$/, "");
-          return KEYWORDS.has(bare) ? bare.toUpperCase() + lower.slice(bare.length) : word;
-        })
-        .join(" "),
+    const text: string = this.doc.getText();
+    this.doc.setText(
+      text
+        .split("\n")
+        .map((line) =>
+          line
+            .split(/\s+/)
+            .filter((w) => w.length > 0)
+            .map((word) => {
+              const lower = word.toLowerCase();
+              const bare = lower.replace(/;+$/, "");
+              return KEYWORDS.has(bare) ? bare.toUpperCase() + lower.slice(bare.length) : word;
+            })
+            .join(" "),
+        )
+        .join("\n"),
     );
-    this.cursorLine = Math.min(this.cursorLine, this.sqlLines.length - 1);
-    this.cursorCol = Math.min(this.cursorCol, this.sqlLines[this.cursorLine].length);
     this.message = "formatted SQL";
   }
 
@@ -1451,11 +1579,6 @@ class DbClientApp {
     else if ("NumberCommitted" in ev) this.newConn.port = (ev.NumberCommitted as { value: number }).value;
   }
 
-  private _editorMove(delta: number): void {
-    const line = this.sqlLines[this.cursorLine];
-    this.cursorCol = Math.max(0, Math.min(line.length, this.cursorCol + delta));
-  }
-
   // --- settings pane ----------------------------------------------------
 
   private _openSettings(): void {
@@ -1492,6 +1615,7 @@ class DbClientApp {
     actions.push({ label: "New Query (multi-statement)", run: () => this._openMultiQuery() });
     actions.push({ label: "Open Performance tab", run: () => this._openPerformance() });
     actions.push({ label: "Export results...", run: () => this._openExportWizard() });
+    actions.push({ label: "Toggle AI Assistant", run: () => this._toggleAiPanel() });
     actions.push({ label: "Open Terminal", run: () => this._openTerminal() });
     // Every table of every connection, like the Rust port's palette.
     const seen = new Set<string>();
@@ -1619,60 +1743,33 @@ class DbClientApp {
     return Terminal(rows, { id: "db:terminal" });
   }
 
-  // --- multi-statement query tab: a real `SplitTree` of independently
-  // resizable panes, each pane a `MultiSectionView` (one collapsible
-  // section) over the result set's rows -- `SplitTree`'s own leaves embed
-  // a full child wire node the same way `Split`'s `first`/`second` do
-  // (`js/app/nodes.ts`'s own `Split` constructor), so each leaf's child is
-  // a real `MultiSectionView` `rawLeaf`, not a placeholder. No `DataTable`
-  // `SectionBody` variant exists (confirmed on both the Rust and Node
-  // wire) -- `db_client_app.rs` works around this with a host-painted
-  // overlay only Rust's lower-level `draw_dyn`/`layout_primitive` escape
-  // hatch supports; this port's section body is `List` instead, a real,
-  // natively-supported body variant with genuine scrollable row content.
+  // --- multi-statement query tab: three collapsible, resizable
+  // `MultiSectionView` sections, each a `TableBody` over a result set, under
+  // the statements that produced them. -------------------------------------
 
   private _openMultiQuery(): void {
     this._closeAllPanes();
     this.multiQueryOpen = true;
   }
 
-  /**
-   * One pane: a read-only header ("Result Set N -- table · K rows", the
-   * Rust port's own `build_multiquery_pane_msv` label) above a bordered,
-   * striped `Table` with uppercase column titles. Rust paints the table
-   * into a `MultiSectionView` `Custom` body; this binding's wire has no
-   * way to host a table there, so the header is its own one-row bar.
-   */
-  private _multiQueryPane(set: MultiQueryResultSet, idx: number): Renderable {
-    const n = set.rows.length;
-    const header = StatusBar(
-      [statusSegment(` ${set.label} \u00b7 ${n} ${n === 1 ? "row" : "rows"} `, { muted: true })],
-      [],
-      { id: `db:multiquery:header:${idx}`, size: "content" },
-    );
-    const table = Table(
-      set.columns.map((name) => ({ title: name.toUpperCase(), width: { Flex: 1.0 } })),
-      set.rows.map((cells) => ({ cells: cells.map(plain) })),
-      { id: `db:multiquery:table:${idx}`, striped: true, bordered: true },
-    );
-    return Column([header, table]);
-  }
-
   private _multiQueryLeaf(): Renderable {
-    const panes = MULTI_QUERY_RESULT_SETS.map((set, i) => this._multiQueryPane(set, i));
-    const splitTree: Node = {
-      kind: "split_tree",
-      id: "db:multiquery:tree",
-      callbacks: {},
-      children: Object.fromEntries(panes.map((p, i) => [`leaf${i}`, p])),
-      build: (nodeId: string, children: Record<string, unknown>) => {
-        function node(i: number): unknown {
-          if (i === panes.length - 1) return { leaf: children[`leaf${i}`] };
-          return { split: { orientation: "vertical", ratio: 1 / (panes.length - i), first: { leaf: children[`leaf${i}`] }, second: node(i + 1) } };
-        }
-        return { id: nodeId, split_tree: { id: nodeId, root: node(0) } };
+    const sections = MULTI_QUERY_RESULT_SETS.map((set, i) => ({
+      id: `db:multiquery:section:${i}`,
+      title: `${set.label} \u00b7 ${set.rows.length} ${set.rows.length === 1 ? "row" : "rows"}`,
+      body: TableBody(
+        set.columns.map((name) => ({ title: name.toUpperCase(), width: { Flex: 1.0 } })),
+        set.rows.map((cells) => ({ cells: cells.map(plain) })),
+        { id: `db:multiquery:table:${i}`, striped: true, bordered: true },
+      ),
+      collapsed: this.multiCollapsed[i],
+    }));
+    const sectionsView = MultiSectionView(sections, {
+      id: "db:multiquery:sections",
+      allowResize: true,
+      onCollapse: (section: number, collapsed: boolean) => {
+        this.multiCollapsed[section] = collapsed;
       },
-    };
+    });
     const sqlLines = MULTI_QUERY_SQL.split("\n").map((line, i) => ({
       left_segments: [{ text: ` ${line}`, fg: FG_MUTED, bg: { r: 25, g: 25, b: 25, a: 255 }, bold: false, action_id: null }],
       right_segments: [],
@@ -1680,7 +1777,7 @@ class DbClientApp {
     }));
     return Column([
       ...sqlLines.map((bar) => StatusBar(bar.left_segments, bar.right_segments, { id: bar.id, size: "content" })),
-      splitTree,
+      sectionsView,
     ]);
   }
 
@@ -1987,6 +2084,15 @@ class DbClientApp {
     });
   }
 
+  /** Copies the editor's selection to the system clipboard. */
+  private _editCopy(): void {
+    const text: string | null = this.doc.selectedText();
+    if (text) {
+      this.doc.copy();
+      this.app.qui.clipboardWriteText(text);
+    }
+  }
+
   private _onMenuActivate(itemId: string): void {
     switch (itemId) {
       case "menu:file:save":
@@ -1997,6 +2103,22 @@ class DbClientApp {
         break;
       case "menu:file:close-tab":
         this._closeTab(this.activeTabIdx);
+        break;
+      case "menu:edit:undo":
+        this.doc.undo();
+        break;
+      case "menu:edit:redo":
+        this.doc.redo();
+        break;
+      case "menu:edit:cut":
+        this._editCopy();
+        this.doc.cut();
+        break;
+      case "menu:edit:copy":
+        this._editCopy();
+        break;
+      case "menu:edit:select-all":
+        this.doc.selectAll();
         break;
       case "menu:query:run":
         this._runQuery();
@@ -2027,6 +2149,9 @@ class DbClientApp {
         break;
       case "menu:view:toggle-bottom":
         this.app.shell?.toggleBottomPanel();
+        break;
+      case "menu:view:toggle-ai":
+        this._toggleAiPanel();
         break;
       case "menu:view:show-output":
         this.bottomTab = BOTTOM_OUTPUT_TAB;
@@ -2067,9 +2192,13 @@ class DbClientApp {
           MenuSeparator(),
           MenuItem("Cut", { id: "menu:edit:cut" }),
           MenuItem("Copy", { id: "menu:edit:copy" }),
-          MenuItem("Paste", { id: "menu:edit:paste" }),
+          // GAP: a handler can write the clipboard but not read it, so Paste has no
+          // text to hand `Document.paste`.
+          MenuItem("Paste", { id: "menu:edit:paste", enabled: false }),
+          MenuSeparator(),
+          MenuItem("Select All", { id: "menu:edit:select-all" }),
         ],
-        { id: "menu:edit", enabled: false },
+        { id: "menu:edit" },
       ),
       Menu(
         "&Query",
@@ -2093,6 +2222,7 @@ class DbClientApp {
         [
           MenuItem("Toggle Sidebar", { id: "menu:view:toggle-sidebar", keyEquivalent: "Ctrl+B" }),
           MenuItem("Toggle Bottom Panel", { id: "menu:view:toggle-bottom" }),
+          MenuItem("Toggle AI Assistant", { id: "menu:view:toggle-ai" }),
           MenuSeparator(),
           MenuItem("Show Output", { id: "menu:view:show-output" }),
           MenuItem("Show Terminal Panel", { id: "menu:view:show-terminal" }),
@@ -2168,22 +2298,35 @@ class DbClientApp {
     });
   }
 
+  /**
+   * The "CONNECTIONS" label and the List/Grid view toggles. On a pixel host
+   * they share one fixed-height header row, the label inset from the edge and
+   * centred, the icon-only pills kept at their own height and centred; a
+   * terminal stacks the label over text-labelled buttons.
+   */
   private _viewToggleRow(): Renderable {
-    return Row(
-      [
-        Button("List", {
-          id: "db:sidebar:view:tree",
-          variant: this.sidebarViewMode === "Tree" ? "Primary" : "Secondary",
-          onClick: () => (this.sidebarViewMode = "Tree"),
-        }),
-        Button("Grid", {
-          id: "db:sidebar:view:grid",
-          variant: this.sidebarViewMode === "Grid" ? "Primary" : "Secondary",
-          onClick: () => (this.sidebarViewMode = "Grid"),
-        }),
-      ],
-      { size: "content" },
-    );
+    const px = this.pixelHost;
+    const viewButton = (mode: "Tree" | "Grid", id: string, label: string, icon: Icon, tooltip: string) =>
+      Button(px ? "" : label, {
+        id,
+        icon,
+        tooltip,
+        size: "content",
+        variant: this.sidebarViewMode === mode ? "Primary" : "Secondary",
+        height: px ? SIDEBAR_HEADER_BUTTON_PX_HEIGHT : undefined,
+        valign: px ? "Center" : undefined,
+        onClick: () => (this.sidebarViewMode = mode),
+      });
+    const buttons = [
+      viewButton("Tree", "db:sidebar:view:tree", "List", { codicon: "list-unordered", fallback: "L" }, "List view"),
+      viewButton("Grid", "db:sidebar:view:grid", "Grid", { codicon: "table", fallback: "G" }, "Grid view"),
+    ];
+    return px
+      ? Row(
+          [Text("CONNECTIONS", { padding: { x: SIDEBAR_INSET_PX }, valign: "Center", size: "EqualShare" }), ...buttons],
+          { size: SIDEBAR_HEADER_PX_HEIGHT },
+        )
+      : Column([Text("CONNECTIONS", { padding: { x: SIDEBAR_INSET_PX } }), Row(buttons, { size: "content" })]);
   }
 
   // --- shell chrome -----------------------------------------------------------
@@ -2205,6 +2348,7 @@ class DbClientApp {
   /** Body of the sidebar panel the activity bar selected. */
   private _sidebarView(): Renderable {
     if (this.activePanel === PANEL_CONNECTIONS) return this._sidebarLeaf();
+    if (this.activePanel === PANEL_AI) return this._aiView();
     const label: Record<string, string> = {
       [PANEL_SEARCH]: "Search across queries",
       [PANEL_HISTORY]: "Recent queries",
@@ -2230,13 +2374,15 @@ class DbClientApp {
         onSelect: (idx: number) => this._selectConnection(this.connections[idx].name),
         onActivate: (idx: number) => this._selectConnection(this.connections[idx].name),
       });
-      return Column([toggle, Text(" CONNECTIONS"), grid]);
+      return Column([toggle, grid]);
     }
     const [rows, targets] = this._rows();
     const connectionNames = this.connections.map((c) => c.name);
     const combo = ComboBox(connectionNames, this.comboText, {
       id: "db:connection",
       size: "content",
+      // Native units: pixels inside the field on a pixel host; the TUI border already insets it.
+      paddingX: this.pixelHost ? SIDEBAR_INSET_PX : undefined,
       committed: this._connection.name,
       open: this.comboOpen,
       highlighted: this.comboHighlighted,
@@ -2279,7 +2425,7 @@ class DbClientApp {
         );
       },
     });
-    return Column([toggle, combo, Text(" CONNECTIONS"), tree]);
+    return Column([toggle, combo, tree]);
   }
 
   private _rowIndex(rows: TreeRow[], path: TreePath): number {
@@ -2287,9 +2433,10 @@ class DbClientApp {
   }
 
   /**
-   * The query toolbar, shaped like `db_client_app.rs`'s `build_toolbar`: one
-   * non-exclusive group (Save, Run, Auto-run, Format), a separator, then
-   * New Conn and Export, overflowing into a menu when narrow.
+   * The query toolbar: Save, Run, Auto-run and Format, a separator, then
+   * New Conn and Export, overflowing into a menu when narrow. On a pixel
+   * host each pill is `TOOLBAR_PX_BUTTON_HEIGHT` tall, padded and centred
+   * in the strip.
    */
   private _toolbarLeaf(): Renderable {
     const action = (id: string, label: string, tooltip: string, extra: Record<string, unknown> = {}, variant = "Ghost", icon?: Icon) => ({
@@ -2298,21 +2445,12 @@ class DbClientApp {
     });
     return ToolbarStrip(
       [
-        {
-          Group: {
-            id: "db:toolbar:actions",
-            label: "Query actions",
-            exclusive: false,
-            items: [
-              action("db:save", "Save", "Save query"),
-              action("db:run", "Run", "Run the current query", {}, "Primary", { codicon: "play", fallback: "\u25b6" }),
-              action("db:autorun", this.autoRun ? "Auto-run \u2713" : "Auto-run", "Run automatically on every edit", {
-                is_active: this.autoRun,
-              }),
-              action("db:format", "Format", "Format the SQL"),
-            ],
-          },
-        },
+        action("db:save", "Save", "Save query"),
+        action("db:run", "Run", "Run the current query", {}, "Primary", { codicon: "play", fallback: "\u25b6" }),
+        action("db:autorun", this.autoRun ? "Auto-run \u2713" : "Auto-run", "Run automatically on every edit", {
+          is_active: this.autoRun,
+        }),
+        action("db:format", "Format", "Format the SQL"),
         "Separator",
         action("db:new-conn", "New Conn", "Add a connection"),
         action("db:export", "Export", "Export the results"),
@@ -2324,14 +2462,16 @@ class DbClientApp {
         // Pixel hosts get the theme's toolbar height (the Rust app uses
         // `Style::toolbar_height`, 35); a terminal keeps one row.
         size: this.pixelHost ? TOOLBAR_PX_HEIGHT : "content",
+        valign: this.pixelHost ? "Center" : undefined,
+        buttonHeight: this.pixelHost ? TOOLBAR_PX_BUTTON_HEIGHT : undefined,
+        buttonPadding: this.pixelHost ? TOOLBAR_PX_BUTTON_PADDING : undefined,
         onClick: (id: string) => this._toolbarAction(id),
-        // The event names no position, so the menu opens at the top of the
-        // main content; db_client_app.rs anchors it under the chevron.
-        onOverflow: () =>
+        // The menu opens under the overflow chevron.
+        onOverflow: (_id: string, rect: { x: number; y: number; width: number; height: number }) =>
           this.app.actions.showOverlay(
             "context_menu",
             { items: TOOLBAR_ACTIONS.map(([id, label]) => ({ id: `db:ctx:toolbar:${id}`, label: plain(label) })) },
-            { x: 0, y: 3 },
+            { x: rect.x, y: rect.y + rect.height },
           ),
       },
     );
@@ -2348,10 +2488,10 @@ class DbClientApp {
   }
 
   private _editorLeaf(): Renderable {
-    return Editor(this.sqlLines.join("\n"), {
+    return CodeEditor(this.doc, {
       id: "db:editor",
       lineNumbers: this.settings.lineNumbers,
-      cursor: { line: this.cursorLine, col: this.cursorCol },
+      onChange: () => this._afterEdit(),
     });
   }
 
@@ -2561,29 +2701,8 @@ class DbClientApp {
     }
 
     if (this.app._focusedId === "db:editor" && "KeyPressed" in (event as Record<string, unknown>)) {
-      const key = (event as { KeyPressed: { key: { Char?: string; Named?: string } } }).KeyPressed.key;
-      if (typeof key.Char === "string") {
-        this._editorInsert(key.Char);
-        return true;
-      }
-      if (key.Named === "Backspace") {
-        this._editorBackspace();
-        return true;
-      }
-      if (key.Named === "Left") {
-        this._editorMove(-1);
-        return true;
-      }
-      if (key.Named === "Right") {
-        this._editorMove(1);
-        return true;
-      }
-      if (key.Named === "Enter") {
-        this._runQuery();
-        return true;
-      }
-      // Editor is focused but this key isn't one of the above -- same
-      // swallow-it-all reasoning as the terminal block above.
+      // The editor takes every key it is focused for.
+      this.doc.handleKey(event);
       return true;
     }
 

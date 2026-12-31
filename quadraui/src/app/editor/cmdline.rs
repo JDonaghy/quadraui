@@ -43,18 +43,21 @@ impl PromptKind {
 
 /// An open prompt's transient state: what's been typed so far, as plain
 /// `char`s rather than a `String` so [`super::EditorWidget`]'s own
-/// backspace handling never has to worry about splitting a multi-byte
-/// character off the end.
-///
-/// Holds no cursor position of its own — unlike the session's own
-/// multi-line editing, this crate's current scope keeps the prompt's own
-/// edit point pinned to the end of the line (append/backspace only); a
-/// left/right/Home/End-editable command line is later work, not needed
-/// for `:s/a/b/`-style one-shot commands or a search pattern.
+/// editing handling never has to worry about splitting a multi-byte
+/// character off the end, plus an editable cursor position (a char
+/// index into `chars`, `0..=chars.len()`) and whatever history browsing
+/// ([`Self::history_up`]/[`Self::history_down`]) is mid-way through.
 #[derive(Clone, Debug)]
 pub(super) struct Prompt {
     pub kind: PromptKind,
     chars: Vec<char>,
+    cursor: usize,
+    /// Set once `Up`/`Down` has browsed away from the line as typed:
+    /// the history index currently shown, and the line exactly as typed
+    /// before the first `Up` — restored once `Down` steps past the
+    /// newest history entry again (vim's own `c_<Up>`/`c_<Down>`
+    /// convention).
+    history_browse: Option<(usize, Vec<char>)>,
 }
 
 impl Prompt {
@@ -62,6 +65,8 @@ impl Prompt {
         Self {
             kind,
             chars: Vec::new(),
+            cursor: 0,
+            history_browse: None,
         }
     }
 
@@ -69,21 +74,148 @@ impl Prompt {
         self.chars.iter().collect()
     }
 
-    pub fn push(&mut self, c: char) {
-        self.chars.push(c);
+    /// The cursor's byte offset into [`Self::text`], for a host painting
+    /// an insert cursor on the prompt's own line.
+    pub fn cursor_byte_offset(&self) -> usize {
+        self.chars[..self.cursor].iter().map(|c| c.len_utf8()).sum()
     }
 
-    /// Removes the last character, reporting whether the line was
-    /// already empty (the caller's cue to cancel the prompt instead —
-    /// vim's own convention for backspacing an empty command/search
-    /// line).
+    /// Sets the line to `text`, cursor at its end — used to seed a
+    /// prompt opened with a starting line already filled in (`'<,'>`
+    /// from Visual mode) and by history browsing.
+    pub fn set_text(&mut self, text: &str) {
+        self.chars = text.chars().collect();
+        self.cursor = self.chars.len();
+    }
+
+    /// Inserts `c` at the cursor, moving it one char forward. Typing
+    /// always cancels any in-progress history browse — vim's own
+    /// convention once a browsed line is edited.
+    pub fn push(&mut self, c: char) {
+        self.chars.insert(self.cursor, c);
+        self.cursor += 1;
+        self.history_browse = None;
+    }
+
+    /// Removes the character immediately before the cursor, reporting
+    /// whether the line was already empty (the caller's cue to cancel
+    /// the prompt instead — vim's own convention for backspacing an
+    /// empty command/search line). At the start of a non-empty line
+    /// this does nothing (nothing precedes the cursor to remove) and
+    /// does not cancel — only an empty line does.
     pub fn backspace(&mut self) -> bool {
-        self.chars.pop().is_none()
+        if self.cursor == 0 {
+            return self.chars.is_empty();
+        }
+        self.chars.remove(self.cursor - 1);
+        self.cursor -= 1;
+        self.history_browse = None;
+        false
+    }
+
+    /// `Left`: moves the cursor one char back, stopping at the start.
+    pub fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    /// `Right`: moves the cursor one char forward, stopping at the end.
+    pub fn move_right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.chars.len());
+    }
+
+    /// `Home`: moves the cursor to the start of the line.
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// `End`: moves the cursor to the end of the line.
+    pub fn move_end(&mut self) {
+        self.cursor = self.chars.len();
+    }
+
+    /// `Ctrl-U` (`:h c_CTRL-U`): removes every character before the
+    /// cursor on the line, leaving whatever's after it untouched.
+    pub fn clear_to_start(&mut self) {
+        self.chars.drain(..self.cursor);
+        self.cursor = 0;
+        self.history_browse = None;
+    }
+
+    /// `Ctrl-W` (`:h c_CTRL-W`): removes the word immediately before the
+    /// cursor, not including trailing whitespace — first skipping any
+    /// whitespace right before the cursor, then one run of either
+    /// "word" (alphanumeric/`_`) or punctuation characters, whichever
+    /// class the char right before the cursor at that point belongs to.
+    pub fn delete_word_back(&mut self) {
+        let mut start = self.cursor;
+        while start > 0 && self.chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        if start > 0 {
+            let word_class = is_word_char(self.chars[start - 1]);
+            while start > 0
+                && !self.chars[start - 1].is_whitespace()
+                && is_word_char(self.chars[start - 1]) == word_class
+            {
+                start -= 1;
+            }
+        }
+        self.chars.drain(start..self.cursor);
+        self.cursor = start;
+        self.history_browse = None;
+    }
+
+    /// `Up` (`:h c_<Up>`): replaces the line with the previous entry in
+    /// `history` (oldest-first, same order [`super::EditorWidget`]
+    /// appends submitted lines in), saving the line as typed so far on
+    /// the first `Up` so [`Self::history_down`] can restore it. No-op
+    /// once the oldest entry is already shown, or when `history` is
+    /// empty.
+    pub fn history_up(&mut self, history: &[String]) {
+        if history.is_empty() {
+            return;
+        }
+        let (current, draft) = match self.history_browse.take() {
+            Some((index, draft)) => (Some(index), draft),
+            None => (None, self.chars.clone()),
+        };
+        let next = match current {
+            None => history.len() - 1,
+            Some(index) => index.saturating_sub(1),
+        };
+        self.set_text(&history[next]);
+        self.history_browse = Some((next, draft));
+    }
+
+    /// `Down` (`:h c_<Down>`): the opposite of [`Self::history_up`] —
+    /// steps toward the newest entry, restoring the line as typed before
+    /// the first `Up` once it steps past the newest one. No-op when no
+    /// history browse is in progress.
+    pub fn history_down(&mut self, history: &[String]) {
+        let Some((index, draft)) = self.history_browse.take() else {
+            return;
+        };
+        if index + 1 < history.len() {
+            let next = index + 1;
+            self.set_text(&history[next]);
+            self.history_browse = Some((next, draft));
+        } else {
+            self.chars = draft;
+            self.cursor = self.chars.len();
+        }
     }
 
     pub fn is_search(&self) -> bool {
         self.kind.is_search()
     }
+}
+
+/// `Ctrl-W`'s word class (see [`Prompt::delete_word_back`]):
+/// alphanumeric/`_` is one class, every other non-whitespace char
+/// (punctuation) is the other — the same two-class split vim's own `w`/
+/// `b` motions use for a "word" (as opposed to a "WORD").
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// The style every search match is painted with: a fixed highlight,

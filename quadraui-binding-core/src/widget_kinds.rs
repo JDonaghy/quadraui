@@ -14,10 +14,11 @@ use quadraui::primitive::DynWidget;
 /// and each is painted, hit-tested and routed through the widget's own
 /// `Primitive`/`Interactive` contract, its `Interactive::State` kept
 /// across frames by [`crate::engine::InteractionEngine`].
-pub const WIDGET_KINDS: [&str; 50] = [
+pub const WIDGET_KINDS: [&str; 51] = [
     "text_display",
     "list",
     "tree",
+    "row_action_tree",
     "data_table",
     "tab_bar",
     "form",
@@ -1518,6 +1519,7 @@ mod tests {
             selected_indices: Vec::new(),
             id,
             columns: vec![quadraui::Column {
+                detail: None,
                 title: "Name".to_string(),
                 width: Default::default(),
                 align: Default::default(),
@@ -1548,6 +1550,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let tree_table = TreeTable::new(
             table,

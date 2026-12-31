@@ -11,8 +11,9 @@
 use ratatui::layout::Rect;
 
 use crate::cell_surface::{solid_style, CellStyle, CellSurface};
+use crate::primitives::cell_grid::paint_cells::paint_edit_cell;
 use crate::primitives::data_table::{
-    ColumnAlign, ColumnMeasure, DataRow, DataTable, DataTableGlyphs, DataTableLayout,
+    Column, ColumnAlign, ColumnMeasure, DataRow, DataTable, DataTableGlyphs, DataTableLayout,
     DataTablePaintState, ResolvedColumn, SortDirection,
 };
 use crate::primitives::row_stack::stack_rows_from;
@@ -20,6 +21,18 @@ use crate::style::Style;
 use crate::theme::Theme;
 use crate::tui::align_offset;
 use crate::types::Color;
+
+/// A header cell's own measured width, in display cells: `title`'s
+/// character count, plus a space and `detail`'s when the column carries
+/// one — the same text [`draw_header`] paints, so a `Content` column
+/// sizes to exactly what its header shows.
+fn header_cell_width(col: &Column) -> f32 {
+    let title_w = col.title.chars().count() as f32;
+    match &col.detail {
+        Some(detail) => title_w + 1.0 + detail.chars().count() as f32,
+        None => title_w,
+    }
+}
 
 /// Resolve the cell-grid layout [`draw_data_table_inner`] paints `table`
 /// at, without touching a buffer.
@@ -35,7 +48,7 @@ pub(crate) fn cell_data_table_layout(area: Rect, table: &DataTable) -> DataTable
         1.0,
         1.0,
         1.0,
-        |col| ColumnMeasure::new(col.title.chars().count() as f32),
+        |col| ColumnMeasure::new(header_cell_width(col)),
     );
 
     // TUI is cell-granular: every column paints at a *rounded* offset,
@@ -211,15 +224,17 @@ fn draw_band(
     }
 }
 
-/// Paint `chars` left to right from `x` at `y` over `bg` in bold, each
-/// with its own foreground, skipping cells left of `clip.0` and stopping
-/// at `clip.1`. Shared by the header titles and the footer spans.
-fn draw_bold_chars(
+/// Paint `chars` left to right from `x` at `y` over `bg`, each with its
+/// own foreground, skipping cells left of `clip.0` and stopping at
+/// `clip.1`. Shared by the header titles, a header's muted `detail` and
+/// the footer spans.
+fn draw_chars(
     surface: &mut dyn CellSurface,
     x: i32,
     y: u16,
     clip: (i32, i32),
     bg: Color,
+    bold: bool,
     chars: impl Iterator<Item = (char, Color)>,
 ) {
     for (i, (ch, fg)) in chars.enumerate() {
@@ -229,7 +244,7 @@ fn draw_bold_chars(
         }
         if cx >= clip.0 {
             let style = CellStyle {
-                bold: true,
+                bold,
                 ..solid_style(fg, bg)
             };
             surface.put_char(cx as u16, y, ch, style);
@@ -248,6 +263,7 @@ pub(crate) fn draw_header(
 ) {
     let table = ctx.table;
     let fg = ctx.theme.foreground;
+    let muted_fg = ctx.theme.muted_fg;
     let bg = ctx.theme.tab_bar_bg;
     let (x0, x1) = ctx.bounds();
     let sort = table.sort.map(|(si, dir)| {
@@ -274,10 +290,40 @@ pub(crate) fn draw_header(
             _ => title.into_owned(),
         };
         let (pad, usable_w) = padded_usable(ctx, col_idx, col_w);
-        let start = pad + align_offset(col.align, title.chars().count() as u16, usable_w) as i32;
+        let title_len = title.chars().count() as u16;
+        // A `detail` shrinks (and, once empty, drops) before `title` ever
+        // does — the muted part gives way first when the column is too
+        // narrow for both.
+        let detail = col
+            .detail
+            .as_deref()
+            .map(|d| ctx.style.text_transform.apply(d));
+        let (detail, gap_len) = match detail {
+            Some(detail) => {
+                let budget = usable_w.saturating_sub(title_len + 1);
+                let detail_len = detail.chars().count() as u16;
+                if detail_len <= budget {
+                    (Some(detail.into_owned()), 1u16)
+                } else if budget == 0 {
+                    (None, 0u16)
+                } else {
+                    let truncated: String = detail.chars().take(budget as usize).collect();
+                    (Some(truncated), 1u16)
+                }
+            }
+            None => (None, 0u16),
+        };
+        let detail_len = detail.as_deref().map_or(0, |d| d.chars().count()) as u16;
+        let total_len = title_len + gap_len + detail_len;
+        let start = pad + align_offset(col.align, total_len, usable_w) as i32;
         let clip = (x0, x1.min(col_x + pad + usable_w as i32));
         let chars = title.chars().map(|ch| (ch, fg));
-        draw_bold_chars(surface, col_x + start, header_y, clip, bg, chars);
+        draw_chars(surface, col_x + start, header_y, clip, bg, true, chars);
+        if let Some(detail) = detail {
+            let detail_x = col_x + start + title_len as i32 + gap_len as i32;
+            let chars = detail.chars().map(|ch| (ch, muted_fg));
+            draw_chars(surface, detail_x, header_y, clip, bg, false, chars);
+        }
     };
     draw_band(surface, ctx, header_y, (fg, bg), true, paint);
 }
@@ -299,12 +345,31 @@ pub(crate) fn draw_cell(
     col_idx: usize,
     (col_x_raw, col_w): (i32, u16),
     y: u16,
-    (row_fg, row_bg): (Color, Color),
+    colors: RowColors,
 ) {
+    let RowColors {
+        fg: row_fg,
+        bg: row_bg,
+        highlighted,
+    } = colors;
     let styled = match row.cells.get(col_idx) {
         Some(c) if !c.spans.is_empty() => c,
         _ => return,
     };
+    let (inner_x0, inner_x1) = ctx.bounds();
+    // A cell whose spans all share one `bg` tints its whole column width
+    // (padding included, separator excluded); mixed `bg`s tint only their
+    // own glyphs. A selected or hovered row keeps its own `row_bg`.
+    let uniform_bg = (!highlighted)
+        .then(|| styled.spans[0].bg)
+        .flatten()
+        .filter(|bg| styled.spans.iter().all(|s| s.bg == Some(*bg)));
+    if let Some(bg) = uniform_bg {
+        let fill_x1 = (col_x_raw + usable_width(ctx, col_idx, col_w) as i32).min(inner_x1);
+        for cx in col_x_raw.max(inner_x0)..fill_x1 {
+            surface.put_char(cx as u16, y, ' ', solid_style(row_fg, bg));
+        }
+    }
     // `style.text_transform` mapped over each span's own text, leaving
     // every span's colour untouched — the same per-span mapping the
     // pixel-backend cell painter applies.
@@ -314,7 +379,7 @@ pub(crate) fn draw_cell(
     if full_text.is_empty() {
         return;
     }
-    let (table, (inner_x0, inner_x1)) = (ctx.table, ctx.bounds());
+    let table = ctx.table;
 
     let align = column_align(table, col_idx);
     let (pad, usable_w) = padded_usable(ctx, col_idx, col_w);
@@ -335,12 +400,16 @@ pub(crate) fn draw_cell(
         } else {
             span.fg.unwrap_or(row_fg)
         };
+        let span_bg = match span.bg {
+            Some(bg) if !highlighted => bg,
+            _ => row_bg,
+        };
         for ch in span.text.chars() {
             if chars_emitted == visible_chars {
                 if needs_ellipsis {
                     let cx = col_x_raw + start + width_used as i32;
                     if cx >= inner_x0 && cx < inner_x1 {
-                        surface.put_char(cx as u16, y, '…', solid_style(span_fg, row_bg));
+                        surface.put_char(cx as u16, y, '…', solid_style(span_fg, span_bg));
                     }
                 }
                 break 'cell;
@@ -352,9 +421,9 @@ pub(crate) fn draw_cell(
             let w = crate::text_util::char_cell_width(ch);
             if cx >= inner_x0 {
                 if w == 2 && cx + 1 < inner_x1 {
-                    surface.put_wide(cx as u16, y, ch, solid_style(span_fg, row_bg));
+                    surface.put_wide(cx as u16, y, ch, solid_style(span_fg, span_bg));
                 } else {
-                    surface.put_char(cx as u16, y, ch, solid_style(span_fg, row_bg));
+                    surface.put_char(cx as u16, y, ch, solid_style(span_fg, span_bg));
                 }
             }
             width_used += w;
@@ -363,7 +432,16 @@ pub(crate) fn draw_cell(
     }
 }
 
-/// Selected/hovered/zebra-striped `(row_fg, row_bg)` for body row
+/// A body row's resolved colours: `highlighted` is set on a selected or
+/// hovered row, whose `bg` then wins over any cell span's own `bg`.
+#[derive(Clone, Copy)]
+pub(crate) struct RowColors {
+    pub fg: Color,
+    pub bg: Color,
+    pub highlighted: bool,
+}
+
+/// Selected/hovered/zebra-striped [`RowColors`] for body row
 /// `abs_idx` — shared by [`draw_row`] and `tree_table`'s per-row tree-cell
 /// hook (`draw_tree_table_row`) so both resolve the exact same colors
 /// instead of each re-deriving this precedence.
@@ -381,7 +459,7 @@ pub(crate) fn resolve_row_colors(
     abs_idx: usize,
     hovered_idx: Option<usize>,
     striped: bool,
-) -> (Color, Color) {
+) -> RowColors {
     let theme = ctx.theme;
     let is_selected = ctx.table.is_row_selected(abs_idx);
     let is_hovered = hovered_idx == Some(abs_idx) && !is_selected;
@@ -395,7 +473,11 @@ pub(crate) fn resolve_row_colors(
     } else {
         theme.background
     };
-    (row_fg, row_bg)
+    RowColors {
+        fg: row_fg,
+        bg: row_bg,
+        highlighted: is_selected || is_hovered,
+    }
 }
 
 /// Paint one body row: selection/hover/zebra-stripe background, every
@@ -412,7 +494,7 @@ pub(crate) fn draw_row(
 ) {
     let table = ctx.table;
     let row = &table.rows[abs_idx];
-    let (row_fg, row_bg) = resolve_row_colors(ctx, abs_idx, hovered_idx, striped);
+    let colors = resolve_row_colors(ctx, abs_idx, hovered_idx, striped);
 
     let (x0, x1) = ctx.bounds();
     let paint = |surface: &mut dyn CellSurface, col_idx: usize, col_x: i32, col_w: u16| {
@@ -424,17 +506,9 @@ pub(crate) fn draw_row(
                 return;
             }
         }
-        draw_cell(
-            surface,
-            ctx,
-            row,
-            col_idx,
-            (col_x, col_w),
-            y,
-            (row_fg, row_bg),
-        );
+        draw_cell(surface, ctx, row, col_idx, (col_x, col_w), y, colors);
     };
-    draw_band(surface, ctx, y, (row_fg, row_bg), true, paint);
+    draw_band(surface, ctx, y, (colors.fg, colors.bg), true, paint);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -461,6 +535,72 @@ pub(crate) fn draw_data_table_inner(
         layout,
         |surface, y, ctx, idx, hovered, striped| {
             draw_row(surface, y, ctx, idx, hovered, striped, None)
+        },
+    )
+}
+
+/// [`draw_data_table_inner`], with `editing`'s `(row, col)` cell painting
+/// its edit buffer and caret — through
+/// [`crate::primitives::cell_grid::paint_cells::paint_edit_cell`], the
+/// same overlay [`crate::CellGrid::editing`] paints over its own cursor
+/// cell — in place of its plain text. Every other row and column paints
+/// exactly as [`draw_data_table_inner`] would.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_data_table_inner_editing(
+    surface: &mut dyn CellSurface,
+    area: Rect,
+    table: &DataTable,
+    theme: &Theme,
+    style: &Style,
+    state: &DataTablePaintState,
+    nerd_fonts_enabled: bool,
+    editing: (usize, usize, &crate::primitives::cell_grid::CellEditState),
+) -> DataTableLayout {
+    let (edit_row, edit_col, edit) = editing;
+    let layout = cell_data_table_layout(area, table);
+    draw_data_table_body(
+        surface,
+        area,
+        table,
+        theme,
+        style,
+        state,
+        None,
+        nerd_fonts_enabled,
+        layout,
+        |surface, y, ctx, idx, hovered, striped| {
+            if idx != edit_row {
+                draw_row(surface, y, ctx, idx, hovered, striped, None);
+                return;
+            }
+            let mut hook = |surface: &mut dyn CellSurface, col_idx: usize, _rect: Rect| -> bool {
+                if col_idx != edit_col {
+                    return false;
+                }
+                let Some(rc) = ctx.layout.columns.get(col_idx) else {
+                    return false;
+                };
+                let Some((col_x, col_w)) = ctx.column(rc) else {
+                    return false;
+                };
+                let (pad, usable) = padded_usable(ctx, col_idx, col_w);
+                let cx = (col_x + pad).max(0) as u16;
+                paint_edit_cell(
+                    surface,
+                    y,
+                    cx,
+                    usable,
+                    &edit.text,
+                    edit.placeholder.as_deref().unwrap_or(""),
+                    edit.cursor,
+                    edit.selection_anchor,
+                    theme.foreground,
+                    theme.muted_fg,
+                    theme.selection_bg,
+                );
+                true
+            };
+            draw_row(surface, y, ctx, idx, hovered, striped, Some(&mut hook));
         },
     )
 }
@@ -610,7 +750,7 @@ pub(crate) fn draw_data_table_body(
         let usable_w = col_w.saturating_sub(2 * ctx.table.padding_cells());
         let start = pad + align_offset(align, chars.len() as u16, usable_w) as i32;
         let (clip, chars) = ((inner_x0, inner_x1), chars.into_iter());
-        draw_bold_chars(surface, col_x + start, footer_y, clip, bg, chars);
+        draw_chars(surface, col_x + start, footer_y, clip, bg, true, chars);
     };
     draw_band(surface, &ctx, footer_y, (fg, bg), false, paint);
 
@@ -683,16 +823,19 @@ mod tests {
             id: WidgetId::new("test"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".into(),
                     width: ColumnWidth::Flex(2.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Status".into(),
                     width: ColumnWidth::Flex(1.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Age".into(),
                     width: ColumnWidth::FixedCells(5.0),
                     align: ColumnAlign::Right,
@@ -732,6 +875,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -767,6 +911,98 @@ mod tests {
         assert!(
             header.contains("▲"),
             "sorted column should show ▲, got: {header}"
+        );
+    }
+
+    /// A column's `detail` paints right after its `title`, space-separated,
+    /// in the theme's `muted_fg` and never bold — unlike the title, which
+    /// stays bold in the plain foreground.
+    #[test]
+    fn header_detail_paints_after_the_title_in_muted_non_bold() {
+        use ratatui::style::Modifier;
+
+        let mut table = make_table();
+        table.columns[1].detail = Some("enum".to_string());
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        paint_hovered(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &table,
+            &theme,
+            None,
+        );
+
+        let header: String = (0..40)
+            .map(|x| buf[(x, 0)].symbol().chars().next().unwrap_or(' '))
+            .collect();
+        assert!(
+            header.contains("Status enum"),
+            "header should show the title and its detail, space-separated: {header:?}"
+        );
+
+        let title_x = find_char_pos(&header, "Status").expect("title paints");
+        let detail_x = find_char_pos(&header, "enum").expect("detail paints");
+
+        assert!(
+            buf[(title_x as u16, 0)].modifier.contains(Modifier::BOLD),
+            "the title stays bold"
+        );
+        assert!(
+            !buf[(detail_x as u16, 0)].modifier.contains(Modifier::BOLD),
+            "the detail must not paint bold like the title"
+        );
+        assert_eq!(
+            buf[(detail_x as u16, 0)].fg,
+            ratatui_color(theme.muted_fg),
+            "the detail must paint in the theme's muted foreground"
+        );
+        assert_ne!(
+            buf[(title_x as u16, 0)].fg,
+            buf[(detail_x as u16, 0)].fg,
+            "the title and the detail must not share the same foreground"
+        );
+    }
+
+    /// When a column is too narrow for both, `detail` is truncated (and,
+    /// once there is no room left for any of it, dropped) before `title`
+    /// ever loses a character.
+    #[test]
+    fn header_detail_shrinks_before_the_title_in_a_narrow_column() {
+        let mut table = make_table();
+        table.columns = vec![Column {
+            detail: Some("INTEGER".to_string()),
+            title: "id".to_string(),
+            width: ColumnWidth::FixedCells(3.0),
+            align: ColumnAlign::Left,
+        }];
+        table.rows = vec![];
+        table.sort = None;
+        let theme = Theme::default();
+        // Exactly the declared column width (3 cells), so `DataTable::layout`'s
+        // last-column fill (which would otherwise stretch this sole column
+        // out to the viewport width) is a no-op.
+        let area = Rect::new(0, 0, 3, 2);
+        let mut buf = Buffer::empty(area);
+        paint_hovered(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &table,
+            &theme,
+            None,
+        );
+
+        let header: String = (0..3)
+            .map(|x| buf[(x, 0)].symbol().chars().next().unwrap_or(' '))
+            .collect();
+        assert!(
+            header.contains("id"),
+            "the title must paint in full even once its detail has nowhere to go: {header:?}"
+        );
+        assert!(
+            !header.contains("INTEGER"),
+            "the detail must give way before the title loses a character: {header:?}"
         );
     }
 
@@ -996,6 +1232,7 @@ mod tests {
         table.sort = None;
         table.columns = (0..n)
             .map(|i| Column {
+                detail: None,
                 title: format!("column_{i}"),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,
@@ -1076,16 +1313,19 @@ mod tests {
             id: WidgetId::new("clip-test"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "A".into(),
                     width: ColumnWidth::Flex(1.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "B".into(),
                     width: ColumnWidth::Flex(1.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "C".into(),
                     width: ColumnWidth::Flex(1.0),
                     align: ColumnAlign::Left,
@@ -1115,6 +1355,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let area = Rect::new(0, 0, 30, 10);
         let mut buf = Buffer::empty(area);
@@ -1167,11 +1408,13 @@ mod tests {
             id: WidgetId::new("wide-glyph-test"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "A".into(),
                     width: ColumnWidth::FixedCells(6.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "B".into(),
                     width: ColumnWidth::FixedCells(4.0),
                     align: ColumnAlign::Left,
@@ -1197,6 +1440,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let area = Rect::new(0, 0, 10, 10);
         let mut buf = Buffer::empty(area);
@@ -1506,6 +1750,83 @@ mod tests {
         assert_eq!(striped_buf[(0, 4)].bg, alt_bg);
     }
 
+    /// A row whose cells all carry `bg: Some(c)` paints `c` across every
+    /// column's full width (padding included) while the `│` separators
+    /// keep the row's own background; the selected row paints the
+    /// selection colour instead of `c`.
+    #[test]
+    fn tui_uniform_span_bg_fills_each_column_selection_wins() {
+        use crate::types::{Color, StyledSpan};
+        let tint = Color::rgb(0x20, 0x80, 0x20);
+        let mut table = make_table();
+        table.cell_padding_x = Some(1.0);
+        for row in &mut table.rows {
+            for cell in &mut row.cells {
+                for span in &mut cell.spans {
+                    span.bg = Some(tint);
+                }
+            }
+        }
+        let area = Rect::new(0, 0, 40, 10);
+        let theme = Theme::default();
+        let mut buf = Buffer::empty(area);
+        paint_hovered(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &table,
+            &theme,
+            None,
+        );
+        let tint_bg = ratatui_color(tint);
+        let body_bg = ratatui_color(theme.background);
+        let sel_bg = ratatui_color(theme.selection_bg);
+
+        // Row 1 (unselected, y = 2): tinted everywhere but the separators.
+        let mut separators = 0;
+        for x in 0..area.width {
+            let cell = &buf[(x, 2)];
+            if cell.symbol() == "│" {
+                separators += 1;
+                assert_eq!(cell.bg, body_bg, "separator at x={x} must keep row bg");
+            } else {
+                assert_eq!(cell.bg, tint_bg, "x={x} must carry the span bg");
+            }
+        }
+        assert_eq!(separators, 2, "both column separators must still paint");
+
+        // Row 0 (selected, y = 1): selection wins over the span bg.
+        for x in 0..area.width {
+            assert_eq!(buf[(x, 1)].bg, sel_bg, "selected row x={x}");
+        }
+
+        // Mixed `bg`s: only each span's own glyphs are tinted.
+        let mut table = make_table();
+        table.selected_idx = None;
+        table.rows[1].cells[0] = StyledText {
+            spans: vec![
+                StyledSpan {
+                    bg: Some(tint),
+                    ..StyledSpan::plain("ab")
+                },
+                StyledSpan::plain("cd"),
+            ],
+        };
+        let mut buf = Buffer::empty(area);
+        paint_hovered(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &table,
+            &theme,
+            None,
+        );
+        let line: String = (0..area.width).map(|x| buf[(x, 2)].symbol()).collect();
+        let a = find_char_pos(&line, "abcd").expect("mixed cell text painted") as u16;
+        assert_eq!(buf[(a, 2)].bg, tint_bg);
+        assert_eq!(buf[(a + 1, 2)].bg, tint_bg);
+        assert_eq!(buf[(a + 2, 2)].bg, body_bg);
+        assert_eq!(buf[(a + 4, 2)].bg, body_bg, "padding past the text stays");
+    }
+
     /// `theme.row_alt_bg`'s tint is faint enough that a terminal
     /// quantised to [`crate::backend::ColorDepth::Ansi16`] rounds it
     /// back to the same ANSI colour as the plain background, so the
@@ -1685,6 +2006,7 @@ mod tests {
             columns: titles
                 .iter()
                 .map(|t| Column {
+                    detail: None,
                     title: (*t).into(),
                     width: ColumnWidth::FixedCells(12.0),
                     align: ColumnAlign::Left,
@@ -1715,6 +2037,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -1835,6 +2158,7 @@ mod tests {
             columns: titles
                 .iter()
                 .map(|t| Column {
+                    detail: None,
                     title: (*t).into(),
                     width: ColumnWidth::FixedCells(30.0),
                     align: ColumnAlign::Left,
@@ -1865,6 +2189,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -2263,16 +2588,19 @@ mod tests {
             id: WidgetId::new("fm"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".into(),
                     width: widths[0],
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Size".into(),
                     width: widths[1],
                     align: ColumnAlign::Right,
                 },
                 Column {
+                    detail: None,
                     title: "Modified".into(),
                     width: widths[2],
                     align: ColumnAlign::Left,
@@ -2302,6 +2630,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -2457,6 +2786,7 @@ mod multi_select_driver_tests {
             selected_indices: Vec::new(),
             id: WidgetId::new("dt"),
             columns: vec![Column {
+                detail: None,
                 title: "Name".to_string(),
                 width: Default::default(),
                 align: Default::default(),
@@ -2478,6 +2808,7 @@ mod multi_select_driver_tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 

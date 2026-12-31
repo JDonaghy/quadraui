@@ -12,11 +12,14 @@
 use ratatui::layout::Rect;
 
 use crate::cell_surface::{solid_style, CellStyle, CellSurface};
-use crate::primitives::tree::{TreeRowEditState, TreeRowMeasure, TreeView, TreeViewLayout};
+use crate::primitives::tree::{
+    row_actions_for, RowAction, TreeRow, TreeRowActions, TreeRowEditState, TreeRowMeasure,
+    TreeView, TreeViewLayout,
+};
 use crate::style::Style;
 use crate::theme::Theme;
 use crate::tui::{draw_styled_text, styled_text_continuation_at};
-use crate::types::{Color, Decoration, Icon, TreeStyle};
+use crate::types::{Badge, Color, Decoration, Icon, TreeStyle};
 
 /// The chevron glyph a row at `indent` paints and the column just past it
 /// (unclipped). Shared by [`paint_tree_cell`] and the hit-test in
@@ -36,6 +39,50 @@ fn chevron_glyph_end(style: &TreeStyle, indent: u16, expanded: bool) -> (&str, u
     ) as usize;
     let end = start + glyph.chars().count();
     (glyph, end)
+}
+
+/// Row-local column layout for a row's [`RowAction`]s, shared by the
+/// hit regions [`tui_row_action_regions`] reports and the truncation/paint
+/// logic in [`paint_tree_rows_with_scroll_px`] — a click always lands on
+/// exactly the cells that get painted.
+///
+/// Actions sit immediately left of `badge` (each separated from its
+/// neighbour, and from the badge, by a 1-cell gap); their width is
+/// always reserved, whether or not [`RowAction::visibility`] currently
+/// paints the glyph — see [`row_action_visible`]. Returns `(text_limit,
+/// action_cols)`: `text_limit` is the row-local column the label must
+/// not extend past; `action_cols` has one `(start, end)` cell range per
+/// `actions` entry, in the same order, `(0, 0)` for a zero-width
+/// (empty-fallback) action.
+fn tree_row_action_layout(
+    row_w: usize,
+    badge: Option<&Badge>,
+    actions: &[RowAction],
+) -> (usize, Vec<(usize, usize)>) {
+    let badge_w = badge
+        .map(|b| crate::text_util::display_width(&b.text))
+        .unwrap_or(0);
+    let mut cursor = row_w.saturating_sub(badge_w + usize::from(badge_w > 0));
+    let mut cols = vec![(0usize, 0usize); actions.len()];
+    for (i, action) in actions.iter().enumerate().rev() {
+        let w = crate::text_util::display_width(&action.icon.fallback);
+        let start = cursor.saturating_sub(w);
+        cols[i] = (start, cursor);
+        cursor = start.saturating_sub(usize::from(w > 0));
+    }
+    (cursor, cols)
+}
+
+/// Whether `action` paints its glyph on a row that is (`row_hovered`)
+/// hovered by the mouse or (`row_selected`) the keyboard's selected row
+/// — [`crate::primitives::tree::RowActionVisibility::Always`] ignores
+/// both and always paints.
+fn row_action_visible(action: &RowAction, row_hovered: bool, row_selected: bool) -> bool {
+    use crate::primitives::tree::RowActionVisibility;
+    match action.visibility {
+        RowActionVisibility::Always => true,
+        RowActionVisibility::OnHover => row_hovered || row_selected,
+    }
 }
 
 /// Paint a tree cell — indent + chevron + icon, column 0 of a `TreeView`
@@ -133,6 +180,8 @@ pub(crate) fn paint_tree_rows(
         &Style::default(),
         nerd_fonts_enabled,
         None,
+        None,
+        &[],
     )
 }
 
@@ -147,6 +196,16 @@ pub(crate) fn paint_tree_rows(
 /// never read, so TUI never paints a partial row. `None` (what
 /// [`paint_tree_rows`] passes) resolves to exactly the pre-existing whole-row
 /// behaviour.
+///
+/// `hovered_row` — the row index the mouse is currently over (from
+/// [`crate::PaintEnv::hovered_sub`]), `None` when nothing is hovered —
+/// gates a [`crate::primitives::tree::RowActionVisibility::OnHover`]
+/// action's glyph alongside the row's own keyboard selection; see
+/// [`row_action_visible`].
+///
+/// `row_actions` — the buttons each row carries, by path (empty for a
+/// bare [`TreeView`]); see [`crate::compose::RowActionTree`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_tree_rows_with_scroll_px(
     surface: &mut dyn CellSurface,
     area: Rect,
@@ -155,6 +214,8 @@ pub(crate) fn paint_tree_rows_with_scroll_px(
     style: &Style,
     nerd_fonts_enabled: bool,
     scroll_px: Option<f32>,
+    hovered_row: Option<usize>,
+    row_actions: &[TreeRowActions],
 ) {
     // Floor to a whole cell up front — see
     // `tui_tree_layout_with_scroll_px`'s doc for why.
@@ -243,11 +304,27 @@ pub(crate) fn paint_tree_rows_with_scroll_px(
             let draw_badge = badge_start_col.is_some_and(|start| start > text_start);
             // One blank gap column before the badge, never below `text_start`
             // (a zero-width label is valid when the badge leaves no room).
-            let max_text_col = badge_start_col
+            let mut max_text_col = badge_start_col
                 .filter(|_| draw_badge)
                 .map_or(row_w as usize, |start| {
                     start.saturating_sub(1).max(text_start)
                 });
+
+            // The row's action columns, reserved at its right edge
+            // immediately left of the badge — always reserved, whether or
+            // not any action's glyph actually paints this frame (see
+            // `row_action_visible`), so the label never reflows between a
+            // hovered and unhovered frame.
+            let actions = row_actions_for(row_actions, &row.path);
+            let action_cols = if actions.is_empty() {
+                Vec::new()
+            } else {
+                let (action_text_limit, cols) =
+                    tree_row_action_layout(row_w as usize, row.badge.as_ref(), actions);
+                max_text_col = max_text_col.min(action_text_limit.max(text_start));
+                cols
+            };
+            let right_edge_reserved = draw_badge || !action_cols.is_empty();
 
             // `style.text_transform` applied per-span, before the label
             // ever reaches `draw_styled_text` — the same already-resolved
@@ -268,7 +345,7 @@ pub(crate) fn paint_tree_rows_with_scroll_px(
                 dim_fg,
             );
 
-            let label_truncated = draw_badge
+            let label_truncated = right_edge_reserved
                 && max_text_col > text_start
                 && text_start + row_text.visible_width() > max_text_col;
             if label_truncated {
@@ -327,6 +404,28 @@ pub(crate) fn paint_tree_rows_with_scroll_px(
                         surface.put_char(row_x + bx as u16, y, ch, solid_style(badge_fg, badge_bg));
                     }
                     bx += w;
+                }
+            }
+
+            // Actions' reserved columns computed above paint a glyph only
+            // when `row_action_visible` says so — hidden ones leave the
+            // cell's already-painted row background untouched, so the
+            // label stays truncated the same whether or not the icon
+            // shows this frame.
+            let row_hovered = hovered_row == Some(visible_row.row_idx);
+            for (action, &(start, end)) in actions.iter().zip(action_cols.iter()) {
+                if end <= start || !row_action_visible(action, row_hovered, path_selected) {
+                    continue;
+                }
+                let icon_fg = action.icon.color.unwrap_or(default_fg);
+                for (ax, ch) in (start..).zip(
+                    action
+                        .icon
+                        .resolve(nerd_fonts_enabled)
+                        .chars()
+                        .take(end - start),
+                ) {
+                    surface.put_char(row_x + ax as u16, y, ch, solid_style(icon_fg, bg));
                 }
             }
         }
@@ -455,6 +554,49 @@ pub fn tui_tree_layout_with_scroll_px(
             chevron_end_x,
         }
     })
+}
+
+/// The cells each visible row's [`RowAction`] buttons occupy, as
+/// `(tree-local rect, row path, action id)` — the same
+/// [`tree_row_action_layout`] columns [`paint_tree_rows_with_scroll_px`]
+/// paints them in. `rows` are the rows `layout` indexes (its
+/// `visible_rows[..].row_idx`); a zero-width action has no region.
+pub(crate) fn tui_row_action_regions(
+    rows: &[TreeRow],
+    layout: &TreeViewLayout,
+    row_actions: &[TreeRowActions],
+) -> Vec<(crate::event::Rect, crate::types::TreePath, String)> {
+    let mut out = Vec::new();
+    if row_actions.is_empty() {
+        return out;
+    }
+    for visible in &layout.visible_rows {
+        let Some(row) = rows.get(visible.row_idx) else {
+            continue;
+        };
+        let actions = row_actions_for(row_actions, &row.path);
+        if actions.is_empty() || row.edit.is_some() {
+            continue;
+        }
+        let row_w = visible.bounds.width.round() as usize;
+        let (_, cols) = tree_row_action_layout(row_w, row.badge.as_ref(), actions);
+        for (action, (start, end)) in actions.iter().zip(cols) {
+            if end <= start {
+                continue;
+            }
+            out.push((
+                crate::event::Rect::new(
+                    visible.bounds.x + start as f32,
+                    visible.bounds.y,
+                    (end - start) as f32,
+                    visible.bounds.height,
+                ),
+                row.path.clone(),
+                action.id.clone(),
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1033,6 +1175,8 @@ mod tests {
             &Style::default(),
             false,
             Some(10.7),
+            None,
+            &[],
         );
         let painted_y = find_row_with(&buf, "item-10")
             .expect("scroll_px=10.7 should quantise to row 10 at the top");
@@ -1496,7 +1640,17 @@ mod tests {
 
         let paint = |t: &TreeView, area: Rect, nerd: bool, scroll: Option<f32>, w, h| {
             oracle::paint(w, h, |s| {
-                paint_tree_rows_with_scroll_px(s, area, t, &theme, &Style::default(), nerd, scroll);
+                paint_tree_rows_with_scroll_px(
+                    s,
+                    area,
+                    t,
+                    &theme,
+                    &Style::default(),
+                    nerd,
+                    scroll,
+                    None,
+                    &[],
+                );
             })
         };
         oracle::assert_golden(

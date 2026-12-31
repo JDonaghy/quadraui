@@ -1,61 +1,42 @@
 //! `CodeEditor`/`Document`: one shared implementation of the persistent
-//! `quadraui::app::EditorWidget` session (the real vim/VS Code keymap
-//! engine, undo, and the built-in `:`/`/`/`?` command line — see that
-//! type's own module doc) every native binding exposes as a standalone
-//! class — `quadraui-py`'s `CodeEditorHandle` and `quadraui-node`'s
-//! `CodeEditorHandle` are both thin wrappers over [`CodeEditorHandle`]
-//! here, decoding their own host language's event shape into the
-//! `serde_json::Value` this module already speaks and re-encoding this
-//! module's [`HandleEventResult`] back out.
+//! `quadraui::app::EditorWidget` session (vim/VS Code keymaps, undo, the
+//! `:`/`/`/`?` command line) that `quadraui-py`'s and `quadraui-node`'s
+//! `CodeEditorHandle` both wrap, translating their host's event shape to
+//! and from the `serde_json::Value`s this module speaks.
 //!
-//! Unlike every other type this crate wires up, [`CodeEditorHandle`] has
-//! no dependency on this crate's own `BindingHost`/`InteractionEngine`
-//! machinery: a `Document`'s real state is this widget, not anything on
-//! the headless render pipeline. A binding's `CodeEditor()` builder
-//! renders [`CodeEditorHandle::descriptor_json`]'s result as the same
-//! `"editor"` wire leaf its own `Editor()` builder already builds by hand
-//! (same `quadraui::primitives::editor::Editor` fields, serialized
-//! straight off that real struct instead of hand-assembled) — painting is
-//! unchanged from that builder's own native leaf; only where the
-//! descriptor's data comes from differs. Keyboard input reaches
-//! [`CodeEditorHandle::handle_event`] the same way a binding's own
-//! `Editor()` doc prescribes for a "typed-in buffer": as the plain
-//! top-level `KeyPressed`/`CharTyped` event an app's own event handler
-//! already receives for a focused, unclaimed key.
+//! [`CodeEditorHandle`] does not use this crate's `BindingHost`/
+//! `InteractionEngine`: its state is the widget itself. A binding renders
+//! [`CodeEditorHandle::descriptor_json`] as the ordinary `"editor"` wire
+//! leaf, and feeds [`CodeEditorHandle::handle_event`] the top-level
+//! `KeyPressed`/`CharTyped` events a focused editor receives, plus the
+//! [`quadraui::event::UiEvent::Editor`] pointer/wheel events the engine's
+//! native-leaf routing resolves (via [`EditorWidget::translate_input`]).
+//! Their target id is not checked — the widget carries the internal
+//! [`CODE_EDITOR_HANDLE_ID`] — so a caller filters by id first.
 //!
-//! **Pointer/scroll input is deliberately out of scope here.**
-//! `EditorInput`'s `Place`/`SelectWord`/`Scroll` variants have no public
-//! constructor outside `quadraui::app::editor`'s own private dispatch
-//! (only `EditorInput::key` is public) — a mouse-driven `CodeEditor` needs
-//! a follow-up issue adding one.
-//!
-//! **The change event is lean by default.** [`CodeEditorHandle::handle_event`]
-//! never calls [`EditorWidget::text`] (a full-document `String` copy) to
-//! learn whether anything changed: [`quadraui_editor::Document::revision`]
-//! answers that in O(1), bumped on every successful edit *and* on every
-//! undo/redo (which restore a whole snapshot rather than replaying
-//! edits, so [`quadraui_editor::Document::take_pending_edits`] alone
-//! can't see them). [`HandleEventResult::edits`] carries the edits a key
-//! actually made (empty for an undo/redo, which has no single-edit
-//! diff to report); [`HandleEventResult::version`] is the document's new
-//! revision. A caller that needs the whole text back — the old payload
-//! every binding sent on every key — passes `include_text: true`, or
-//! calls [`CodeEditorHandle::text`] on request; the default keeps a
-//! 100k-line document's full text off the wire on every keystroke.
+//! **The change event is lean by default.** Whether anything changed is
+//! read from [`quadraui_editor::Document::revision`] (O(1), bumped by edits
+//! and by undo/redo), never from a full [`EditorWidget::text`] copy.
+//! [`HandleEventResult::edits`] carries a key's edits (empty for undo/redo,
+//! which restore a snapshot) and [`HandleEventResult::version`] the new
+//! revision; the whole text comes back only with `include_text: true` or
+//! from [`CodeEditorHandle::text`].
 
-#[cfg(feature = "syntax")]
-use std::cell::RefMut;
+use std::cell::{Ref, RefMut};
 use std::fmt;
 
 #[cfg(feature = "syntax")]
 use quadraui::app::quadraui_editor::Document;
-use quadraui::app::quadraui_editor::{DocumentId, Keymap, UndoKind, VimKeymap, VsCodeKeymap};
-use quadraui::app::{EditorInput, EditorWidget};
-use quadraui::event::{Key, Rect, UiEvent};
-use quadraui::types::Modifiers;
+use quadraui::app::quadraui_editor::{
+    view::FoldRegion, DecorationId, Diagnostic, DiagnosticSeverity, DocumentId, Keymap, UndoKind,
+    View, VimKeymap, VsCodeKeymap,
+};
+use quadraui::app::{EditorInput, EditorWidget, PromptKind};
+use quadraui::event::{Rect, UiEvent};
+use quadraui::types::WidgetId;
 #[cfg(feature = "syntax")]
 use quadraui_syntax::{Syntax, SyntaxLanguage};
-use quadraui_text::{Edit, Effect, Pos};
+use quadraui_text::{Edit, Effect, Pos, Range};
 use serde::Serialize;
 
 /// The fixed internal `quadraui::types::WidgetId` every [`CodeEditorHandle`]
@@ -79,6 +60,9 @@ pub enum CodeEditorError {
     /// grammar compiled in for. `known` is every language id this build
     /// does have, for an error message that says what *is* available.
     UnknownLanguage { got: String, known: Vec<String> },
+    /// `set_diagnostic`'s `severity` named something other than
+    /// `"error"`/`"warning"`/`"information"`/`"hint"`.
+    InvalidDiagnosticSeverity(String),
 }
 
 impl fmt::Display for CodeEditorError {
@@ -95,6 +79,9 @@ impl fmt::Display for CodeEditorError {
                 "unknown language {got:?} -- this build has: {}",
                 known.join(", ")
             ),
+            CodeEditorError::InvalidDiagnosticSeverity(got) => {
+                write!(f, "unknown severity {got:?}")
+            }
         }
     }
 }
@@ -156,6 +143,18 @@ fn document_mut(widget: &mut EditorWidget) -> Option<RefMut<'_, Document>> {
     RefMut::filter_map(widget.session_mut(), |s| s.document_mut(doc_id)).ok()
 }
 
+/// `widget`'s own [`View`], read-only.
+fn view_ref(widget: &EditorWidget) -> Option<Ref<'_, View>> {
+    let view_id = widget.view_id();
+    Ref::filter_map(widget.session(), |s| s.view(view_id)).ok()
+}
+
+/// The mutable counterpart of [`view_ref`].
+fn view_mut(widget: &mut EditorWidget) -> Option<RefMut<'_, View>> {
+    let view_id = widget.view_id();
+    RefMut::filter_map(widget.session_mut(), |s| s.view_mut(view_id)).ok()
+}
+
 /// The LSP-style language id (`"rust"`, `"sql"`, …) of whatever
 /// [`Syntax`] `widget`'s document currently has attached, or `None` if it
 /// has none.
@@ -169,17 +168,26 @@ fn language_id_of(widget: &EditorWidget) -> Option<String> {
         .map(|syntax| syntax.language_id().to_string())
 }
 
-/// `key`/`mods` for the `Key` input [`CodeEditorHandle::handle_event`]
-/// feeds `EditorWidget::update` — `None` for any `event` that isn't a
-/// `KeyPressed`/`CharTyped` `UiEvent` (a pointer/scroll/focus/etc. event
-/// `handle_event` has nothing to do with; see this module's own doc).
-fn key_input_for(event: &serde_json::Value) -> Option<(Key, Modifiers)> {
-    let ui: UiEvent = serde_json::from_value(event.clone()).ok()?;
-    match ui {
-        UiEvent::KeyPressed { key, modifiers, .. } => Some((key, modifiers)),
-        UiEvent::CharTyped(c) => Some((Key::Char(c), Modifiers::default())),
-        _ => None,
+/// The [`EditorInput`] [`CodeEditorHandle::handle_event`] feeds
+/// `widget.update` for `event` (a `KeyPressed`/`CharTyped` or a resolved
+/// `UiEvent::Editor`), or `None` for one it has nothing to do with. A
+/// `UiEvent::Editor` is re-addressed to [`CODE_EDITOR_HANDLE_ID`] (see this
+/// module's doc), and the sibling top-level `"hit"` key the pointer routing
+/// adds to a drag-continuation event is stripped, since `UiEvent`'s
+/// `Deserialize` rejects it.
+fn input_for(widget: &EditorWidget, event: &serde_json::Value) -> Option<EditorInput> {
+    let mut event = event.clone();
+    if let serde_json::Value::Object(fields) = &mut event {
+        fields.remove("hit");
     }
+    let ui: UiEvent = serde_json::from_value(event).ok()?;
+    let ui = match ui {
+        UiEvent::Editor(_, editor_event) => {
+            UiEvent::Editor(WidgetId::new(CODE_EDITOR_HANDLE_ID), editor_event)
+        }
+        other => other,
+    };
+    widget.translate_input(&ui)
 }
 
 /// `{"anchor": {"line", "col"}, "head": {"line", "col"}}` for the
@@ -210,6 +218,14 @@ impl From<Pos> for PosWire {
             line: pos.line,
             col: pos.col,
         }
+    }
+}
+
+/// `{"start", "end"}` for a fold region, or `Value::Null`.
+fn fold_region_json(region: Option<&FoldRegion>) -> serde_json::Value {
+    match region {
+        Some(r) => serde_json::json!({ "start": r.start, "end": r.end }),
+        None => serde_json::Value::Null,
     }
 }
 
@@ -270,24 +286,18 @@ pub struct HandleEventResult {
     /// `false` — see [`HandleEventResult::not_consumed`].
     pub consumed: bool,
     /// The document's [`Document::revision`] after this call — unchanged
-    /// from before the call when `!text_changed`.
+    /// when `!text_changed`, except that a read-only refusal (applied,
+    /// then undone) bumps it.
     pub version: u64,
     /// The edits this call actually made to the buffer, in order. Empty
     /// for a key that changed nothing, *and* for an undo/redo (which
     /// restores a whole snapshot rather than replaying edits) even
     /// though `text_changed` is `true` for one — see [`version`](Self::version).
     pub edits: Vec<EditWire>,
-    /// Whether `edits` is the complete, in-order record of every edit
-    /// this call's key made — `false` means one key produced more edits
-    /// than the session's internal buffer keeps (a huge multi-cursor
-    /// operation, a `:%s/…/…/g` across a very large document), the
-    /// oldest of which were dropped before this call could report them.
-    /// A caller applying `edits` incrementally to its own mirror of the
-    /// document must treat `false` the same way it already treats an
-    /// undo/redo's always-empty `edits`: the mirror is now wrong, so
-    /// re-fetch the whole document with [`CodeEditorHandle::text`] (or
-    /// pass `include_text: true` next time) instead of trusting `edits`
-    /// alone.
+    /// Whether `edits` records every edit this call made — `false` when
+    /// one key overflowed the session's edit buffer (a huge multi-cursor
+    /// edit or `:%s`), so a caller mirroring the document must re-fetch
+    /// [`CodeEditorHandle::text`], as after an undo/redo.
     pub edits_complete: bool,
     pub text_changed: bool,
     /// The document's whole text after this call — only present when the
@@ -368,6 +378,42 @@ impl CodeEditorHandle {
         Ok(Self { widget })
     }
 
+    /// A second handle on this document (`EditorWidget::from_shared_session`):
+    /// its own cursor, selections, scroll, folds and mode over one shared
+    /// buffer, undo history, registers and clipboard; writable, with a fresh
+    /// same-named keymap and this gutter. Read-only, wrap, indent guides
+    /// and decorations are per handle; highlighting is per document.
+    pub fn share_document(&self) -> Result<Self, CodeEditorError> {
+        let keymap = resolve_keymap(self.widget.keymap_name())?;
+        let session = self.widget.shared_session();
+        let view = doc_id_of(&self.widget).map_or(self.widget.view_id(), |doc| {
+            session.borrow_mut().new_view(doc, keymap)
+        });
+        let widget = EditorWidget::from_shared_session(CODE_EDITOR_HANDLE_ID, session, view)
+            .with_line_numbers(self.widget.line_numbers());
+        Ok(Self { widget })
+    }
+
+    /// Whether `self` and `other` edit the same document (one is a
+    /// [`Self::share_document`] of the other, transitively).
+    pub fn shares_document_with(&self, other: &CodeEditorHandle) -> bool {
+        let (a, b) = (self.widget.shared_session(), other.widget.shared_session());
+        std::rc::Rc::ptr_eq(&a, &b) && doc_id_of(&self.widget) == doc_id_of(&other.widget)
+    }
+
+    /// Whether this handle refuses edits — see [`Self::set_read_only`].
+    pub fn read_only(&self) -> bool {
+        self.widget.read_only()
+    }
+
+    /// Per-handle read-only mode (`EditorWidget::set_read_only`): keys, `:`,
+    /// cut, paste, undo and redo leave the text unchanged and say so in the
+    /// message; navigation, search and copy still work, and
+    /// [`Self::set_text`] still loads content.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.widget.set_read_only(read_only);
+    }
+
     /// Which undo backend this session's document uses: `"linear"` or
     /// `"tree"` — see [`Self::new`]'s own `undo` doc.
     pub fn undo_kind(&self) -> Option<&'static str> {
@@ -391,19 +437,12 @@ impl CodeEditorHandle {
 
     /// Attaches tree-sitter highlighting for `language` (an LSP-style id
     /// like `"rust"`, or a markdown fence name like `"py"`/`"js"`) to the
-    /// document, replacing whatever was attached before — the same
-    /// `quadraui_editor::Document::attach_syntax` sync
-    /// `EditorWidget::with_language` uses, so edits, undo/redo and
-    /// `set_text` keep the highlighting correct afterwards. `None`
-    /// detaches highlighting entirely, painting plain text again — for a
-    /// host switching to a file with no known language. A no-op when the
-    /// document already has a [`Syntax`] for the same resolved
-    /// [`SyntaxLanguage`] (comparing resolved languages, not raw names,
-    /// so an alias like `"py"` matches a document already attached via
-    /// its canonical id `"python"`) — a declarative caller that
-    /// re-resolves `language=` every render never rebuilds the
-    /// highlighter or reparses from scratch. `Err` names every language
-    /// this build has a grammar compiled in for.
+    /// document via `Document::attach_syntax` (as
+    /// `EditorWidget::with_language` does), so edits and undo keep it
+    /// correct; `None` detaches it. A no-op when the same resolved
+    /// [`SyntaxLanguage`] is already attached (so `"py"` matches
+    /// `"python"`), so re-sending `language=` every render never reparses.
+    /// `Err` names every language this build has a grammar for.
     ///
     /// Without this crate's `syntax` feature (the `wasm32` build, where the
     /// tree-sitter C grammars don't compile) this accepts any name and
@@ -487,6 +526,45 @@ impl CodeEditorHandle {
         self.widget.keymap_name().to_string()
     }
 
+    /// Which prompt is open right now, if any — `"command"` for the built-in
+    /// `:` line, `"search_forward"`/`"search_backward"` for `/`/`?` — or
+    /// `None` when none is open. See `EditorWidget::prompt_kind`.
+    pub fn prompt_kind(&self) -> Option<&'static str> {
+        self.widget.prompt_kind().map(|kind| match kind {
+            PromptKind::Command => "command",
+            PromptKind::SearchForward => "search_forward",
+            PromptKind::SearchBackward => "search_backward",
+        })
+    }
+
+    /// The text typed into the open prompt so far, without its leading
+    /// `:`/`/`/`?` glyph — `None` when no prompt is open. See
+    /// `EditorWidget::prompt_input`.
+    pub fn prompt_input(&self) -> Option<String> {
+        self.widget.prompt_input()
+    }
+
+    /// The open prompt's own cursor, as a byte offset into
+    /// [`Self::prompt_input`] — `None` when no prompt is open. See
+    /// `EditorWidget::prompt_cursor`.
+    pub fn prompt_cursor(&self) -> Option<usize> {
+        self.widget.prompt_cursor()
+    }
+
+    /// Opens the built-in search prompt without a key to synthesize —
+    /// `forward` for `/`, `false` for `?` — for a host's own Find/Find
+    /// Previous menu item or toolbar button. See `EditorWidget::open_search`.
+    pub fn open_search(&mut self, forward: bool) {
+        self.widget.open_search(forward);
+    }
+
+    /// Closes whichever prompt is open without acting on it, the same as
+    /// the user pressing Escape while typing one — for a host's own Cancel
+    /// affordance with no key to synthesize. See `EditorWidget::cancel_prompt`.
+    pub fn cancel_prompt(&mut self) {
+        self.widget.cancel_prompt();
+    }
+
     /// Swaps the active keymap, keeping selections — `"vim"` or
     /// `"vscode"`. A no-op (`EditorWidget::set_keymap` is called
     /// regardless) when `keymap` already names the active one.
@@ -502,6 +580,147 @@ impl CodeEditorHandle {
     /// sharpens it once the host knows its own layout.
     pub fn set_viewport_size(&mut self, rows: usize, cols: usize) {
         self.widget.set_viewport_size(rows, cols);
+    }
+
+    /// Whether the view wraps long lines — see `View::wrap`.
+    pub fn wrap(&self) -> bool {
+        view_ref(&self.widget).is_some_and(|view| view.wrap())
+    }
+
+    /// Turns line wrap on/off, effective on the next [`Self::descriptor_json`].
+    pub fn set_wrap(&mut self, wrap: bool) {
+        if let Some(mut view) = view_mut(&mut self.widget) {
+            view.set_wrap(wrap);
+        }
+    }
+
+    /// Records `start..=end` as a fold region — see `View::define_fold`.
+    pub fn define_fold(&mut self, start: usize, end: usize) {
+        if let Some(mut view) = view_mut(&mut self.widget) {
+            view.define_fold(start, end);
+        }
+    }
+
+    /// Closes the fold `start..=end` — see `View::close_fold`.
+    pub fn close_fold(&mut self, start: usize, end: usize) {
+        if let Some(mut view) = view_mut(&mut self.widget) {
+            view.close_fold(start, end);
+        }
+    }
+
+    /// Opens the fold whose header is `start` — see `View::open_fold`.
+    pub fn open_fold(&mut self, start: usize) {
+        if let Some(mut view) = view_mut(&mut self.widget) {
+            view.open_fold(start);
+        }
+    }
+
+    /// Opens every fold — see `View::open_all_folds`.
+    pub fn open_all_folds(&mut self) {
+        if let Some(mut view) = view_mut(&mut self.widget) {
+            view.open_all_folds();
+        }
+    }
+
+    /// `{"start", "end"}` for the closed fold at `line`, or `Value::Null`.
+    pub fn fold_at(&self, line: usize) -> serde_json::Value {
+        fold_region_json(
+            view_ref(&self.widget)
+                .as_deref()
+                .and_then(|v| v.fold_at(line)),
+        )
+    }
+
+    /// Toggles the fold at `line` like vim's `za` — see `Editor::toggle_fold`.
+    pub fn toggle_fold(&mut self, line: usize) -> bool {
+        let view_id = self.widget.view_id();
+        self.widget.session_mut().toggle_fold(view_id, line)
+    }
+
+    /// See `EditorWidget::indent_width`.
+    pub fn indent_width(&self) -> usize {
+        self.widget.indent_width()
+    }
+
+    /// See `EditorWidget::set_indent_width`.
+    pub fn set_indent_width(&mut self, indent_width: usize) {
+        self.widget.set_indent_width(indent_width);
+    }
+
+    /// Adds a `severity` (`"error"`/`"warning"`/`"information"`/`"hint"`)
+    /// diagnostic over `start..end` to `Decorations::diagnostics`; returns its id.
+    pub fn set_diagnostic(
+        &mut self,
+        (start, end): ((usize, usize), (usize, usize)),
+        severity: &str,
+        message: String,
+    ) -> Result<u64, CodeEditorError> {
+        let severity = DiagnosticSeverity::from_name(severity)
+            .ok_or_else(|| CodeEditorError::InvalidDiagnosticSeverity(severity.to_string()))?;
+        let diags = &mut self.widget.decorations_mut().diagnostics;
+        Ok(diags
+            .insert(
+                Range::new(Pos::new(start.0, start.1), Pos::new(end.0, end.1)),
+                Diagnostic { severity, message },
+            )
+            .into_raw())
+    }
+
+    /// Removes diagnostic `id`; `false` if it was already gone.
+    pub fn remove_diagnostic(&mut self, id: u64) -> bool {
+        let diags = &mut self.widget.decorations_mut().diagnostics;
+        diags.remove(DecorationId::from_raw(id)).is_some()
+    }
+
+    /// Drops every diagnostic.
+    pub fn clear_diagnostics(&mut self) {
+        self.widget.decorations_mut().diagnostics.clear();
+    }
+
+    /// `[{id, start, end, severity, message}]`, in no particular order.
+    pub fn diagnostics(&self) -> serde_json::Value {
+        let diags = self.widget.decorations().diagnostics.iter();
+        let wire = |(id, r, d): (DecorationId, &Range, &Diagnostic)| {
+            let (start, end) = (PosWire::from(r.start), PosWire::from(r.end));
+            let (severity, message) = (d.severity.name(), &d.message);
+            serde_json::json!({"id": id.into_raw(), "start": start, "end": end, "severity": severity, "message": message})
+        };
+        diags.map(wire).collect()
+    }
+
+    /// See `EditorWidget::set_annotation`.
+    pub fn set_annotation(&mut self, line: usize, text: String) -> u64 {
+        self.widget.set_annotation(line, text).into_raw()
+    }
+
+    /// Removes annotation `id`; `false` if it was already gone.
+    pub fn remove_annotation(&mut self, id: u64) -> bool {
+        let blame = &mut self.widget.decorations_mut().blame;
+        blame.remove(DecorationId::from_raw(id)).is_some()
+    }
+
+    /// Drops every annotation.
+    pub fn clear_annotations(&mut self) {
+        self.widget.decorations_mut().blame.clear();
+    }
+
+    /// `[{id, line, text}]`, in no particular order.
+    pub fn annotations(&self) -> serde_json::Value {
+        let blame = self.widget.decorations().blame.iter();
+        let wire = |(id, r, t): (DecorationId, &Range, &String)| serde_json::json!({"id": id.into_raw(), "line": r.start.line, "text": t});
+        blame.map(wire).collect()
+    }
+
+    /// `{open, close}` buffer positions, or `null` — see `EditorWidget::bracket_match`.
+    pub fn bracket_match(&self) -> serde_json::Value {
+        let pair = self
+            .widget
+            .bracket_match()
+            .map(|(o, c)| (PosWire::from(o), PosWire::from(c)));
+        pair.map_or(
+            serde_json::Value::Null,
+            |(open, close)| serde_json::json!({ "open": open, "close": close }),
+        )
     }
 
     /// Undoes one step of the document's history, independent of the
@@ -562,7 +781,7 @@ impl CodeEditorHandle {
         let revision_before = self.revision();
         self.widget.update(EditorInput::paste(text));
         self.discard_last_edits();
-        self.revision() != revision_before
+        !self.widget.read_only() && self.revision() != revision_before
     }
 
     /// Drops the edits a direct (non-key) mutation left in the session's
@@ -593,58 +812,44 @@ impl CodeEditorHandle {
             .unwrap_or(0)
     }
 
-    /// Every [`Edit`] the session's view actually applied to the buffer
-    /// since the last drain. Empty for a key that changed nothing, and
-    /// for an undo/redo (see [`Self::revision`]'s own doc and this
-    /// module's doc for why).
-    ///
-    /// Reads `self.widget.session_mut().take_last_edits()` rather than
-    /// `Document::take_pending_edits` directly: the session's own
-    /// `Editor::finish_edit` already drains a document's pending-edits
-    /// queue once per key (to re-map every other view open on it), so by
-    /// the time [`EditorWidget::update`] returns, that queue is always
-    /// empty — `Editor::last_edits` is the copy `finish_edit` keeps for a
-    /// host (this one) with no view of its own to resync.
+    /// Every [`Edit`] applied since the last drain (empty for undo/redo).
+    /// Read from the widget, not `Document::take_pending_edits`: the
+    /// session already drains that queue once per key in `finish_edit`.
     fn take_last_edits(&mut self) -> Vec<Edit> {
-        self.widget.session_mut().take_last_edits()
+        self.widget.take_last_edits()
     }
 
     /// Whether [`Self::take_last_edits`] is about to come back (or just
     /// came back) short — see [`HandleEventResult::edits_complete`].
     fn take_last_edits_overflowed(&mut self) -> bool {
-        self.widget.session_mut().take_last_edits_overflowed()
+        self.widget.take_last_edits_overflowed()
     }
 
     /// Feeds one app-level `UiEvent` (as a binding's own event handler,
     /// or a test harness, already shapes it — a JSON value mirroring
     /// `UiEvent`'s own tagged representation) into the session — a
     /// no-op reporting `consumed: false` for anything other than a
-    /// `KeyPressed`/`CharTyped`.
+    /// `KeyPressed`/`CharTyped` or a resolved `UiEvent::Editor` pointer
+    /// or wheel gesture (see this module's doc).
     ///
-    /// `include_text`, when `true`, fetches [`Self::text`] into the
-    /// result's `text` field — the whole-document payload every binding
-    /// sent on every key before this module existed. `false` (the
-    /// default a binding should use once nothing still depends on the
-    /// old payload) never calls [`Self::text`] at all: a 100k-line
-    /// document's full content never marshals across the language
-    /// boundary just because the user typed one character. Either way,
+    /// `include_text: true` also fills the result's `text` with the whole
+    /// document; `false` never copies it, so one typed character never
+    /// marshals a 100k-line document across the language boundary.
     /// [`HandleEventResult::edits`]/[`HandleEventResult::version`] are
-    /// always populated, letting a caller apply just the edits (or, for
-    /// the rare undo/redo whose `edits` comes back empty, fetch
-    /// [`Self::text`] itself on demand) instead.
+    /// always populated either way.
     pub fn handle_event(
         &mut self,
         event: &serde_json::Value,
         include_text: bool,
     ) -> HandleEventResult {
-        let Some((key, mods)) = key_input_for(event) else {
+        let Some(input) = input_for(&self.widget, event) else {
             return HandleEventResult::not_consumed();
         };
         let revision_before = self.revision();
         let mode_before = self.widget.mode_label().to_string();
         let selection_before = selection_json(&self.widget);
 
-        let effects = self.widget.update(EditorInput::key(key, mods));
+        let effects = self.widget.update(input);
         let host_commands = self.widget.take_host_commands();
         let edits = self.take_last_edits();
         let edits_complete = !self.take_last_edits_overflowed();
@@ -662,7 +867,7 @@ impl CodeEditorHandle {
             .collect();
 
         let version = self.revision();
-        let text_changed = version != revision_before;
+        let text_changed = !self.widget.read_only() && version != revision_before;
         let mode_after = self.widget.mode_label().to_string();
         let selection_after = selection_json(&self.widget);
 
@@ -687,6 +892,8 @@ impl CodeEditorHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quadraui::event::Key;
+    use quadraui::types::Modifiers;
 
     fn char_event(c: char) -> serde_json::Value {
         serde_json::to_value(UiEvent::CharTyped(c)).unwrap()
@@ -883,7 +1090,7 @@ mod tests {
         );
     }
 
-    /// A pointer/focus/etc. event `handle_event` has nothing to do with
+    /// A focus/resize/etc. event `handle_event` has nothing to do with
     /// reports `consumed: false` and leaves every other field at its
     /// harmless default.
     #[test]
@@ -894,6 +1101,175 @@ mod tests {
         assert!(!result.consumed);
         assert!(result.text.is_none());
         assert!(result.edits.is_empty());
+    }
+
+    /// A `UiEvent::Editor`'s own literal target id is never compared
+    /// against anything inside `handle_event` — `widget` is built with
+    /// the fixed internal [`CODE_EDITOR_HANDLE_ID`], never the real node
+    /// id a binding's `CodeEditor()` painted it at, so a caller (a
+    /// `Document` with more than one `CodeEditor` on screen) has to
+    /// filter by id itself before calling `handle_event`, exactly like it
+    /// already must for a `KeyPressed`, which carries no target at all —
+    /// see `input_for`'s own doc. A press addressed to some other id
+    /// still places this session's own cursor.
+    #[test]
+    fn editor_events_own_literal_target_id_is_not_checked() {
+        let mut handle = CodeEditorHandle::new("hi", None, None, None, true).expect("valid");
+        let event = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new("some-other-editor"),
+            quadraui::EditorEvent::Pointer {
+                hit: quadraui::EditorHit::BufferPos { line: 0, col: 1 },
+                col: 1,
+                kind: quadraui::interactive::PointerKind::Down(quadraui::event::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        let result = handle.handle_event(&event, true);
+        assert!(result.consumed);
+        assert_eq!(
+            handle.selection(),
+            serde_json::json!({
+                "anchor": {"line": 0, "col": 1},
+                "head": {"line": 0, "col": 1},
+            })
+        );
+    }
+
+    /// A left-button press on the text area places the cursor at the
+    /// buffer position the generic native-leaf pointer routing already
+    /// resolved — the same `UiEvent::Editor(id, EditorEvent::Pointer {
+    /// hit: BufferPos, kind: Down(Left), .. })`
+    /// `press_on_editor_text_dispatches_the_pointer_parity_event`
+    /// (`engine.rs`) already proves the `"editor"` leaf's own routing
+    /// produces for a `CodeEditor`-rendered leaf too.
+    #[test]
+    fn mouse_press_on_text_places_the_cursor() {
+        let mut handle =
+            CodeEditorHandle::new("hello\nworld", Some("vscode"), None, None, true).expect("valid");
+        let event = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new(CODE_EDITOR_HANDLE_ID),
+            quadraui::EditorEvent::Pointer {
+                hit: quadraui::EditorHit::BufferPos { line: 1, col: 3 },
+                col: 3,
+                kind: quadraui::interactive::PointerKind::Down(quadraui::event::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        let result = handle.handle_event(&event, true);
+        assert!(result.consumed);
+        assert_eq!(
+            handle.selection(),
+            serde_json::json!({
+                "anchor": {"line": 1, "col": 3},
+                "head": {"line": 1, "col": 3},
+            })
+        );
+    }
+
+    /// A move while a text drag is already in progress (any `Move`, per
+    /// [`EditorWidget::translate_input`]'s own `Pointer` arm) extends the
+    /// selection from the anchor the initial press left, rather than
+    /// replacing it — the drag leg of press/drag/double-click/wheel
+    /// parity.
+    #[test]
+    fn mouse_drag_extends_the_selection_from_the_press() {
+        let mut handle =
+            CodeEditorHandle::new("hello world", Some("vscode"), None, None, true).expect("valid");
+        let press = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new(CODE_EDITOR_HANDLE_ID),
+            quadraui::EditorEvent::Pointer {
+                hit: quadraui::EditorHit::BufferPos { line: 0, col: 0 },
+                col: 0,
+                kind: quadraui::interactive::PointerKind::Down(quadraui::event::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        handle.handle_event(&press, false);
+
+        let mut drag = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new(CODE_EDITOR_HANDLE_ID),
+            quadraui::EditorEvent::Pointer {
+                hit: quadraui::EditorHit::BufferPos { line: 0, col: 5 },
+                col: 5,
+                kind: quadraui::interactive::PointerKind::Move,
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        // The generic native-leaf pointer routing's own drag-continuation
+        // enrichment: a sibling top-level `"hit"` key alongside the
+        // `Editor` tag, present on a real `MouseMoved`'s resolved
+        // replacement event (unlike the press that started the drag).
+        drag.as_object_mut().unwrap().insert(
+            "hit".to_string(),
+            serde_json::json!({"kind": "widget_body"}),
+        );
+        let result = handle.handle_event(&drag, false);
+        assert!(result.consumed);
+        assert_eq!(
+            handle.selection(),
+            serde_json::json!({
+                "anchor": {"line": 0, "col": 0},
+                "head": {"line": 0, "col": 5},
+            })
+        );
+    }
+
+    /// A double-click on a word selects it whole, the far edge of the
+    /// run becoming the head — the double-click leg of press/drag/
+    /// double-click/wheel parity.
+    #[test]
+    fn double_click_selects_the_word() {
+        let mut handle =
+            CodeEditorHandle::new("hello world", Some("vscode"), None, None, true).expect("valid");
+        let event = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new(CODE_EDITOR_HANDLE_ID),
+            quadraui::EditorEvent::Pointer {
+                hit: quadraui::EditorHit::BufferPos { line: 0, col: 1 },
+                col: 1,
+                kind: quadraui::interactive::PointerKind::DoubleClick(
+                    quadraui::event::MouseButton::Left,
+                ),
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        let result = handle.handle_event(&event, true);
+        assert!(result.consumed);
+        assert_eq!(
+            handle.selection(),
+            serde_json::json!({
+                "anchor": {"line": 0, "col": 0},
+                "head": {"line": 0, "col": 5},
+            })
+        );
+    }
+
+    /// A wheel gesture over the editor scrolls it without moving the
+    /// cursor or selection — the wheel leg of press/drag/double-click/
+    /// wheel parity. Scrolling past the document's own end just clamps,
+    /// so this only asserts the event was consumed and the selection
+    /// stayed put.
+    #[test]
+    fn wheel_scroll_is_consumed_and_leaves_the_selection_untouched() {
+        let mut handle = CodeEditorHandle::new("one\ntwo\nthree", Some("vscode"), None, None, true)
+            .expect("valid");
+        let selection_before = handle.selection();
+        let event = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new(CODE_EDITOR_HANDLE_ID),
+            quadraui::EditorEvent::Wheel {
+                dx: 0.0,
+                dy: -1.0,
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        let result = handle.handle_event(&event, true);
+        assert!(result.consumed);
+        assert_eq!(handle.selection(), selection_before);
     }
 
     /// The Edit-menu methods mutate the document directly, with no key:
@@ -989,6 +1365,423 @@ mod tests {
         assert!(
             !result.edits_complete,
             "more single-char edits piled up than the session's last-edits buffer keeps"
+        );
+    }
+
+    /// `share_document` builds a second handle on the same buffer: an
+    /// edit through either is visible through the other, each keeps its
+    /// own cursor, and each `handle_event` reports its own key's edit.
+    #[test]
+    fn share_document_aliases_one_buffer_with_independent_cursors() {
+        let mut a =
+            CodeEditorHandle::new("hello", Some("vscode"), None, None, false).expect("valid");
+        let mut b = a.share_document().expect("vscode is a known keymap");
+        assert!(a.shares_document_with(&b));
+        assert_eq!(b.keymap_name(), "vscode");
+        assert!(!b.line_numbers(), "inherits the source handle's gutter");
+
+        let typed = a.handle_event(&char_event('X'), false);
+        assert!(typed.text_changed);
+        assert_eq!(b.text(), "Xhello", "b sees a's edit immediately");
+
+        let end = key_event(
+            Key::Named(quadraui::event::NamedKey::End),
+            Modifiers::default(),
+        );
+        a.handle_event(&end, false);
+        assert_eq!(
+            a.selection()["head"],
+            serde_json::json!({"line": 0, "col": 6})
+        );
+        assert_ne!(
+            b.selection()["head"],
+            a.selection()["head"],
+            "moving a's cursor leaves b's own view alone"
+        );
+        let home = key_event(
+            Key::Named(quadraui::event::NamedKey::Home),
+            Modifiers::default(),
+        );
+        b.handle_event(&home, false);
+
+        let typed_b = b.handle_event(&char_event('Y'), false);
+        assert!(typed_b.text_changed);
+        assert_eq!(typed_b.edits.len(), 1);
+        assert_eq!(a.text(), "YXhello");
+
+        let other = CodeEditorHandle::new("YXhello", None, None, None, true).expect("valid");
+        assert!(!a.shares_document_with(&other));
+    }
+
+    /// `set_read_only(true)` refuses keys, paste and undo, leaves
+    /// navigation working, and is per handle: a shared sibling stays
+    /// writable.
+    #[test]
+    fn read_only_refuses_edits_but_keeps_navigation_and_is_per_handle() {
+        let mut a =
+            CodeEditorHandle::new("hello", Some("vscode"), None, None, true).expect("valid");
+        assert!(!a.read_only());
+        a.set_read_only(true);
+        assert!(a.read_only());
+
+        let typed = a.handle_event(&char_event('X'), false);
+        assert!(!typed.text_changed);
+        assert!(typed.edits.is_empty());
+        assert!(typed.message.is_some(), "the refusal is reported");
+        assert!(!a.paste("zz".to_string()));
+        assert_eq!(a.text(), "hello");
+
+        let right = a.handle_event(
+            &key_event(
+                Key::Named(quadraui::event::NamedKey::Right),
+                Modifiers::default(),
+            ),
+            false,
+        );
+        assert!(right.selection_changed, "navigation still works");
+
+        let mut b = a.share_document().expect("valid");
+        assert!(!b.read_only(), "a sibling starts writable");
+        b.handle_event(&char_event('Y'), false);
+        assert_eq!(a.text(), "Yhello");
+
+        a.set_text("loaded");
+        assert_eq!(a.text(), "loaded", "set_text is not a user edit");
+        a.set_read_only(false);
+        a.handle_event(&char_event('!'), false);
+        assert_ne!(a.text(), "loaded");
+    }
+
+    /// `wrap`/`set_wrap` round-trip through the session's view — off by
+    /// default, flips when set.
+    #[test]
+    fn wrap_defaults_off_and_set_wrap_flips_it() {
+        let mut handle = CodeEditorHandle::new("a long line", None, None, None, true)
+            .expect("valid keymap, no language");
+        assert!(!handle.wrap(), "wrap is off by default");
+        handle.set_wrap(true);
+        assert!(handle.wrap());
+        handle.set_wrap(false);
+        assert!(!handle.wrap());
+    }
+
+    /// `close_fold`/`open_fold`/`fold_at` round-trip a fold region, and
+    /// `open_all_folds` clears every closed region at once.
+    #[test]
+    fn fold_lifecycle_round_trips_through_close_open_and_fold_at() {
+        let mut handle = CodeEditorHandle::new("a\nb\nc\nd\ne", None, None, None, true)
+            .expect("valid keymap, no language");
+        assert_eq!(handle.fold_at(1), serde_json::Value::Null);
+
+        handle.close_fold(1, 3);
+        assert_eq!(handle.fold_at(1), serde_json::json!({"start": 1, "end": 3}));
+        assert_eq!(
+            handle.fold_at(2),
+            serde_json::Value::Null,
+            "only the header reports a fold"
+        );
+
+        handle.open_fold(1);
+        assert_eq!(handle.fold_at(1), serde_json::Value::Null);
+
+        // The definition survives the reopen, so a bare `close_fold` call
+        // with the same bounds recloses the identical region.
+        handle.close_fold(1, 3);
+        handle.close_fold(0, 4);
+        handle.open_all_folds();
+        assert_eq!(handle.fold_at(1), serde_json::Value::Null);
+        assert_eq!(handle.fold_at(0), serde_json::Value::Null);
+    }
+
+    /// `define_fold` records a region without closing it; `toggle_fold`
+    /// (vim's `za`) then closes it on the first call and reopens it on
+    /// the second, matching `quadraui_editor::View::toggle_fold`.
+    #[test]
+    fn toggle_fold_closes_a_defined_region_then_reopens_it() {
+        let mut handle = CodeEditorHandle::new("a\nb\nc\nd\ne", None, None, None, true)
+            .expect("valid keymap, no language");
+        handle.define_fold(1, 3);
+        assert_eq!(
+            handle.fold_at(1),
+            serde_json::Value::Null,
+            "defined, not yet closed"
+        );
+
+        assert!(handle.toggle_fold(1));
+        assert_eq!(handle.fold_at(1), serde_json::json!({"start": 1, "end": 3}));
+
+        assert!(handle.toggle_fold(1));
+        assert_eq!(handle.fold_at(1), serde_json::Value::Null);
+    }
+
+    /// `toggle_fold` with nothing defined falls back to an indent-derived
+    /// range — the same fallback `quadraui_editor::View::toggle_fold`
+    /// documents for vim's `za` with no fold under the cursor yet.
+    #[test]
+    fn toggle_fold_with_nothing_defined_detects_an_indent_derived_range() {
+        let mut handle = CodeEditorHandle::new(
+            "fn main() {\n    let x = 1;\n    let y = 2;\n}\nafter",
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("valid keymap, no language");
+        assert!(handle.toggle_fold(0));
+        assert_eq!(handle.fold_at(0), serde_json::json!({"start": 0, "end": 2}));
+    }
+
+    /// `set_diagnostic`/`remove_diagnostic`/`clear_diagnostics` round-trip
+    /// through `diagnostics()`, and the same entry paints through
+    /// `descriptor_json`'s per-line `diagnostics` field — the two must
+    /// agree, since both read the same `Decorations::diagnostics` layer.
+    #[test]
+    fn diagnostic_lifecycle_round_trips_and_paints_through_the_descriptor() {
+        let mut handle = CodeEditorHandle::new("one\ntwo\nthree", None, None, None, true)
+            .expect("valid keymap, no language");
+        assert!(handle.diagnostics() == serde_json::json!([]));
+
+        let id = handle
+            .set_diagnostic(((1, 0), (1, 3)), "error", "boom".to_string())
+            .expect("error is a known severity");
+        let diags = handle.diagnostics();
+        assert_eq!(diags.as_array().map(Vec::len), Some(1));
+        assert_eq!(diags[0]["id"], id);
+        assert_eq!(diags[0]["start"], serde_json::json!({"line": 1, "col": 0}));
+        assert_eq!(diags[0]["end"], serde_json::json!({"line": 1, "col": 3}));
+        assert_eq!(diags[0]["severity"], "error");
+        assert_eq!(diags[0]["message"], "boom");
+
+        let descriptor = handle.widget.descriptor(Rect::default());
+        assert_eq!(descriptor.lines[1].diagnostics.len(), 1);
+        assert_eq!(descriptor.lines[1].diagnostics[0].message, "boom");
+
+        assert!(handle.remove_diagnostic(id));
+        assert!(!handle.remove_diagnostic(id), "already removed");
+        assert!(handle.diagnostics() == serde_json::json!([]));
+
+        handle
+            .set_diagnostic(((0, 0), (0, 1)), "warning", "again".to_string())
+            .unwrap();
+        handle.clear_diagnostics();
+        assert!(handle.diagnostics() == serde_json::json!([]));
+    }
+
+    /// An unknown `severity` string is rejected rather than silently
+    /// coerced to some default.
+    #[test]
+    fn set_diagnostic_rejects_an_unknown_severity() {
+        let mut handle = CodeEditorHandle::new("one", None, None, None, true).expect("valid");
+        let err = handle
+            .set_diagnostic(((0, 0), (0, 1)), "catastrophic", "oops".to_string())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CodeEditorError::InvalidDiagnosticSeverity("catastrophic".to_string())
+        );
+    }
+
+    /// A diagnostic anchored to a line shifts with a real edit that
+    /// pushes its line down — the same `Decorations`-layer behaviour
+    /// every other decoration layer already gets for free
+    /// (`EditorWidget::update` drains the session's edits into
+    /// `sync_decorations` on every call), now reachable from the binding
+    /// surface.
+    #[test]
+    fn diagnostic_shifts_with_a_real_edit_above_it() {
+        let mut handle = CodeEditorHandle::new("one\ntwo\nthree", Some("vscode"), None, None, true)
+            .expect("valid");
+        let id = handle
+            .set_diagnostic(((2, 0), (2, 5)), "error", "on three".to_string())
+            .unwrap();
+
+        // The cursor starts at (0, 0); pasting a new line there pushes
+        // every line below it down by one.
+        assert!(handle.paste("zero\n".to_string()));
+        let diags = handle.diagnostics();
+        assert_eq!(diags.as_array().map(Vec::len), Some(1));
+        assert_eq!(diags[0]["id"], id);
+        assert_eq!(
+            diags[0]["start"]["line"], 3,
+            "the diagnostic's line shifted down with the insert above it"
+        );
+    }
+
+    /// `set_annotation`/`remove_annotation`/`clear_annotations` round-trip
+    /// through `annotations()`, and the same entry paints as the line's
+    /// `annotation_runs` in `descriptor_json`.
+    #[test]
+    fn annotation_lifecycle_round_trips_and_paints_through_the_descriptor() {
+        let mut handle = CodeEditorHandle::new("one\ntwo", None, None, None, true)
+            .expect("valid keymap, no language");
+        assert!(handle.annotations() == serde_json::json!([]));
+
+        let id = handle.set_annotation(0, "// blame: alice".to_string());
+        let annotations = handle.annotations();
+        assert_eq!(annotations.as_array().map(Vec::len), Some(1));
+        assert_eq!(annotations[0]["id"], id);
+        assert_eq!(annotations[0]["line"], 0);
+        assert_eq!(annotations[0]["text"], "// blame: alice");
+
+        let descriptor = handle.widget.descriptor(Rect::default());
+        assert_eq!(descriptor.lines[0].annotation_runs.len(), 1);
+        assert_eq!(
+            descriptor.lines[0].annotation_runs[0].text,
+            "// blame: alice"
+        );
+        assert!(descriptor.lines[1].annotation_runs.is_empty());
+
+        assert!(handle.remove_annotation(id));
+        assert!(handle.annotations() == serde_json::json!([]));
+
+        handle.set_annotation(1, "second".to_string());
+        handle.clear_annotations();
+        assert!(handle.annotations() == serde_json::json!([]));
+    }
+
+    /// Calling `set_annotation` twice on the *same* line replaces the
+    /// earlier entry instead of accumulating a second one on top of it.
+    #[test]
+    fn set_annotation_on_the_same_line_twice_replaces_rather_than_accumulates() {
+        let mut handle = CodeEditorHandle::new("one\ntwo", None, None, None, true)
+            .expect("valid keymap, no language");
+
+        let first = handle.set_annotation(0, "// blame: alice".to_string());
+        let second = handle.set_annotation(0, "// blame: bob".to_string());
+        assert_ne!(
+            first, second,
+            "a fresh id is still minted for the new entry"
+        );
+
+        let annotations = handle.annotations();
+        assert_eq!(
+            annotations.as_array().map(Vec::len),
+            Some(1),
+            "re-annotating a line must replace, not accumulate"
+        );
+        assert_eq!(annotations[0]["id"], second);
+        assert_eq!(annotations[0]["line"], 0);
+        assert_eq!(annotations[0]["text"], "// blame: bob");
+
+        let descriptor = handle.widget.descriptor(Rect::default());
+        assert_eq!(descriptor.lines[0].annotation_runs.len(), 1);
+        assert_eq!(descriptor.lines[0].annotation_runs[0].text, "// blame: bob");
+    }
+
+    /// `indent_width`/`set_indent_width` round-trip, and a non-zero width
+    /// makes `descriptor_json`'s per-line `indent_guides` non-empty for a
+    /// doubly-indented line.
+    #[test]
+    fn indent_width_round_trips_and_drives_the_descriptors_indent_guides() {
+        let mut handle =
+            CodeEditorHandle::new("fn main() {\n        let x = 1;\n}", None, None, None, true)
+                .expect("valid keymap, no language");
+        assert_eq!(handle.indent_width(), 0, "no guides by default");
+        let before = handle.widget.descriptor(Rect::default());
+        assert!(before.lines[1].indent_guides.is_empty());
+
+        handle.set_indent_width(4);
+        assert_eq!(handle.indent_width(), 4);
+        let after = handle.widget.descriptor(Rect::default());
+        assert_eq!(after.lines[1].indent_guides, vec![4]);
+    }
+
+    /// `bracket_match` reports the pair the primary cursor sits on, in
+    /// buffer coordinates, and `Value::Null` once the cursor moves off
+    /// any bracket.
+    #[test]
+    fn bracket_match_reports_the_pair_under_the_cursor() {
+        let mut handle =
+            CodeEditorHandle::new("fn main() {}", Some("vscode"), None, None, true).expect("valid");
+        assert_eq!(handle.bracket_match(), serde_json::Value::Null);
+
+        let press = serde_json::to_value(quadraui::event::UiEvent::Editor(
+            quadraui::types::WidgetId::new(CODE_EDITOR_HANDLE_ID),
+            quadraui::EditorEvent::Pointer {
+                hit: quadraui::EditorHit::BufferPos { line: 0, col: 10 },
+                col: 10,
+                kind: quadraui::interactive::PointerKind::Down(quadraui::event::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        ))
+        .unwrap();
+        handle.handle_event(&press, false);
+        assert_eq!(
+            handle.bracket_match(),
+            serde_json::json!({
+                "open": {"line": 0, "col": 10},
+                "close": {"line": 0, "col": 11},
+            })
+        );
+    }
+
+    /// `open_search`/`cancel_prompt` open and close the built-in search
+    /// prompt with no key to synthesize, and `prompt_kind`/`prompt_input`/
+    /// `prompt_cursor` report `None` with no prompt open, then track every
+    /// character typed into it afterwards -- the structured, non-key path
+    /// a host paints its own prompt UI from.
+    #[test]
+    fn open_search_cancel_and_prompt_state_round_trip() {
+        let mut handle = CodeEditorHandle::new("one\ntwo", None, None, None, true).expect("valid");
+        assert_eq!(handle.prompt_kind(), None);
+        assert_eq!(handle.prompt_input(), None);
+        assert_eq!(handle.prompt_cursor(), None);
+
+        handle.open_search(true);
+        assert_eq!(handle.prompt_kind(), Some("search_forward"));
+        assert_eq!(handle.prompt_input(), Some(String::new()));
+        assert_eq!(handle.prompt_cursor(), Some(0));
+
+        handle.handle_event(&char_event('o'), false);
+        handle.handle_event(&char_event('n'), false);
+        assert_eq!(handle.prompt_input(), Some("on".to_string()));
+        assert_eq!(handle.prompt_cursor(), Some(2));
+
+        handle.cancel_prompt();
+        assert_eq!(handle.prompt_kind(), None, "cancel closes the prompt");
+        assert_eq!(handle.prompt_input(), None);
+        assert_eq!(handle.prompt_cursor(), None);
+    }
+
+    /// `open_search(false)` opens the backward (`?`) prompt, distinct
+    /// from the forward (`/`) one.
+    #[test]
+    fn open_search_backward_reports_the_backward_kind() {
+        let mut handle = CodeEditorHandle::new("one", None, None, None, true).expect("valid");
+        handle.open_search(false);
+        assert_eq!(handle.prompt_kind(), Some("search_backward"));
+    }
+
+    /// A search opened through `open_search`, typed into via ordinary
+    /// `CharTyped` events, then submitted with Enter, jumps the cursor to
+    /// the match and closes the prompt -- the same engine path a raw `/`
+    /// keystroke would drive, just opened without one. Only the vim
+    /// keymap's own grammar actually runs a submitted search
+    /// (`Keymap::submit_prompt`'s default, `VsCodeKeymap`'s, is a no-op);
+    /// `open_search`/`cancel_prompt`/`prompt_kind`/`prompt_input`/
+    /// `prompt_cursor` themselves track the same transient state under
+    /// either keymap, since `EditorWidget` never gates them on one.
+    #[test]
+    fn search_submitted_with_enter_jumps_the_cursor_to_the_match_and_closes_the_prompt() {
+        let mut handle = CodeEditorHandle::new("foo bar foo", None, None, None, true)
+            .expect("valid keymap, no language");
+        handle.open_search(true);
+        for c in "bar".chars() {
+            handle.handle_event(&char_event(c), false);
+        }
+        let enter = key_event(
+            Key::Named(quadraui::event::NamedKey::Enter),
+            Modifiers::default(),
+        );
+        let result = handle.handle_event(&enter, false);
+        assert!(result.consumed);
+        assert_eq!(handle.prompt_kind(), None, "submitting closes the prompt");
+        assert_eq!(
+            handle.selection(),
+            serde_json::json!({
+                "anchor": {"line": 0, "col": 4},
+                "head": {"line": 0, "col": 4},
+            })
         );
     }
 }

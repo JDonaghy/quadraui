@@ -23,9 +23,11 @@ const {
   Tabs,
   Text,
   TextDisplay,
+  TextField,
   Toolbar,
   ToolbarStrip,
   Tree,
+  TreeTable,
   keyName,
 } = require("@quadraui/node/app");
 const { Harness, WidgetNotFoundError, harness } = require("@quadraui/node/testing");
@@ -156,6 +158,59 @@ test("rows report their text, cells and expansion", () => {
   );
 });
 
+test("a tree_table_controller's rows flatten its expanded nodes", () => {
+  const nodes = [
+    {
+      id: "s",
+      has_children: true,
+      cells: [line("Section")],
+      children: [
+        { id: "a", cells: [line("child-a")] },
+        { id: "b", cells: [line("child-b")] },
+      ],
+    },
+    {
+      id: "collapsed",
+      has_children: true,
+      cells: [line("Collapsed")],
+      children: [{ id: "hidden", cells: [line("hidden-child")] }],
+    },
+  ];
+  const app = new App(30, 10, {
+    view: () =>
+      TreeTable([{ title: "A" }], nodes, {
+        id: "tt",
+        expanded: ["s"],
+        selectedId: "b",
+      }),
+  });
+  const h = harness(app);
+  const tt = h.find({ id: "tt" });
+
+  assert.deepEqual(tt.rowTexts, ["Section", "child-a", "child-b", "Collapsed"]);
+  assert.equal(tt.row("child-a").text, "child-a");
+  assert.equal(tt.row("Section").expanded, true);
+  assert.equal(tt.row("Collapsed").expanded, false);
+  assert.equal(tt.selectedRow.text, "child-b");
+});
+
+test("a windowed table's selectedRow resolves the absolute selection against the loaded slice", () => {
+  const slice = Array.from({ length: 10 }, (_, i) => tableRow(`r${100 + i}`));
+  const app = new App(20, 8, {
+    view: () =>
+      Table([{ title: "A" }], slice, {
+        id: "t",
+        selected: 105,
+        window: { start: 100, total: 1000 },
+      }),
+  });
+  const h = harness(app);
+  const table = h.find({ id: "t" });
+
+  assert.equal(table.selectedRow.text, "r105");
+  assert.equal(table.row({ index: 5 }).text, "r105");
+});
+
 test("row lookup reports what is actually there", () => {
   const [, h] = demoHarness();
   const tree = h.find({ role: "tree" });
@@ -176,6 +231,37 @@ test("a hidden tab is invisible to a query until asked for", () => {
   assert.deepEqual(
     h.find({ role: "tabs" }).tabs.map((tab: any) => tab.title),
     ["one", "two"],
+  );
+});
+
+// A raw `tab_bar` leaf (the wire-typed node, `TabBar.tabs` entries) carries
+// its text in `label`, not `title` -- unlike a composed `Tabs`/`Tab` node,
+// whose `TabItem` wire payload is keyed `title`. `Tab.title` falls back to
+// `label` so a `tab_bar` leaf's titles are queryable the same way.
+function rawTabBar(id: string, labels: string[], activeIndex: number) {
+  return {
+    kind: "tab_bar",
+    id,
+    callbacks: {},
+    children: {},
+    layout: { size: { Fixed: 16 } },
+    build: (nodeId: string) => ({
+      id: nodeId,
+      tab_bar: {
+        id: nodeId,
+        tabs: labels.map((label, i) => ({ label, is_active: i === activeIndex, is_closable: true })),
+      },
+    }),
+  };
+}
+
+test("a raw tab_bar leaf's tab titles read from its label, not title", () => {
+  const app = new App(40, 4, { view: () => Column([rawTabBar("bar", ["aa", "bb"], 0), Text("BODY")]) });
+  const h = harness(app);
+
+  assert.deepEqual(
+    h.find({ id: "bar" }).tabs.map((tab: any) => tab.title),
+    ["aa", "bb"],
   );
 });
 
@@ -485,6 +571,41 @@ test("screen and contains read the rendered frame", () => {
   assert.ok(h.screenLines().some((line_: string) => line_.includes("alpha")));
 });
 
+test("cellStyle and styleOf read colours and modifiers screen() can't tell apart", () => {
+  // A preview tab paints `italic: true` and a dimmer `fg` than the
+  // permanent tab beside it; both stringify identically, so only a style
+  // read -- not `screen()`/`contains()` -- can tell them apart.
+  const app = new App(20, 3, {
+    view: () =>
+      Tabs(
+        [
+          Tab(TextDisplay([], { id: "t:c0" }), { title: "perm", id: "t:tab0" }),
+          Tab(TextDisplay([], { id: "t:c1" }), { title: "prev", id: "t:tab1", isPreview: true }),
+        ],
+        { id: "t:tabs", showTabClose: false },
+      ),
+  });
+  const h = harness(app);
+  assert.equal(h.screenLines()[0], "perm│prev│          ");
+
+  // Outside the viewport -> null, not an error.
+  assert.equal(h.cellStyle(100, 100), null);
+
+  const permStyle = h.cellStyle(0, 0);
+  const previewStyle = h.cellStyle(5, 0);
+  assert.ok(permStyle !== null && previewStyle !== null);
+  assert.equal(permStyle.italic, false);
+  assert.equal(previewStyle.italic, true);
+  assert.notDeepEqual(permStyle.fg, previewStyle.fg);
+
+  // `styleOf` is the same read, found by the tab's own label instead of a
+  // coordinate -- `ch` differs (it lands mid-label, not on "p"), but the
+  // colours/modifiers painted across the whole label agree.
+  const { ch: _ch, ...previewStyleRest } = previewStyle;
+  assert.deepEqual(h.styleOf("prev"), { ...previewStyleRest, ch: "e" });
+  assert.throws(() => h.styleOf("nope"), WidgetNotFoundError);
+});
+
 test("a toolbar reports its buttons", () => {
   const app = new App(30, 6, {
     view: () =>
@@ -614,6 +735,49 @@ test("Harness.tick on an app with no onTick is refused", () => {
   const app = new App(30, 4, { view: () => TextDisplay([line("hi")], { id: "t:out" }) });
   const h = harness(app);
   assert.throws(() => h.tick(1), /onTick/);
+});
+
+// --- autoFocus ------------------------------------------------------------
+
+test("an autoFocus field receives its very first keystroke, with no explicit settle", () => {
+  // `App._renderOnce` queues the `autoFocus` move on the first render
+  // (the constructor's own priming one); only an idle tick actually
+  // applies a queued `QuiAppActions` move. A live session gets that tick
+  // for free in the background before any real key can arrive -- this
+  // harness must settle the same way before its own first dispatch, or
+  // this first `type` call would lose its first character to nothing
+  // being focused yet.
+  let value = "";
+  const app = new App(40, 5, {
+    view: () => TextField(value, { id: "f", autoFocus: true, onChange: (v: string) => (value = v) }),
+  });
+  const h = harness(app);
+  h.type("abc");
+  assert.equal(value, "abc");
+});
+
+test("Harness.settle flushes a focus move queued by a later render, same as the constructor's own first one", () => {
+  const state = { showB: false, lastA: "", lastB: "" };
+  const app = new App(40, 5, {
+    view: () =>
+      Column([
+        TextField("a", { id: "f:a", autoFocus: !state.showB, onChange: (v: string) => (state.lastA = v) }),
+        TextField("b", { id: "f:b", autoFocus: state.showB, onChange: (v: string) => (state.lastB = v) }),
+      ]),
+  });
+  const h = harness(app);
+  h.type("x");
+  assert.equal(state.lastA, "ax");
+
+  // Switching the view's own `autoFocus` target and resizing (which
+  // re-renders with nothing queued otherwise) leaves the new move queued
+  // exactly like the constructor's first render did -- `settle` applies it
+  // without needing a throwaway key first.
+  state.showB = true;
+  h.resize(40, 6);
+  h.settle();
+  h.type("y");
+  assert.equal(state.lastB, "by");
 });
 
 // --- wrapping a plain QuiApp ---------------------------------------------------

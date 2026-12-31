@@ -777,7 +777,9 @@ class BumpShapeWorkflowGatingTests(unittest.TestCase):
     #     bump-shaped PR must still run (lockfile-check, readme_truth, the
     #     changelog gate, rustfmt, cargo package), plus `bump-shape` itself
     #     and the few other checkout-only/no-build jobs cheap enough to
-    #     always run;
+    #     always run. `editor-crate-versions` is one of these: it compiles
+    #     nothing, and a release bump PR leads straight to the publish step
+    #     that would skip an unbumped crate;
     #   - `downstream` never runs on a `pull_request` at all (`if:
     #     github.event_name == 'workflow_dispatch'`, per its header
     #     comment), so gating it on `bump-shape` -- itself `pull_request`-
@@ -796,6 +798,7 @@ class BumpShapeWorkflowGatingTests(unittest.TestCase):
             "changelog-version-check",
             "comment-lint",
             "lockfile-check",
+            "editor-crate-versions",
             "downstream",
         }
     )

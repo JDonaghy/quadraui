@@ -25,8 +25,9 @@
 
 pub mod mapping;
 
+use mapping::shift_bit_matters;
 use quadraui_edit::EditEngine;
-use quadraui_text::{Effect, Key, Modifiers, Pos, RegisterStore, Selections};
+use quadraui_text::{CommandId, Effect, Key, Modifiers, Pos, RegisterStore, Selections};
 use quadraui_vim::VimEngine;
 
 use crate::document::Document;
@@ -324,6 +325,76 @@ pub trait Keymap {
     fn record_jump(&mut self, from: Pos, to: Pos) {
         let _ = (from, to);
     }
+
+    /// The pattern this keymap's own grammar last searched for — vim's
+    /// `/`/`?`/`*`/`#`/`gn`, updated by [`Self::handle_key`] and
+    /// [`Self::submit_prompt`] alike — or `None` if it has never
+    /// searched (or has no search grammar of its own at all). [`crate::Editor`]
+    /// reads this after every key and prompt submission to keep its own
+    /// session-wide last-search pattern (and, through it,
+    /// [`crate::ex::ExState::last_pattern`], what an empty `:s//`/`:g//`
+    /// reuses) in step with whatever `*`/`#`/`gn` just updated inside
+    /// this keymap, instead of a host keeping a second copy that drifts
+    /// from it the moment either one changes alone. `VsCodeKeymap`'s
+    /// default is `None`: its grammar has no search of its own.
+    fn last_search_pattern(&self) -> Option<&str> {
+        None
+    }
+
+    /// The direction [`Self::last_search_pattern`] was last searched in
+    /// — `true` for forward (`/`, `*`, `gn`), `false` for backward (`?`,
+    /// `#`). Meaningless (and always `true`) while
+    /// [`Self::last_search_pattern`] is `None`.
+    fn last_search_forward(&self) -> bool {
+        true
+    }
+
+    /// Applies the subset of `ctx` a `:set` line can change
+    /// (`:h` `'shiftwidth'`/`'tabstop'`/`'expandtab'`/…, see
+    /// [`crate::ex::builtins::set_option`]'s own option table) onto this
+    /// keymap's own options, so `:set sw=2`/`:set et` changes what
+    /// `>>`/`<<` (vim) or the VS Code grammar's own indent commands do on
+    /// the very next key — not just the copy [`crate::ex::ExState::ctx`]
+    /// itself keeps, which this keymap never reads on its own.
+    /// [`crate::Editor::run_command_line`] calls this once after every
+    /// `:` line, for whichever keymap is driving the view it ran against.
+    /// `ctx` is always [`quadraui_vim::HostContext`]'s own field names —
+    /// the vim-flavoured option names [`crate::ex`]'s `:set` grammar
+    /// uses regardless of which keymap is active — so `VsCodeKeymap`'s
+    /// own override maps the handful its grammar reads
+    /// (`shiftwidth`/`tabstop`/`expandtab`) onto its differently-named
+    /// fields (`indent_size`/`tab_size`/`insert_spaces`) rather than
+    /// taking this type directly. The default does nothing: a keymap
+    /// with no options of its own (none exist yet besides the two
+    /// adapters below) has nothing to apply.
+    fn apply_set_options(&mut self, ctx: &VimHostContext) {
+        let _ = ctx;
+    }
+
+    /// Pushes `line` in as the `:` command line a host most recently ran
+    /// through [`crate::ex::execute_line_with_registers`] (its own
+    /// [`crate::ex::ExState::last_command_line`]) — vim's own `:`
+    /// register (`:h quote_:`), what a later `@:` replays. `None` once
+    /// there's nothing recorded yet, or for a host with no `:` layer of
+    /// its own at all. [`crate::Editor::run_command_line`] calls this
+    /// once after every `:` line, the same hook
+    /// [`Self::apply_set_options`] already gets. The default does
+    /// nothing: `VsCodeKeymap`'s grammar has no `@:` of its own.
+    fn sync_last_ex_command(&mut self, line: Option<&str>) {
+        let _ = line;
+    }
+
+    /// Reports an undo step [`crate::Editor::run_command_line`] committed
+    /// for a `:` line that changed the document, with `target` being
+    /// where vim's `u` lands for it: the cursor from before the edit when
+    /// that sat on the top changed line, else that line's first non-blank.
+    /// `VimKeymap` forwards this to
+    /// [`quadraui_vim::VimEngine::note_host_undo_step`]. The default does
+    /// nothing: a keymap whose undo restores the recorded selections
+    /// ([`Self::undo_restores_selections`]) needs no landing spot.
+    fn note_host_undo_step(&mut self, target: Pos) {
+        let _ = target;
+    }
 }
 
 /// The [`Keymap::name`] of [`VimKeymap`], and the value `keymap.set` /
@@ -386,6 +457,18 @@ impl KeymapCommand {
             Self::Set(name) => (KEYMAP_SET_COMMAND, vec![name.clone()]),
             Self::Query => (KEYMAP_SET_COMMAND, Vec::new()),
         }
+    }
+
+    /// The typed [`CommandId`] of [`Self::to_command`]'s command id.
+    pub fn command_id(&self) -> CommandId {
+        CommandId::from_static(self.to_command().0)
+    }
+
+    /// This command as the [`Effect::HostCommand`] a host receives —
+    /// [`Self::from_command`] parses its payload back to this value.
+    pub fn to_effect(&self) -> Effect {
+        let (_, args) = self.to_command();
+        Effect::host_command(self.command_id(), args)
     }
 
     /// The keymap name this command switches to, given the [`Keymap::name`]
@@ -476,6 +559,16 @@ impl Keymap for VsCodeKeymap {
     fn last_key_outcome(&self) -> quadraui_text::KeyOutcome {
         self.engine.last_key_outcome()
     }
+
+    /// Maps the three `:set` options this engine's own grammar reads
+    /// onto their differently-named fields — see [`Keymap::apply_set_options`]'s
+    /// own doc for why this doesn't take [`Self::ctx`]'s own type
+    /// directly.
+    fn apply_set_options(&mut self, ctx: &VimHostContext) {
+        self.ctx.indent_size = ctx.shiftwidth;
+        self.ctx.tab_size = ctx.tabstop;
+        self.ctx.insert_spaces = ctx.expandtab;
+    }
 }
 
 /// Adapts `quadraui-vim`'s [`VimEngine`] to [`Keymap`]. `VimEngine` keeps
@@ -493,6 +586,22 @@ impl Keymap for VsCodeKeymap {
 pub struct VimKeymap {
     engine: VimEngine,
     pub ctx: VimHostContext,
+    /// Set right after a bare, chord-starting `@` reaches
+    /// [`Keymap::handle_key`]/[`Keymap::handle_key_stepped`] — the one
+    /// key that, with no other chord already in progress, always leaves
+    /// `quadraui-vim`'s own engine waiting on a register name next
+    /// (`Pending::MacroPlay`). `:` isn't one of that engine's own
+    /// registers (its `a`-`z`/`0`-`9` macro registers are a different
+    /// store from this crate's own `:` command line), so the very next
+    /// key is checked against it here instead of being left to the
+    /// engine's own `_ => {}` no-op. Cleared by that very next key
+    /// regardless of what it was, the same as the engine's own
+    /// `Pending::MacroPlay` always resets on its next key even when that
+    /// key names no real register.
+    awaiting_at_colon: bool,
+    /// The last `:` command line a host ran through
+    /// [`Self::sync_last_ex_command`] — what `@:` replays.
+    last_ex_command: Option<String>,
 }
 
 impl VimKeymap {
@@ -500,6 +609,8 @@ impl VimKeymap {
         Self {
             engine: VimEngine::new(),
             ctx,
+            awaiting_at_colon: false,
+            last_ex_command: None,
         }
     }
 
@@ -536,6 +647,60 @@ impl VimKeymap {
         }
         effects
     }
+
+    /// Whether `key`/`mods` complete an `@:` already pending
+    /// (`awaiting_at_colon`'s own flag — see [`Self::awaiting_at_colon`])
+    /// and whether this key instead *starts* one, computed up front so
+    /// [`Self::dispatch_tracking_at_colon`]'s own closure is free to move
+    /// `key` into the engine call right after without a borrow conflict.
+    /// Consumes [`Self::awaiting_at_colon`] unconditionally, the same way
+    /// the engine's own `Pending::MacroPlay` always resets on its next
+    /// key regardless of what that key was. Only a *fresh* `@` — no
+    /// chord or count already in progress — ever leaves the engine
+    /// waiting on a register name; one reached mid chord (`g@{motion}`'s
+    /// own `@`, say) means something else entirely to it, and must never
+    /// be mistaken for one `@:` itself started. `@` sits on Shift on a US
+    /// layout, and real backends report that Shift bit even though it
+    /// carries no information beyond the glyph itself (same redundant bit
+    /// [`shift_bit_matters`] exists to ignore for mapping lookups), so
+    /// this checks mods the same way: Ctrl/Alt/Cmd still rule a fresh `@`
+    /// out, but a bare Shift does not.
+    fn at_colon_flags(&mut self, key: &Key, mods: Modifiers) -> (bool, bool) {
+        let replay_last_command =
+            std::mem::take(&mut self.awaiting_at_colon) && *key == Key::Char(':');
+        let fresh_at = !replay_last_command
+            && *key == Key::Char('@')
+            && !shift_bit_matters(key, &mods)
+            && self.engine.mode() == quadraui_vim::Mode::Normal
+            && !self.engine.has_pending_normal_input();
+        (replay_last_command, fresh_at)
+    }
+
+    /// [`Self::drive`] plus `@:` tracking, shared by [`Keymap::handle_key`]
+    /// and [`Keymap::handle_key_stepped`] — the two differ only in which
+    /// `VimEngine` method `run` itself calls. `key`/`mods` (baked into
+    /// `run`'s own closure by its caller) are forwarded to the engine
+    /// exactly as typed either way; `replay_last_command`/`fresh_at`
+    /// (from [`Self::at_colon_flags`]) only ever change what comes
+    /// *back*, by substituting [`Self::last_ex_command`] for the
+    /// engine's own (empty) response to the `:` that completes `@:`.
+    fn dispatch_tracking_at_colon(
+        &mut self,
+        replay_last_command: bool,
+        fresh_at: bool,
+        selections: &mut Selections,
+        run: impl FnOnce(&mut VimEngine, &VimHostContext) -> Vec<Effect>,
+    ) -> Vec<Effect> {
+        let effects = self.drive(selections, run);
+        self.awaiting_at_colon = fresh_at;
+        if replay_last_command {
+            return match self.last_ex_command.clone() {
+                Some(line) => vec![Effect::ExCommand(line)],
+                None => Vec::new(),
+            };
+        }
+        effects
+    }
 }
 
 impl Keymap for VimKeymap {
@@ -551,7 +716,8 @@ impl Keymap for VimKeymap {
         selections: &mut Selections,
         mut registers: &mut dyn RegisterStore,
     ) -> Vec<Effect> {
-        self.drive(selections, |engine, ctx| {
+        let (replay_last_command, fresh_at) = self.at_colon_flags(&key, mods);
+        self.dispatch_tracking_at_colon(replay_last_command, fresh_at, selections, |engine, ctx| {
             engine.handle_key_mod_with_registers(doc, ctx, &mut registers, key, mods)
         })
     }
@@ -564,7 +730,8 @@ impl Keymap for VimKeymap {
         selections: &mut Selections,
         mut registers: &mut dyn RegisterStore,
     ) -> Vec<Effect> {
-        self.drive(selections, |engine, ctx| {
+        let (replay_last_command, fresh_at) = self.at_colon_flags(&key, mods);
+        self.dispatch_tracking_at_colon(replay_last_command, fresh_at, selections, |engine, ctx| {
             engine.handle_key_stepped(doc, ctx, &mut registers, key, mods)
         })
     }
@@ -646,6 +813,48 @@ impl Keymap for VimKeymap {
     fn record_jump(&mut self, from: Pos, to: Pos) {
         self.engine.push_jump(from, to);
     }
+
+    fn last_search_pattern(&self) -> Option<&str> {
+        let pattern = self.engine.last_search_pattern();
+        (!pattern.is_empty()).then_some(pattern)
+    }
+
+    fn last_search_forward(&self) -> bool {
+        self.engine.last_search_forward()
+    }
+
+    /// Copies every option a `:set` line can change onto [`Self::ctx`]
+    /// directly — the two types are the same, [`quadraui_vim::HostContext`],
+    /// so no field mapping is needed, unlike [`VsCodeKeymap`]'s own
+    /// override. Every other field (the viewport/wrap geometry
+    /// [`Keymap::sync_viewport`]/[`Keymap::sync_wrap`] push in on every
+    /// key, and the host hooks) is left untouched: a `:set` line never
+    /// sets those, and a wholesale `self.ctx = ctx.clone()` would blow
+    /// them away with whatever stale default `ctx` itself carries.
+    fn apply_set_options(&mut self, ctx: &VimHostContext) {
+        self.ctx.shiftwidth = ctx.shiftwidth;
+        self.ctx.shiftround = ctx.shiftround;
+        self.ctx.tabstop = ctx.tabstop;
+        self.ctx.softtabstop = ctx.softtabstop;
+        self.ctx.expandtab = ctx.expandtab;
+        self.ctx.iskeyword.clone_from(&ctx.iskeyword);
+        self.ctx.whichwrap.clone_from(&ctx.whichwrap);
+        self.ctx.startofline = ctx.startofline;
+        self.ctx.joinspaces = ctx.joinspaces;
+        self.ctx.ignorecase = ctx.ignorecase;
+        self.ctx.smartcase = ctx.smartcase;
+        self.ctx.wrapscan = ctx.wrapscan;
+        self.ctx.nrformats.clone_from(&ctx.nrformats);
+        self.ctx.autoindent = ctx.autoindent;
+    }
+
+    fn sync_last_ex_command(&mut self, line: Option<&str>) {
+        self.last_ex_command = line.map(str::to_string);
+    }
+
+    fn note_host_undo_step(&mut self, target: Pos) {
+        self.engine.note_host_undo_step(target);
+    }
 }
 
 #[cfg(test)]
@@ -663,10 +872,7 @@ mod tests {
         let mut keymap = VsCodeKeymap::new(VsCodeHostContext::default());
         keymap.handle_key(
             Key::Named(NamedKey::Right),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
+            Modifiers::CTRL,
             &mut doc,
             &mut sel,
             &mut regs,
@@ -1008,10 +1214,7 @@ mod tests {
         let mut vscode = VsCodeKeymap::new(VsCodeHostContext::default());
         vscode.handle_key(
             Key::Named(NamedKey::Right),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
+            Modifiers::CTRL,
             &mut doc,
             &mut sel,
             &mut regs,
@@ -1059,5 +1262,247 @@ mod tests {
             Some("vscode")
         );
         assert_eq!(KeymapCommand::Query.target("vim", "vscode"), None);
+    }
+
+    #[test]
+    fn at_colon_replays_the_last_ex_command_line() {
+        let mut doc = Document::from_text("hi", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut regs = Registers::new();
+        let mut vim = VimKeymap::new(VimHostContext::default());
+        vim.sync_last_ex_command(Some("d"));
+
+        let effects = vim.handle_key(
+            Key::Char('@'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert_eq!(
+            effects,
+            Vec::new(),
+            "a bare `@` alone just waits for its register/`:`"
+        );
+        let effects = vim.handle_key(
+            Key::Char(':'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert_eq!(effects, vec![Effect::ExCommand("d".to_string())]);
+    }
+
+    #[test]
+    fn at_colon_fires_when_the_host_reports_shift_on_at_sign() {
+        // `@` sits on Shift on a US layout; GTK's `gdk_modifiers_to_quadraui`
+        // and TUI's crossterm mapping both pass that physical Shift key
+        // straight through as `mods.shift: true` even though the glyph
+        // already says "shifted". `@:` must still fire.
+        let mut doc = Document::from_text("hi", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut regs = Registers::new();
+        let mut vim = VimKeymap::new(VimHostContext::default());
+        vim.sync_last_ex_command(Some("d"));
+
+        let shift = Modifiers::SHIFT;
+        let effects = vim.handle_key(Key::Char('@'), shift, &mut doc, &mut sel, &mut regs);
+        assert_eq!(
+            effects,
+            Vec::new(),
+            "a bare `@` alone just waits for its register/`:`"
+        );
+        let effects = vim.handle_key(Key::Char(':'), shift, &mut doc, &mut sel, &mut regs);
+        assert_eq!(effects, vec![Effect::ExCommand("d".to_string())]);
+    }
+
+    #[test]
+    fn at_colon_with_nothing_recorded_yet_is_a_no_op() {
+        let mut doc = Document::from_text("hi", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut regs = Registers::new();
+        let mut vim = VimKeymap::new(VimHostContext::default());
+
+        vim.handle_key(
+            Key::Char('@'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        let effects = vim.handle_key(
+            Key::Char(':'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert_eq!(effects, Vec::new());
+    }
+
+    #[test]
+    fn a_key_other_than_colon_after_at_sign_still_plays_its_own_register() {
+        // `@:` must not swallow an ordinary `@{reg}` — only the second
+        // key of `@:` itself is special-cased.
+        use quadraui_text::RegisterStore;
+
+        let mut doc = Document::from_text("ab", UndoKind::Linear);
+        let mut sel = Selections::default();
+        let mut regs = Registers::new();
+        regs.set_register('a', "x".to_string(), false);
+        let mut vim = VimKeymap::new(VimHostContext::default());
+        vim.sync_last_ex_command(Some("d"));
+
+        vim.handle_key(
+            Key::Char('@'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        vim.handle_key(
+            Key::Char('a'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert_eq!(
+            doc.text(),
+            "b",
+            "register a's own macro (`x`) must have played"
+        );
+
+        // The flag `@a` left behind must also be gone — a later bare `:`
+        // on its own must not be mistaken for `@:`'s own completion.
+        let effects = vim.handle_key(
+            Key::Char(':'),
+            Modifiers::default(),
+            &mut doc,
+            &mut sel,
+            &mut regs,
+        );
+        assert!(
+            effects.iter().all(|e| !matches!(e, Effect::ExCommand(_))),
+            "a bare `:` right after `@a` must not replay the last command line: {effects:?}"
+        );
+    }
+}
+
+/// `&`/`g&` driven end to end through an [`crate::Editor`] — the vim
+/// engine hands the ex line over, the editor's ex layer runs it — each
+/// checked against the text and cursor Neovim ends with (`&` unmapped,
+/// so it is Vim's own `:s`).
+#[cfg(test)]
+mod repeat_substitute_tests {
+    use super::*;
+    use crate::document::UndoKind;
+    use crate::host::EditorHost;
+    use crate::{Editor, ViewId};
+    use quadraui_text::{NamedKey, Pos};
+
+    #[derive(Default)]
+    struct MessageHost {
+        messages: Vec<String>,
+    }
+    impl EditorHost for MessageHost {
+        fn message(&mut self, text: String) {
+            self.messages.push(text);
+        }
+    }
+
+    fn session(text: &str) -> (Editor, ViewId, crate::DocumentId) {
+        let mut editor = Editor::new();
+        let doc = editor.open_document(text, UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        (editor, view, doc)
+    }
+
+    /// Types `keys` into `view`, `<CR>`/`<Esc>` spelled the way the
+    /// corpus spells them.
+    fn type_keys(editor: &mut Editor, host: &mut MessageHost, view: ViewId, keys: &str) {
+        let mut rest = keys;
+        while !rest.is_empty() {
+            let (key, len) = if rest.starts_with("<CR>") {
+                (Key::Named(NamedKey::Enter), 4)
+            } else if rest.starts_with("<Esc>") {
+                (Key::Named(NamedKey::Escape), 5)
+            } else {
+                let c = rest.chars().next().unwrap();
+                (Key::Char(c), c.len_utf8())
+            };
+            editor.handle_key(host, view, key, Modifiers::default());
+            rest = &rest[len..];
+        }
+    }
+
+    fn run(text: &str, keys: &str) -> (String, Pos, Vec<String>) {
+        let (mut editor, view, doc) = session(text);
+        let mut host = MessageHost::default();
+        type_keys(&mut editor, &mut host, view, keys);
+        (
+            editor.document(doc).unwrap().text(),
+            editor.view(view).unwrap().selections().primary().head,
+            host.messages,
+        )
+    }
+
+    #[test]
+    fn ampersand_repeats_the_last_substitute_on_the_next_line_without_its_flags() {
+        // corpus `dot:& repeat sub`
+        let (text, cursor, _) = run("a a a\na a", ":s/a/b/<CR>j&");
+        assert_eq!(text, "b a a\nb a");
+        assert_eq!(cursor, Pos::new(1, 0));
+        // corpus `misc:& after &&`: the `g` flag is not kept.
+        let (text, cursor, _) = run("a a a\na a a", ":s/a/b/g<CR>j&");
+        assert_eq!(text, "b b b\nb a a");
+        assert_eq!(cursor, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn a_counted_ampersand_covers_that_many_lines() {
+        let (text, cursor, _) = run("a a\na a\na a", ":s/a/b/<CR>j2&");
+        assert_eq!(text, "b a\nb a\nb a");
+        assert_eq!(cursor, Pos::new(2, 0));
+    }
+
+    #[test]
+    fn g_ampersand_repeats_the_last_substitute_on_every_line_with_its_flags() {
+        // corpus `dot:g&`
+        let (text, cursor, _) = run("a a\na a", ":s/a/b/g<CR>g&");
+        assert_eq!(text, "b b\nb b");
+        assert_eq!(cursor, Pos::new(1, 0));
+        // corpus `misc:g& after range`
+        let (text, cursor, _) = run("a\na\na", ":1s/a/b/<CR>g&");
+        assert_eq!(text, "b\nb\nb");
+        assert_eq!(cursor, Pos::new(2, 0));
+    }
+
+    #[test]
+    fn g_ampersand_uses_the_last_search_pattern_with_the_last_replacement() {
+        let (text, cursor, _) = run("a a\na a\nfoo a", ":s/a/b/g<CR>/foo<CR>g&");
+        assert_eq!(text, "b b\na a\nb a");
+        assert_eq!(cursor, Pos::new(2, 0));
+    }
+
+    #[test]
+    fn undo_after_g_ampersand_reverts_the_whole_repeat_in_one_step() {
+        let (text, cursor, _) = run("a a\na a\nfoo a", ":s/a/b/g<CR>g&u");
+        assert_eq!(text, "b b\na a\nfoo a");
+        assert_eq!(cursor, Pos::new(1, 0));
+        let (text, cursor, _) = run("a a\na a\nfoo a", ":s/a/b/g<CR>/foo<CR>g&u");
+        assert_eq!(text, "b b\na a\nfoo a");
+        assert_eq!(cursor, Pos::new(2, 0));
+    }
+
+    #[test]
+    fn with_no_previous_substitute_both_report_vims_error_and_leave_the_text() {
+        let (text, _, messages) = run("a a\na a", "&");
+        assert_eq!(text, "a a\na a");
+        assert!(messages.iter().any(|m| m.contains("E33")), "{messages:?}");
+        let (text, _, messages) = run("a a\na a", "g&");
+        assert_eq!(text, "a a\na a");
+        assert!(messages.iter().any(|m| m.contains("E35")), "{messages:?}");
     }
 }

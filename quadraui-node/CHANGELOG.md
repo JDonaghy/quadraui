@@ -16,6 +16,88 @@ fragment step for this package (that mechanism, and
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-31
+### Added
+
+- `Table`'s `editing`/`TableOptions.editing` and `onEditRequest`/
+  `onEditStart`/`onEditChange`/`onEditCommit`/`onEditCancel`: the `Table`
+  node's own inline cell edit, mirroring `CellGrid`'s existing
+  `editing`/`onEditStart`/`onEditChange`/`onEditCommit`/`onEditCancel`
+  names and argument shape. F2 at the keyboard column cursor fires
+  `onEditRequest(row, col)` (`DataTableEvent::CellEditRequested`); unlike
+  `CellGrid`, which already knows a cell's own text, `Table` has the host
+  answer by setting `editing` to a fresh `CellEditState`. Typing fires
+  `onEditChange(row, col, edit)` (`CellEditChanged`); Enter/Tab fires
+  `onEditCommit(row, col, text)` (`CellEditCommitted`); Escape fires
+  `onEditCancel(row, col)` (`CellEditCancelled`) (#4080).
+- `App`'s `AppOptions.onWindowClose` and `App.setOnWindowClose`: an app can
+  now veto a `WindowClose` event (returning `true`) to keep the window open
+  -- e.g. to confirm via `App.confirm`/`App.showDialog` before calling
+  `App.quit()` -- instead of the window always closing regardless of what
+  `AppOptions.onEvent` returned for it. With no handler registered the
+  window still closes exactly as before (#4085).
+- `QuiApp.cellStyle(x, y)` and the test harness's `Harness.cellStyle(x, y)`
+  / `Harness.styleOf(text)`: the per-cell colour readback `cellColors`
+  already gave, plus the glyph and ratatui's own text modifiers (`bold`,
+  `dim`, `italic`, `underline`, `reversed`, `crossedOut`, `slowBlink`,
+  `rapidBlink`, `hidden`) it dropped -- so a test can assert a selection
+  highlight, a bold header or an italic preview tab actually painted, not
+  just that its text is somewhere on screen (#3701).
+- The test harness (`@quadraui/node/testing`) makes a `ShellApp`'s activity
+  bar addressable: `QuiApp.activityBarWire()` and
+  `QuiApp.activityBarItemRect(id)` back a new `activity_bar`/`activity_item`
+  region in `Harness`'s widget tree, so `find`/`findAll({ id: "panel:..." })`
+  or `{ role: "activity_item", text: "..." }` locates a panel's row by its
+  own id, tooltip or title and reads its active/keyboard-selected state --
+  previously only the bar's single-cell glyph was reachable, through
+  `clickText`. `Harness.clickPanel(id)` switches to a panel through the
+  same real click round trip every other click helper uses (#3750).
+- `SplitTree(root, options)`, `SplitTreeLeaf(content)` and
+  `SplitTreeSplit(first, second, options)`: the app-layer constructor for
+  an N-pane `split_tree` wire node, built from a recursive spec (a leaf
+  pane or a nested split), matching `quadraui.app`'s own `SplitTree` (#3688).
+  `SplitTree`'s and `Split`'s `onResize` now also fire, through the shared
+  `SplitDividerDragged` event -- `Split` had no `onResize` option at all
+  before this.
+- `QuiAppActions.clipboardReadText()`, `clipboardReadPrimarySelection()` and
+  `clipboardReadImage()`: the read-side counterparts of the existing
+  `clipboardWriteText()`, applied immediately like it rather than queued,
+  so a registered handler (e.g. an Edit > Paste menu action) can read the
+  system clipboard without the native-borrow error calling `QuiApp`'s own
+  clipboard methods directly from inside a handler raises (#3931).
+- `ShellOptions.config` (`@quadraui/node/app`) is typed as
+  `ShellConfigDescriptor` instead of `Record<string, unknown>`, so a typo'd
+  or misspelt field is a compile error instead of a runtime one. `TabSpec`
+  (returned by `Tab(...)`) and `progress` (the sanctioned wake for an
+  out-of-band state change such as a poller) are now exported from
+  `@quadraui/node/app` itself, not only from the deep `@quadraui/node/app/runtime`
+  path (#3752).
+
+### Fixed
+
+- The test harness's `Widget.rows`/`rowTexts`/`row()` now work on a
+  `tree_table_controller` (`TreeTable`'s hierarchical form): they flatten its
+  `nodes` into the expanded node's visible children, the same shape every
+  other row-bearing widget already gives, instead of throwing "has no
+  rows". `selectedRow` also resolves a `tree_table_controller`'s
+  `selected_id` directly, and subtracts a windowed table/list's
+  `items_window.start` from `selected_idx`/the engine's tracked selection
+  before indexing into the loaded slice, instead of reading past it
+  (#3702).
+- The shell config's `title` is no longer silently inert on the TUI
+  backend: with `has_title_bar: true` and no `titleBarView`, the title
+  bar band now shows `title` by default instead of staying blank. A
+  `titleBarView` still paints over it exactly as before (#3749).
+- `app.actions.showOverlay("popover"/"layout_dialog", ...)` with a
+  malformed `float`/`dialog`/`content` descriptor (a missing required
+  field, a wrong type, an unknown key) now raises `InvalidDescriptorError`
+  from the `showOverlay` call itself, instead of only once a later,
+  unrelated `step()` applies the queued action and raises
+  `DecodeFailedError` (#3699).
+- The test harness's `Tab.title` now also reads a raw `tab_bar` leaf's
+  `label` field, falling back to it when `title` is absent, instead of
+  always returning an empty string for a `TabItem` wire entry (#3703).
+
 ## [0.26.0] - 2026-12-28
 ### Added
 

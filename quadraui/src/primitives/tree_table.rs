@@ -174,6 +174,7 @@ impl NavRow for TreeTableNode {
 ///     id: WidgetId::new("tree_table:files"),
 ///     columns: vec![Column {
 ///         title: "Name".to_string(),
+///         detail: None,
 ///         width: Default::default(),
 ///         align: Default::default(),
 ///     }],
@@ -203,6 +204,7 @@ impl NavRow for TreeTableNode {
 ///     glyphs: None,
 ///     row_height: None,
 ///     cell_padding_x: None,
+///     editing: None,
 /// };
 /// let tree = vec![
 ///     TreeTableNode::new(vec![0], 0).with_expanded(true),
@@ -836,14 +838,29 @@ pub(crate) mod native_surface_paint {
                 .first()
                 .map(|c| c.align)
                 .unwrap_or(ColumnAlign::Left);
+            // The tree-cell prefix (indent + chevron + icon) already
+            // painted its own slice of `cell_rect`; a uniform span `bg`
+            // fills from the label onward to the column's own separator-
+            // excluded edge, not back over the prefix.
+            let col_fill = ctx.exclude_separator(0, cell_rect);
+            let fill_rect = Rect::new(
+                cell.label_rect.x,
+                cell.label_rect.y,
+                (col_fill.x + col_fill.width - cell.label_rect.x).max(0.0),
+                cell.label_rect.height,
+            );
+            let is_selected = ctx.table.is_row_selected(abs_idx);
+            let is_hovered = hovered_idx == Some(abs_idx) && !is_selected;
             paint_cell(
                 surface,
                 ctx.theme,
                 ctx.style,
                 row.cells.first(),
+                fill_rect,
                 cell.label_rect,
                 align,
                 is_muted,
+                is_selected || is_hovered,
             );
             true
         };
@@ -938,6 +955,7 @@ pub(crate) mod native_surface_paint {
                 selected_indices: Vec::new(),
                 id: WidgetId::new("tt"),
                 columns: vec![Column {
+                    detail: None,
                     title: "Name".into(),
                     width: ColumnWidth::Flex(1.0),
                     align: ColumnAlign::Left,
@@ -965,6 +983,7 @@ pub(crate) mod native_surface_paint {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             }
         }
 
@@ -1193,16 +1212,19 @@ pub(crate) mod native_surface_paint {
             let mut t = table(&["row0"]);
             t.columns = vec![
                 Column {
+                    detail: None,
                     title: "Name".into(),
                     width: ColumnWidth::Flex(3.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Modified".into(),
                     width: ColumnWidth::FixedCells(14.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Size".into(),
                     width: ColumnWidth::FixedCells(10.0),
                     align: ColumnAlign::Right,
@@ -1254,11 +1276,13 @@ mod tests {
             id: WidgetId::new("tt"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".into(),
                     width: ColumnWidth::Flex(2.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Size".into(),
                     width: ColumnWidth::FixedCells(6.0),
                     align: ColumnAlign::Right,
@@ -1286,6 +1310,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -1436,21 +1461,25 @@ mod tests {
             id: WidgetId::new("tt:narrow"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".into(),
                     width: ColumnWidth::Flex(3.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Modified".into(),
                     width: ColumnWidth::FixedCells(14.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Kind".into(),
                     width: ColumnWidth::FixedCells(8.0),
                     align: ColumnAlign::Left,
                 },
                 Column {
+                    detail: None,
                     title: "Size".into(),
                     width: ColumnWidth::FixedCells(10.0),
                     align: ColumnAlign::Right,
@@ -1483,6 +1512,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let tree: Vec<TreeTableNode> = (0..3).map(|i| node(&[i as u16], 0, None)).collect();
         TreeTable::new(dt, tree)
@@ -1611,6 +1641,7 @@ mod primitive_parity_tests {
             selected_indices: Vec::new(),
             id: WidgetId::new("files"),
             columns: vec![Column {
+                detail: None,
                 title: "Name".to_string(),
                 width: ColumnWidth::Flex(1.0),
                 align: ColumnAlign::Left,
@@ -1638,6 +1669,7 @@ mod primitive_parity_tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let tree = vec![
             node(&[0], 0, Some(true)),

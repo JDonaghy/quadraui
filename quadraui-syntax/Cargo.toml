@@ -1,6 +1,6 @@
 [package]
 name = "quadraui-syntax"
-version = "0.1.1"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -79,9 +79,13 @@ latex = ["dep:codebook-tree-sitter-latex"]
 sql = ["dep:tree-sitter-sequel"]
 
 [dependencies]
-quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
+quadraui-text = { version = "0.2.0", path = "../quadraui-text" }
 tree-sitter = "0.26"
 streaming-iterator = "0.1.9"
+# `Syntax`'s parse-budget clock (`SystemParseClock`): a drop-in
+# `std::time::Instant` on every native target, `Performance.now()` on
+# `wasm32-unknown-unknown`, where `std::time::Instant::now()` panics.
+web-time = "1.1"
 tree-sitter-rust = { version = "0.24", optional = true }
 tree-sitter-python = { version = "0.25", optional = true }
 tree-sitter-javascript = { version = "0.25", optional = true }

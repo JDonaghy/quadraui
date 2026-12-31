@@ -71,8 +71,20 @@
 //!
 //! # Persistent hint line
 //!
-//! [`Chat::hint`] is an optional one-row hint painted directly above the
-//! input box. Unlike the input placeholder it stays visible while typing.
+//! [`Chat::hint`] is an optional one-row hint painted above the input
+//! box. Unlike the input placeholder it stays visible while typing.
+//!
+//! # Spacing
+//!
+//! On a pixel backend the transcript rows start
+//! [`crate::Style::row_padding_x`] in from the transcript's left edge, and
+//! half of [`crate::Style::padding`] separates the transcript from the
+//! hint + input block below it, and the hint line from the input box
+//! below it. The hint text itself starts in from the hint row's left
+//! edge by the input box's own content inset, so it lines up with the
+//! box's typed text rather than the panel edge. A host tunes the padding
+//! through its `Style`. On a cell grid the gaps and inset are all `0`
+//! and the hint sits directly above the input box.
 //!
 //! # Collapsible turns and per-turn hit regions
 //!
@@ -115,7 +127,7 @@ use crate::primitives::scrollbar::{
     scroll_by_clamped, ScrollbarEvent, ScrollbarLayout, ScrollbarState,
 };
 use crate::primitives::spinner::SpinnerLayout;
-use crate::primitives::text_input::TextInputPrimitiveLayout;
+use crate::primitives::text_input::{content_x_inset, TextInputPrimitiveLayout};
 use crate::text_util::{wrap_spans, WrapPolicy};
 use crate::theme::Theme;
 use crate::types::StyledSpan;
@@ -591,8 +603,10 @@ impl Chat {
 
     /// The transcript's wrapped rows, plus the row each turn's block
     /// begins at: `turn_starts[i]..turn_starts[i + 1]` (or the end) is
-    /// turn `i`'s row range.
-    fn transcript_rows(&self, col_budget: usize) -> (Vec<MessageRow>, Vec<usize>) {
+    /// turn `i`'s row range. Turn bodies indent two columns of
+    /// `char_width` past their role header.
+    fn transcript_rows(&self, col_budget: usize, char_width: f32) -> (Vec<MessageRow>, Vec<usize>) {
+        let body_indent = 2.0 * char_width.max(1.0);
         let mut rows = Vec::new();
         let mut turn_starts = Vec::with_capacity(self.transcript.len());
         for (idx, turn) in self.transcript.iter().enumerate() {
@@ -620,7 +634,7 @@ impl Chat {
                 rows.push(MessageRow::new(
                     self.turn_summary_line(idx),
                     content_fg,
-                    2.0,
+                    body_indent,
                 ));
             } else {
                 let content_budget = col_budget.saturating_sub(2);
@@ -635,9 +649,10 @@ impl Chat {
                             rows.push(MessageRow {
                                 text,
                                 fg: content_fg,
-                                indent: 2.0,
+                                indent: body_indent,
                                 spans: group,
                                 scale,
+                                font_role: crate::FontRole::Chrome,
                             });
                         }
                     }
@@ -646,7 +661,7 @@ impl Chat {
                     let plain: String = turn.text.spans.iter().map(|s| s.text.as_str()).collect();
                     for raw_line in plain.split('\n') {
                         for wrapped in wrap_text(raw_line, content_budget) {
-                            rows.push(MessageRow::new(wrapped, content_fg, 2.0));
+                            rows.push(MessageRow::new(wrapped, content_fg, body_indent));
                         }
                     }
                 }
@@ -704,6 +719,26 @@ impl Chat {
 fn send_segment_width(char_width: f32) -> f32 {
     const SEND_SEGMENT_COLS: f32 = 8.0;
     SEND_SEGMENT_COLS * char_width.max(1.0)
+}
+
+/// The transcript's left row inset, the gap between the transcript and
+/// the hint/input block below it, and the hint line's own left inset,
+/// in native units: the host [`crate::Style::row_padding_x`], half its
+/// [`crate::Style::padding`], and the input box's own content inset
+/// ([`content_x_inset`]) on a pixel backend. A cell-grid backend
+/// (`line_height`/`char_width` of one cell) keeps all three at `0`, so
+/// the TUI transcript stays flush with its zone and directly above the
+/// hint, and the hint stays flush with the input box.
+fn transcript_spacing(ctx: &LayoutCtx) -> (f32, f32, f32) {
+    if ctx.char_width <= 1.0 || ctx.line_height <= 1.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let style = ctx.style();
+    (
+        style.row_padding_x.max(0.0),
+        (style.padding * 0.5).max(0.0).round(),
+        content_x_inset(ctx.char_width),
+    )
 }
 
 fn transcript_col_budget(char_width: f32, rect: Rect) -> usize {
@@ -893,13 +928,18 @@ impl Primitive for Chat {
         let shown_rows = input_rows.len().clamp(min_rows, max_rows.max(min_rows));
         let input_h = shown_rows as f32 * ctx.line_height.max(1.0) + 2.0;
         let hint_h = if self.hint.is_some() { lh } else { 0.0 };
-        let middle_h = (rect.height - status_h - input_h - hint_h).max(0.0);
+        let (row_inset, input_gap, hint_inset) = transcript_spacing(ctx);
+        // The gap above the hint/input block and the gap between the hint
+        // and the input box share the same half-padding metric.
+        let hint_gap = if hint_h > 0.0 { input_gap } else { 0.0 };
+        let middle_h = (rect.height - status_h - input_h - hint_h - hint_gap - input_gap).max(0.0);
 
         let status = Rect::new(rect.x, rect.y, rect.width, status_h);
         let input_y = rect.y + rect.height - input_h;
         let input = Rect::new(rect.x, input_y, input_row_w, input_h);
         let send = show_send.then(|| Rect::new(rect.x + input_row_w, input_y, send_w, input_h));
-        let hint = (hint_h > 0.0).then(|| Rect::new(rect.x, input_y - hint_h, rect.width, hint_h));
+        let hint = (hint_h > 0.0)
+            .then(|| Rect::new(rect.x, input_y - hint_h - hint_gap, rect.width, hint_h));
         let spinner = (self.busy && rect.width > lh)
             .then(|| Rect::new(rect.x + rect.width - lh, rect.y, lh, status_h));
         let track_w = self.scrollbar_track_width(lh);
@@ -936,7 +976,17 @@ impl Primitive for Chat {
         };
         let status_layout = Primitive::layout(&status_list, ctx, status);
 
-        let (rows, turn_starts) = self.transcript_rows(transcript_col_budget(char_w, transcript));
+        // The rows paint `row_inset` in from the transcript zone's left
+        // edge; the zone itself stays the transcript's hit region.
+        let inset = row_inset.min((transcript.width - char_w.max(1.0)).max(0.0));
+        let rows_rect = Rect::new(
+            transcript.x + inset,
+            transcript.y,
+            transcript.width - inset,
+            transcript.height,
+        );
+        let (rows, turn_starts) =
+            self.transcript_rows(transcript_col_budget(char_w, rows_rect), char_w);
         let visible_rows = transcript_visible_rows(lh, transcript);
         let max_offset = transcript_max_offset(rows.len(), visible_rows);
         let scroll_top = if self.stuck_to_bottom {
@@ -950,7 +1000,7 @@ impl Primitive for Chat {
             rows,
             scroll_top,
         };
-        let transcript_layout = Primitive::layout(&transcript_list, ctx, transcript);
+        let transcript_layout = Primitive::layout(&transcript_list, ctx, rows_rect);
 
         let scrollbar = scrollbar.map(|track| {
             let sb = Scrollbar::vertical(
@@ -984,7 +1034,7 @@ impl Primitive for Chat {
                 .unwrap_or_default();
             let list = MessageList {
                 id: WidgetId::new(format!("{}-hint", self.id)),
-                rows: vec![MessageRow::new(text, Color::rgb(140, 140, 140), 0.0)],
+                rows: vec![MessageRow::new(text, Color::rgb(140, 140, 140), hint_inset)],
                 scroll_top: 0,
             };
             let layout = Primitive::layout(&list, ctx, r);
@@ -1829,7 +1879,7 @@ impl TestHost {
     }
 
     fn build_transcript_rows(&self, col_budget: usize) -> Vec<MessageRow> {
-        self.chat.transcript_rows(col_budget).0
+        self.chat.transcript_rows(col_budget, 1.0).0
     }
 
     fn apply_input_op(&mut self, op: EditOp) {
@@ -4276,5 +4326,233 @@ mod handle_event_tests {
         };
         let outcome = cc.handle(&event, &RecordingBackend::new(), rect);
         assert_eq!(outcome, Handled::Ignored);
+    }
+}
+
+#[cfg(test)]
+mod spacing_tests {
+    use super::*;
+    use crate::Style;
+
+    /// Records every plain and styled text run the chat paints.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[derive(Default)]
+    struct TextSurface {
+        runs: Vec<(Rect, String)>,
+    }
+
+    #[cfg(any(
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    impl crate::paint_surface::PaintSurface for TextSurface {
+        fn surface_begin_frame(&mut self, _v: crate::Viewport) {}
+        fn surface_end_frame(&mut self) {}
+        fn surface_viewport(&self) -> crate::Viewport {
+            crate::Viewport::new(320.0, 240.0, 1.0)
+        }
+        fn surface_line_height(&self) -> f32 {
+            16.0
+        }
+        fn surface_char_width(&self) -> f32 {
+            8.0
+        }
+        fn surface_measure_text(&self, t: &str) -> (f32, f32) {
+            (t.chars().count() as f32 * 8.0, 16.0)
+        }
+        fn surface_fill_rect(&mut self, _r: Rect, _c: Color) {}
+        fn surface_fill_rounded_rect(&mut self, _r: Rect, _radius: f32, _c: Color) {}
+        fn surface_stroke_rect(&mut self, _r: Rect, _c: Color, _w: f32) {}
+        fn surface_draw_text_run(&mut self, r: Rect, t: &str, _c: Color) {
+            self.runs.push((r, t.to_string()));
+        }
+        fn surface_draw_text_run_styled(
+            &mut self,
+            r: Rect,
+            t: &str,
+            _c: Color,
+            _bold: bool,
+            _italic: bool,
+            _underline: bool,
+            _scale_x: f32,
+        ) {
+            self.runs.push((r, t.to_string()));
+        }
+        fn surface_draw_line(&mut self, _from: Point, _to: Point, _c: Color, _w: f32) {}
+        fn surface_push_clip(&mut self, _r: Rect) {}
+        fn surface_pop_clip(&mut self) {}
+        fn surface_draw_image(
+            &mut self,
+            _r: Rect,
+            _i: &crate::Image,
+        ) -> crate::backend::ImagePaintResult {
+            crate::backend::ImagePaintResult::Unsupported
+        }
+    }
+
+    fn chat_with_turns(hint: bool) -> Chat {
+        let mut chat = Chat::new(WidgetId::new("chat"));
+        chat.push_turn(ChatRole::User, StyledText::plain("Hello there"));
+        chat.push_turn(ChatRole::Assistant, StyledText::plain("General Kenobi"));
+        if hint {
+            chat.hint = Some(StyledText::plain("Enter to send"));
+        }
+        chat
+    }
+
+    const PIXEL_RECT: Rect = Rect {
+        x: 10.0,
+        y: 5.0,
+        width: 320.0,
+        height: 240.0,
+    };
+
+    /// On a pixel host the transcript's last painted row ends above the
+    /// hint with a gap, every transcript row starts
+    /// `Style::row_padding_x` in from the transcript's left edge, and turn
+    /// bodies sit two columns past their role header.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[test]
+    fn pixel_host_paints_a_gap_above_the_hint_and_an_inset_transcript() {
+        let chat = chat_with_turns(true);
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let layout = Primitive::layout(&chat, &ctx, PIXEL_RECT);
+        let hint = layout.zones.hint.expect("hint zone");
+
+        let (_, rows_layout) = &layout.transcript;
+        let last = rows_layout.visible_rows.last().expect("transcript rows");
+        let gap = hint.y - (last.bounds.y + last.bounds.height);
+        assert!(gap > 0.0, "no gap between transcript and hint: {gap}");
+        assert!(layout.zones.transcript.y + layout.zones.transcript.height < hint.y);
+
+        let theme = crate::Theme::default();
+        let style = Style::default();
+        let mut surface = TextSurface::default();
+        Primitive::paint(&chat, &layout, &mut surface, &PaintEnv::new(&theme, &style));
+        let inset_x = layout.zones.transcript.x + style.row_padding_x;
+        for label in ["You", "AI", "Hello there", "General Kenobi"] {
+            let (r, _) = surface
+                .runs
+                .iter()
+                .find(|(_, t)| t == label)
+                .unwrap_or_else(|| panic!("{label} not painted: {:?}", surface.runs));
+            assert!(
+                r.x >= inset_x,
+                "{label} painted at x={} inside the {inset_x} inset",
+                r.x
+            );
+            assert!(r.y + r.height <= hint.y - gap + 0.01);
+        }
+        let x_of = |label: &str| {
+            surface
+                .runs
+                .iter()
+                .find(|(_, t)| t == label)
+                .map(|(r, _)| r.x)
+                .unwrap()
+        };
+        assert_eq!(x_of("Hello there") - x_of("You"), 2.0 * ctx.char_width);
+    }
+
+    /// The pixel-host layout insets the transcript rows' rect and ends the
+    /// transcript zone a gap above the hint, on every feature set.
+    #[test]
+    fn pixel_host_layout_insets_the_transcript_rows() {
+        let chat = chat_with_turns(true);
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let layout = Primitive::layout(&chat, &ctx, PIXEL_RECT);
+        let t = layout.zones.transcript;
+        let rows = layout.transcript.1.bounds;
+        assert_eq!(rows.x - t.x, Style::default().row_padding_x);
+        assert_eq!(rows.x + rows.width, t.x + t.width);
+        assert!(layout.zones.hint.expect("hint zone").y > t.y + t.height);
+        let body = &layout.transcript_list().rows[1];
+        assert_eq!(body.indent, 2.0 * ctx.char_width);
+    }
+
+    /// Without a hint the gap separates the transcript from the input box.
+    #[test]
+    fn pixel_host_gap_sits_above_the_input_without_a_hint() {
+        let chat = chat_with_turns(false);
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let layout = Primitive::layout(&chat, &ctx, PIXEL_RECT);
+        let t = layout.zones.transcript;
+        assert!(layout.zones.input.y - (t.y + t.height) > 0.0);
+        assert_eq!(
+            layout.zones.scrollbar.map(|s| s.y + s.height),
+            Some(t.y + t.height)
+        );
+    }
+
+    /// A cell grid keeps the transcript flush with its zone and directly
+    /// above the hint, and the hint directly above the input box.
+    #[test]
+    fn cell_grid_keeps_the_transcript_flush() {
+        let chat = chat_with_turns(true);
+        let ctx = LayoutCtx::new(1.0, 1.0, false);
+        let layout = Primitive::layout(&chat, &ctx, Rect::new(0.0, 0.0, 40.0, 20.0));
+        let t = layout.zones.transcript;
+        let hint = layout.zones.hint.expect("hint zone");
+        assert_eq!(t.y + t.height, hint.y);
+        assert_eq!(hint.y + hint.height, layout.zones.input.y);
+        assert_eq!(layout.transcript.1.bounds.x, t.x);
+        assert_eq!(layout.transcript.1.bounds.width, t.width);
+    }
+
+    /// On a pixel host a gap also separates the hint line from the input
+    /// box below it — the same half-padding metric as the gap above the
+    /// hint.
+    #[test]
+    fn pixel_host_gap_sits_between_hint_and_input() {
+        let chat = chat_with_turns(true);
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let layout = Primitive::layout(&chat, &ctx, PIXEL_RECT);
+        let hint = layout.zones.hint.expect("hint zone");
+        let gap = layout.zones.input.y - (hint.y + hint.height);
+        assert!(gap > 0.0, "no gap between hint and input: {gap}");
+        let style = Style::default();
+        assert_eq!(gap, (style.padding * 0.5).round());
+    }
+
+    /// The hint line's text starts in from the hint row's left edge by
+    /// the input box's own content inset, so it lines up with the box's
+    /// typed text rather than the panel edge.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[test]
+    fn pixel_host_hint_text_lines_up_with_input_content() {
+        let chat = chat_with_turns(true);
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let layout = Primitive::layout(&chat, &ctx, PIXEL_RECT);
+        let hint_zone = layout.zones.hint.expect("hint zone");
+
+        let theme = crate::Theme::default();
+        let style = Style::default();
+        let mut surface = TextSurface::default();
+        Primitive::paint(&chat, &layout, &mut surface, &PaintEnv::new(&theme, &style));
+
+        let input_content_x = layout.input.1.layout.content_bounds.x;
+        let (hint_run, _) = surface
+            .runs
+            .iter()
+            .find(|(_, t)| t == "Enter to send")
+            .expect("hint text painted");
+        assert_eq!(hint_run.x, input_content_x);
+        assert!(
+            hint_run.x > hint_zone.x,
+            "hint text must inset past the panel edge"
+        );
     }
 }

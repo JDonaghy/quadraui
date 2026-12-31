@@ -784,6 +784,41 @@ UiEvent::Toolbar(_, ev) => self.run_toolbar(ev),
 
 ---
 
+## `RowActionTree` — `src/compose/row_action_tree.rs`
+
+**Owns:** per-row action buttons on a `TreeView` — a sidebar's pin/unpin,
+an inline Git stage button. It holds the tree unchanged plus
+`row_actions: Vec<TreeRowActions>` (each a row `path` and its `RowAction`s),
+paints the buttons in columns reserved left of the row's badge, and resolves
+their hit regions from that same column layout. Layout, paint, focus,
+navigation, scrolling and every other gesture are the tree's own (`State` =
+`TreeViewState`). A `RowActionVisibility::OnHover` action paints only while
+its row is hovered or selected; `Always` paints on every row. TUI paints and
+hit-tests the buttons; a pixel surface paints the bare tree.
+
+**Widget:** `RowActionTree::new(tree).with_row_actions(path, actions)`. A
+left click on a button reaches the app as
+`UiEvent::Tree(id, TreeEvent::RowAction { path, action_id })` and nothing
+else: the row is not clicked, selected or toggled, and a double-click on the
+button is swallowed.
+
+**Smallest wiring:**
+
+```rust,ignore
+fn frame_tree(&self, _area: ()) -> FrameTree {
+    let mut tree = FrameTree::new();
+    let widget = RowActionTree { tree: self.tree(), row_actions: self.row_actions() };
+    tree.push(self.id, self.tree_rect, Box::new(widget));
+    tree
+}
+// in handle():
+UiEvent::Tree(_, TreeEvent::RowAction { path, action_id }) => self.run(path, action_id),
+```
+
+**Example:** `examples/tui_tree_row_actions.rs` (`examples/common/tree_row_actions_demo.rs`).
+
+---
+
 ## `Sidebar` — `src/compose/sidebar.rs`
 
 **Owns:** a multi-section sidebar (VS Code's Explorer/Outline/Timeline

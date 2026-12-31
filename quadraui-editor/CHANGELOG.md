@@ -19,8 +19,59 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ## [Unreleased]
 
+### Migrating from 0.1 to 0.2
+
+0.2.0 is the editor-layer crates' one breaking batch: `quadraui-text`,
+`quadraui-vim`, `quadraui-edit`, `quadraui-editor` and `quadraui-syntax`
+all move to 0.2.0 together and require each other at 0.2.0, so bump every
+one you depend on at once (#4048).
+
+- **`ExState` is `#[non_exhaustive]`.** A struct literal
+  (`ExState { builtins: …, ..ExState::new() }`) no longer compiles outside
+  this crate. Start from `ExState::new()` and chain the new builders
+  (`with_current_line`, `with_visual_range`, `with_ctx`, `with_builtins`,
+  `with_mappings`, `with_registers`), or assign the `pub` fields, which
+  stay public.
+- `:set autoindent`/`:set ai` now toggle `quadraui-vim` 0.2's
+  `HostContext::autoindent: bool`. A host that copied
+  `ctx.autoindent` (an `Option<fn>`) out of `ExState::ctx` copies the
+  `bool` now; see `quadraui-vim`'s migration note for the hook side.
+- Key-modifier values (`Editor::handle_key`, `MappingTable::resolve`) now
+  come from `quadraui-text` 0.2's `Modifiers` constants/builders; see that
+  crate's migration note.
+
 ### Added
 
+- `view_option::ViewOption`/`ViewOptionCommand`: `:set number`/`:set nu`/
+  `:set wrap` and every boolean form of each (`nonumber`, `invnumber`,
+  `number!`, `number?`, and the same for `wrap`) no longer answer `E518`
+  — `set_option` surfaces each as an `Effect::HostCommand` carrying a
+  `ViewOptionCommand`'s id, the same shape `keymap` already gets, since
+  the line-number gutter and soft wrap are host state, not
+  `quadraui_vim::HostContext` fields (#4116).
+
+- `Document::fold_range_at`: the foldable range headed by a given line,
+  preferring an attached `Syntax`'s parse tree
+  (`quadraui_syntax::Syntax::fold_range_at`) over
+  `view::folds::detect_indent_fold_range`'s indentation heuristic when one
+  is attached and finds something there. `View::toggle_fold` now calls
+  this instead of the indent heuristic directly, so `za` on a syntax-aware
+  document folds a function/class/block, a multi-line comment or string,
+  or (for Markdown) a heading's section or a fenced code block, rather
+  than only ever reasoning about indentation (#4104).
+
+- `ExState::with_current_line`, `with_visual_range`, `with_ctx`,
+  `with_builtins`, `with_mappings` and `with_registers` builders (#4048).
+
+- `Document::linear_redo_depth`: how many redo steps a linear undo
+  history has queued (`None` on an undo tree). Comparing two readings tells
+  exactly how far, and in which direction, the code between them moved the
+  history -- which `can_redo` alone can't, since it's true after every undo.
+- Ex built-ins `:j`/`:join` (with `!` and a trailing count), `:>`/`:<`
+  (repeatable `>>`/`<<`, shifted by `'shiftwidth'`, trailing count anchored
+  at the range's last line as in vim) and `:sort` (with `!`, `i`, `n`, `u`),
+  each gated by the new `BuiltinSet::JOIN`, `BuiltinSet::SHIFT` and
+  `BuiltinSet::SORT` flags, all on in `BuiltinSet::ALL`.
 - `View::visible_row_count`, `View::visible_rows_window` and
   `View::row_index_for_pos`: the same row-plan [`View::visible_rows`]
   builds, without ever materializing or cloning more of it than the
@@ -91,6 +142,16 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   `VimKeymap`/`VsCodeKeymap` both delegate to their own L1 engine's
   `last_key_outcome`, so a host gets one fallback path for running its
   own bindings regardless of which keymap is active (#3772).
+
+### Changed
+
+- `ExState` is `#[non_exhaustive]` (#4048).
+- Requires `quadraui-text`, `quadraui-vim`, `quadraui-edit` and (with the
+  `syntax` feature) `quadraui-syntax` 0.2 (#4048).
+- `View::set_wrap(true)` now also resets `View::scroll_left` to `0`: a
+  wrapped line never scrolls horizontally, so a horizontal scroll
+  position carried over from just before the switch would otherwise
+  strand the viewport off to one side (#4116).
 
 ### Fixed
 

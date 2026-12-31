@@ -3351,8 +3351,9 @@ What is the shared spelling, and which route works on every backend?
   the palette reach the same code. `keymap=` (empty) and `nokeymap` are
   `E474`.
 - **Persisted startup keymap.** Settings key `editor.keymap`
-  (`KEYMAP_SETTING_KEY`), value a keymap name. A runtime switch is
-  session-only and never rewrites it.
+  (`KEYMAP_SETTING_KEY`), value a keymap name. quadraui never writes the
+  setting: a runtime switch changes only the running editor, and each app
+  decides whether to save it (vimcode and quadpad do).
   `EditorWidget::new_with_startup_keymap` applies the resolved value
   once at launch (`vim`, or VS Code keys for anything else); an app with
   another default keymap resolves the setting itself.
@@ -3386,3 +3387,80 @@ What is the shared spelling, and which route works on every backend?
 - Routing the ex form through the command ids keeps one implementation:
   the keymap a view uses belongs to the host, not to the ex layer, which
   only sees a `Document`.
+
+## D-040 — The container decision, Phase 0: a variant ratchet, not a rule yet (issue #4105)
+
+**Status:** Decided for Phase 0 only — the ratchet, the review-gate text
+and this record. The general rule for when a host widget should gain a
+child-kind variant versus host an existing widget outright is still open;
+later phases of the epic this issue tracks resolve it.
+
+**Date:** 2026-12-31.
+
+### Question
+
+`ToolbarButton`, `FieldKind`, `SectionBody` and `SidebarBody` each grew a
+one-off child-kind variant (and, for `Toolbar`, a re-wrapped child-event
+family — `ToolbarEvent::Combo*` duplicating `ComboBox`'s own events)
+rather than hosting the existing widget through its `Primitive`/
+`Interactive` impl. Nothing made the next one-off variant mechanically
+harder to add than composing the widget that already exists. What is the
+smallest change that makes that cost visible before a fifth variant lands?
+
+### Decision
+
+- **A source-guard ratchet**, in the style of `backend_method_ratchet.rs`:
+  `quadraui/tests/source_guards/container_variant_ratchet.rs` parses the
+  real enum declarations and pins the exact variant set of
+  `ToolbarButton`, `FieldKind`, `SectionBody`, `SidebarBody`, and the
+  `ToolbarEvent::Combo*` re-wrapped family, the same way the `Backend`
+  ratchet pins its platform-method set. A PR that adds, renames or
+  removes a variant fails the suite; raising the pinned baseline is still
+  possible, but it is now a deliberate line in the diff, not a silent
+  `+1` buried in a larger change.
+- **A CLAUDE.md review-gate bullet**, alongside the existing `Backend`
+  and widget-duplication bullets: a diff that adds a child-kind variant
+  to one of the four enums above, or a re-wrapped child-event variant to
+  a host's event enum, instead of hosting the existing widget, is an
+  unconditional `request-changes` unless the linked issue carries an
+  operator-approved exemption line. `CLAUDE.md` is coordinator-owned, so
+  this bullet (and the `needs-design` labelling rule below) is text the
+  coordinator applies to it directly rather than a worker diff — this
+  record is the specification for that edit, not the edit itself.
+- **An issue-template "Mechanism check" section**
+  (`.github/ISSUE_TEMPLATE/widget_feature.md`): a widget-feature issue
+  must name the closest existing primitive/painter/controller/layout
+  helper it was checked against and what general alternative to a new
+  variant was considered. Left empty, the issue keeps `coord:no-autoqueue`
+  until it's filled in.
+- **A `needs-design` label**: an issue touching `primitive.rs`,
+  `interactive.rs`, `popup.rs`, `frame_tree.rs` or anything under
+  `layout/` is not queued for dispatch until a decision entry here covers
+  the change it proposes (CLAUDE.md "Development workflow").
+- **This record replaces** `docs/UI_CRATE_DESIGN.md`'s "Not a
+  general-purpose GUI framework" non-goal with a precise statement of
+  what that means for layout specifically: `quadraui::layout` resolves
+  flex and grid box layout only, with no cross-widget baseline alignment
+  and no general constraint-based layout solver. `ROADMAP.md`'s 1.0-bar
+  table is corrected to stop calling `quadraui::layout` a Cargo feature —
+  it is an ordinary `pub mod`, unconditionally compiled, with no
+  `layout` entry in `[features]`.
+
+### Why
+
+- A count-and-diff ratchet (exact expected variant set, not just a
+  number) catches a rename as loudly as an addition, the same reasoning
+  `backend_method_ratchet.rs`'s `BACKEND_PLATFORM_METHODS` diff already
+  uses — a silent rename could otherwise slip past a test that only
+  checked `len()`.
+- Pinning the `Combo*` family separately from `ToolbarEvent`'s full
+  variant list means a sixth `Combo*` arm trips a ratchet named after the
+  specific smell (re-wrapping one child's events) even though the
+  whole-enum ratchet next to it would also catch it — the failure message
+  should point at the right fix (compose `ComboBox` and read its own
+  events) rather than just "this enum grew by one".
+- Phase 0 deliberately stops short of a rule for *when* a variant is
+  still correct (e.g. `SectionBody::Custom`'s escape hatch, or a kind
+  that has no existing primitive to compose) — that needs the worked
+  examples a later phase collects, not a guess made pinning the first
+  ratchet.

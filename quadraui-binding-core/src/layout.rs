@@ -344,6 +344,22 @@ pub struct LayoutScroll {
     /// — this node's own `padding`/`margin` (no `gap`: there's only one
     /// content subtree).
     pub spacing: Spacing,
+    /// The wire's `"show_scrollbar"`, for either axis. `None` reserves the
+    /// gutter and paints the bar on overflow; `Some(true)` also makes the
+    /// pane one Tab stop that its axis's arrows, PageUp/PageDown and
+    /// Home/End scroll; `Some(false)` reserves no gutter and paints no bar.
+    pub show_scrollbar: Option<bool>,
+}
+
+impl LayoutScroll {
+    /// The scrollbar gutter this pane reserves along its trailing edge:
+    /// `line_height`, or zero for `show_scrollbar: false`.
+    pub fn scrollbar_gutter(&self, line_height: f32) -> f32 {
+        if self.show_scrollbar == Some(false) {
+            return 0.0;
+        }
+        line_height
+    }
 }
 
 /// A [`LayoutNode::SplitTree`]'s decoded shape: the `quadraui::SplitTree`

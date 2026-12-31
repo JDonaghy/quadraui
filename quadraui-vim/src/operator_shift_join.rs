@@ -11,7 +11,7 @@
 //! `J`/`gJ` aren't operators at all (no motion follows them), so they're
 //! called directly from `crate::engine`.
 
-use quadraui_text::{Edit, Effect, Pos, Range, TextBuffer};
+use quadraui_text::{CommandId, Edit, Effect, Pos, Range, TextBuffer};
 
 use crate::engine::{HostContext, VimEngine};
 use crate::motion;
@@ -28,6 +28,35 @@ use crate::motion;
 /// means "this many *lines*", already folded into `start_line..=end_line`
 /// by the caller); only Visual's counted `<`/`>` means "this many
 /// `'shiftwidth'`s" (`:h v_<`) and passes anything else.
+/// The buffer-only half of [`shift_lines`]: indents/dedents every line in
+/// `start_line..=end_line` by `times` `'shiftwidth'`s, with no cursor
+/// movement and no [`VimEngine`] involved. A caller with its own
+/// cursor-placement rule for a line shift — quadraui-editor's `:>`/`:<` ex
+/// commands land on the shifted range's *last* line, unlike Normal mode
+/// `>>`'s own first-line rule — calls this directly instead of
+/// [`shift_lines`], whose cursor convention is Normal mode's own.
+pub fn shift_lines_buffer<B: TextBuffer>(
+    buf: &mut B,
+    ctx: &HostContext,
+    start_line: usize,
+    end_line: usize,
+    right: bool,
+    times: usize,
+) {
+    if start_line > end_line {
+        return;
+    }
+    let sw = ctx.shiftwidth.max(1);
+    let ts = ctx.tabstop.max(1);
+    for _ in 0..times.max(1) {
+        if right {
+            indent_lines(buf, ctx, start_line, end_line, sw, ts);
+        } else {
+            dedent_lines(buf, ctx, start_line, end_line, sw, ts);
+        }
+    }
+}
+
 pub(crate) fn shift_lines<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
@@ -40,19 +69,11 @@ pub(crate) fn shift_lines<B: TextBuffer>(
     if start_line > end_line {
         return Vec::new();
     }
-    let sw = ctx.shiftwidth.max(1);
-    let ts = ctx.tabstop.max(1);
     let pos = engine.primary_pos();
     let target_vcol = motion::display_col(buf, ctx, pos);
 
     let mut effects = vec![Effect::UndoGroupBegin];
-    for _ in 0..times.max(1) {
-        if right {
-            indent_lines(buf, ctx, start_line, end_line, sw, ts);
-        } else {
-            dedent_lines(buf, ctx, start_line, end_line, sw, ts);
-        }
-    }
+    shift_lines_buffer(buf, ctx, start_line, end_line, right, times);
     // The cursor always lands on the range's first line (`:h <`), even when
     // every line in it was already at column 0 and nothing actually
     // changed — a shift with a valid line range never fails the way a
@@ -72,22 +93,33 @@ pub(crate) fn shift_lines<B: TextBuffer>(
 /// Display columns a leading run of spaces/tabs covers, and how many
 /// characters that run is — shared by [`indent_lines`]/[`dedent_lines`]'s
 /// two passes over the same measurement.
-fn leading_indent<B: TextBuffer + ?Sized>(buf: &B, line: usize, ts: usize) -> (usize, usize) {
+pub(crate) fn leading_indent<B: TextBuffer + ?Sized>(
+    buf: &B,
+    line: usize,
+    ts: usize,
+) -> (usize, usize) {
+    match buf.line(line) {
+        Some(l) => leading_indent_of(&l, ts),
+        None => (0, 0),
+    }
+}
+
+/// [`leading_indent`], for a line that isn't in a buffer yet — the text a
+/// put is about to insert (`crate::operator::put_indent_adjusted`).
+pub(crate) fn leading_indent_of(line: &str, ts: usize) -> (usize, usize) {
     let mut cols = 0usize;
     let mut chars = 0usize;
-    if let Some(l) = buf.line(line) {
-        for c in l.chars() {
-            match c {
-                ' ' => {
-                    cols += 1;
-                    chars += 1;
-                }
-                '\t' => {
-                    cols += ts - cols % ts;
-                    chars += 1;
-                }
-                _ => break,
+    for c in line.chars() {
+        match c {
+            ' ' => {
+                cols += 1;
+                chars += 1;
             }
+            '\t' => {
+                cols += ts - cols % ts;
+                chars += 1;
+            }
+            _ => break,
         }
     }
     (cols, chars)
@@ -197,8 +229,8 @@ fn dedent_lines<B: TextBuffer>(
 /// [`quadraui_text::Effect::HostCommand`], but this crate ships no indent
 /// policy to drive it with.
 pub(crate) fn host_indent(start_line: usize, end_line: usize) -> Vec<Effect> {
-    vec![Effect::HostCommand(
-        "indent".to_string(),
+    vec![Effect::host_command(
+        CommandId::INDENT,
         vec![start_line.to_string(), end_line.to_string()],
     )]
 }
@@ -335,6 +367,18 @@ mod tests {
         let mut engine = VimEngine::new();
         shift_lines(&mut engine, &mut buf, &ctx, 0, 0, true, 1);
         assert_eq!(buf.text(), "  foo");
+    }
+
+    #[test]
+    fn shift_lines_buffer_shifts_with_no_cursor_or_engine() {
+        let mut buf = VecBuffer::from_text("foo\nbar");
+        let ctx = HostContext {
+            shiftwidth: 2,
+            expandtab: true,
+            ..HostContext::default()
+        };
+        shift_lines_buffer(&mut buf, &ctx, 0, 1, true, 1);
+        assert_eq!(buf.text(), "  foo\n  bar");
     }
 
     #[test]

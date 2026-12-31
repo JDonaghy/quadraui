@@ -97,6 +97,7 @@ mod tests {
             selected_indices: Vec::new(),
             id: WidgetId::new("tt"),
             columns: vec![Column {
+                detail: None,
                 title: "N".into(),
                 width,
                 align: ColumnAlign::Left,
@@ -123,6 +124,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         TreeTable::new(
             table,

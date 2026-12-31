@@ -17,6 +17,8 @@
 
 use ratatui::layout::Rect;
 
+#[cfg(test)]
+use super::{choose_group_tiers, GroupDegradeTier};
 use super::{
     Toolbar, ToolbarButton, ToolbarItemKind, ToolbarItemMeasure, ToolbarLayout,
     ToolbarLayoutOptions, ToolbarOrientation, ToolbarOverflow, ToolbarOverflowPriorities,
@@ -45,256 +47,29 @@ pub(crate) fn tui_text_row(valign: ToolbarVAlign, area: Rect) -> u16 {
 /// other cell-grid caller — see [`super::cell_item_width`].
 pub(crate) use super::cell_item_width as tui_item_width;
 
-/// How a horizontal [`ToolbarButton::Group`] degrades when the bar is too
-/// narrow to paint it at full size — tried in this order by
-/// [`choose_group_tiers`], independently per group (see that function's
-/// own doc):
-///
-/// 1. [`Self::Full`]: every child keeps its icon, label and key hint.
-/// 2. [`Self::IconOnly`]: child labels/key-hints drop, icons stay — same
-///    `[ icon ]` compaction a standalone icon-only `Action` already gets
-///    from [`tui_item_width`].
-/// 3. [`Self::Flat`]: the group itself disappears — its children splice
-///    into the bar as ordinary top-level items, each painting its own
-///    `[ … ]` bracket, with no shared border or divider at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GroupDegradeTier {
-    Full,
-    IconOnly,
-    Flat,
-}
-
-/// [`GroupDegradeTier::IconOnly`]'s per-child transform: clear `label`/
-/// `key_hint` on an [`ToolbarButton::Action`] that has an icon to fall
-/// back to (an icon-less child can't shrink further, so it's left
-/// untouched and stays at [`GroupDegradeTier::Full`] size even inside an
-/// `IconOnly` group).
-fn tui_group_child_icon_only(btn: &ToolbarButton) -> ToolbarButton {
-    match btn {
-        ToolbarButton::Action {
-            id,
-            icon: Some(icon),
-            enabled,
-            is_active,
-            tooltip,
-            spec,
-            ..
-        } => ToolbarButton::Action {
-            id: *id,
-            label: String::new(),
-            icon: Some(icon.clone()),
-            key_hint: None,
-            enabled: *enabled,
-            is_active: *is_active,
-            tooltip: tooltip.clone(),
-            spec: spec.clone(),
-        },
-        other => other.clone(),
-    }
-}
-
-/// Build `bar.buttons` as it paints with each top-level item at its own
-/// `tiers[i]` (one entry per `buttons` index — a non-`Group` item's own
-/// tier is ignored, so a caller may leave it at [`GroupDegradeTier::Full`]
-/// unconditionally), plus a map from each original top-level index to its
-/// new index (`None` when that index doesn't name a single item — only
-/// possible for a flattened `Group`, which has no slot of its own once its
-/// children splice into the bar).
-fn tui_tiered_buttons(
-    buttons: &[ToolbarButton],
-    tiers: &[GroupDegradeTier],
-) -> (Vec<ToolbarButton>, Vec<Option<usize>>) {
-    let mut out = Vec::with_capacity(buttons.len());
-    let mut map = Vec::with_capacity(buttons.len());
-    for (b, tier) in buttons.iter().zip(tiers.iter()) {
-        match (b, tier) {
-            (
-                ToolbarButton::Group {
-                    id,
-                    items,
-                    exclusive,
-                    label,
-                    caption,
-                },
-                GroupDegradeTier::IconOnly,
-            ) => {
-                map.push(Some(out.len()));
-                out.push(ToolbarButton::Group {
-                    id: *id,
-                    items: items.iter().map(tui_group_child_icon_only).collect(),
-                    exclusive: *exclusive,
-                    label: label.clone(),
-                    caption: caption.clone(),
-                });
-            }
-            (ToolbarButton::Group { items, .. }, GroupDegradeTier::Flat) => {
-                map.push(None);
-                out.extend(items.iter().cloned());
-            }
-            (other, _) => {
-                map.push(Some(out.len()));
-                out.push(other.clone());
-            }
-        }
-    }
-    (out, map)
-}
-
-/// `items`' total contribution to the bar's width at
-/// [`GroupDegradeTier::Full`] vs. [`GroupDegradeTier::IconOnly`] — the same
-/// arithmetic [`super::cell_item_width`]'s own `Group` arm and
-/// [`tui_tiered_buttons`]'s `IconOnly` branch use, pulled out here so
-/// [`choose_group_tiers`] can tell whether stepping a *particular* group to
-/// `IconOnly` would actually shrink it, without materialising a whole
-/// [`ToolbarButton::Group`] (or a whole bar) just to measure it.
-///
-/// An icon-less child has no label to drop, so `IconOnly` is a no-op for a
-/// group whose children are all icon-less — this returns equal widths for
-/// `Full` and `IconOnly` in that case, which [`choose_group_tiers`] reads
-/// as "don't bother stepping this group; it buys nothing".
-fn group_full_and_icon_only_width(items: &[ToolbarButton]) -> (f32, f32) {
-    let full: f32 = items.iter().map(tui_item_width).sum();
-    let icon_only: f32 = items
-        .iter()
-        .map(tui_group_child_icon_only)
-        .map(|b| tui_item_width(&b))
-        .sum();
-    let chrome = items.len() as f32 + 1.0;
-    (full + chrome, icon_only + chrome)
-}
-
-/// Pick the narrowest-fitting [`GroupDegradeTier`] for each top-level item
-/// in `bar.buttons` (one entry per index; a non-`Group` item's own entry is
-/// always [`GroupDegradeTier::Full`] and never read by
-/// [`tui_tiered_buttons`]) so the whole bar fits inside `width` cells,
-/// degrading as few groups as little as possible.
-///
-/// Two passes, each walking groups right-to-left — the stable order every
-/// other overflow/priority rule in this widget already uses for "degrade
-/// the trailing item first":
-///
-/// 1. Step every group that [`group_full_and_icon_only_width`] says
-///    actually gets narrower at [`GroupDegradeTier::IconOnly`] to that
-///    tier, stopping as soon as the bar fits. A group whose children are
-///    all icon-less (so the step would be a no-op) is left at `Full`
-///    rather than relabelled `IconOnly` for no visual change.
-/// 2. Only if the bar still doesn't fit once every such group has made
-///    that step: step every remaining group to [`GroupDegradeTier::Flat`]
-///    in turn, right-to-left, unconditionally — `Flat` keeps every
-///    child's full label and only drops the group's own shared
-///    `[`/`]`/divider chrome, so for a group whose children have icons to
-///    fall back to it is typically *wider* than `IconOnly`, not narrower;
-///    it's still the last tier available once step 1 has spent every
-///    group's cheaper option and the bar remains too wide.
-///
-/// Running every group's step 1 before any group's step 2 matters: since
-/// `Flat` isn't always narrower than `IconOnly`, stepping the trailing
-/// group straight to `Flat` before trying `IconOnly` on the others could
-/// make the bar *wider* and overflow it instead of fitting. A bar that
-/// fits once exactly one group drops to `IconOnly` leaves every other
-/// group at `Full` — captions and `Large` stacking survive on every group
-/// that doesn't itself need to shrink, rather than the whole bar dropping
-/// together.
-fn choose_group_tiers(bar: &Toolbar, width: f32) -> Vec<GroupDegradeTier> {
-    let total_width =
-        |buttons: &[ToolbarButton]| -> f32 { buttons.iter().map(tui_item_width).sum() };
-    let mut tiers = vec![GroupDegradeTier::Full; bar.buttons.len()];
-    let fits = |tiers: &[GroupDegradeTier]| -> bool {
-        let (tiered, _) = tui_tiered_buttons(&bar.buttons, tiers);
-        total_width(&tiered) <= width
-    };
-    if fits(&tiers) {
-        return tiers;
-    }
-    let group_indices: Vec<usize> = bar
-        .buttons
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| matches!(b, ToolbarButton::Group { .. }))
-        .map(|(i, _)| i)
-        .rev()
-        .collect();
-    for &idx in &group_indices {
-        let ToolbarButton::Group { items, .. } = &bar.buttons[idx] else {
-            continue;
-        };
-        let (full, icon_only) = group_full_and_icon_only_width(items);
-        if icon_only < full {
-            tiers[idx] = GroupDegradeTier::IconOnly;
-            if fits(&tiers) {
-                return tiers;
-            }
-        }
-    }
-    for &idx in &group_indices {
-        if !matches!(bar.buttons[idx], ToolbarButton::Group { .. }) {
-            continue;
-        }
-        tiers[idx] = GroupDegradeTier::Flat;
-        if fits(&tiers) {
-            return tiers;
-        }
-    }
-    tiers
-}
-
-/// `bar` as it actually paints inside `width` cells: unchanged when
-/// everything fits, otherwise degraded per-group per
-/// [`choose_group_tiers`], with [`Toolbar::focused_index`] and
-/// [`Toolbar::hovered_index`] both remapped to match (or cleared, for a
-/// flattened `Group`'s own now-nonexistent slot).
-///
-/// [`Toolbar::focused_group_child`] and [`Toolbar::hovered_group_child`]
-/// name their group by its index in [`Toolbar::buttons`] — the same index
-/// space [`Toolbar::focused_index`]/[`Toolbar::hovered_index`] use — so
-/// their `item` half is remapped through the same `index_map` those two
-/// fields use: unchanged for a group still at [`GroupDegradeTier::Full`]
-/// or `IconOnly` (only shifted if an earlier, now-flattened group spliced
-/// extra items in front of it), and cleared when the pair's own group
-/// flattened to [`GroupDegradeTier::Flat`] and so has no slot of its own
-/// — same as that group's own `focused_index`/`hovered_index` slot
-/// above.
+/// `bar` as it actually paints inside `width` cells — the terminal's own
+/// call into the shared, unit-agnostic [`super::toolbar_effective`]
+/// degrade ladder (see that function's own doc), fed [`tui_item_width`]
+/// as its measurer so every width it compares is in whole cells.
 fn tui_toolbar_effective(bar: &Toolbar, width: f32) -> Toolbar {
-    if !bar
-        .buttons
-        .iter()
-        .any(|b| matches!(b, ToolbarButton::Group { .. }))
-    {
-        return bar.clone();
-    }
-    let tiers = choose_group_tiers(bar, width);
-    if tiers.iter().all(|t| *t == GroupDegradeTier::Full) {
-        return bar.clone();
-    }
-    let (buttons, index_map) = tui_tiered_buttons(&bar.buttons, &tiers);
-    let remap = |i: Option<usize>| i.and_then(|i| index_map.get(i).copied().flatten());
-    let remap_group_child = |pair: Option<(usize, usize)>| {
-        pair.and_then(|(item, child)| remap(Some(item)).map(|item| (item, child)))
-    };
-    let mut effective = bar.clone();
-    effective.buttons = buttons;
-    effective.focused_index = remap(bar.focused_index);
-    effective.hovered_index = remap(bar.hovered_index);
-    effective.focused_group_child = remap_group_child(bar.focused_group_child);
-    effective.hovered_group_child = remap_group_child(bar.hovered_group_child);
-    effective
+    super::toolbar_effective(bar, width, tui_item_width)
 }
 
 /// Which row within `rows` [`super::cell_paint::draw_group_horizontal`]
 /// paints a [`ToolbarButton::Group`]'s `caption` text on, given the row
-/// the group's own content already paints on (`text_row`) and whether
-/// that group holds a [`crate::primitives::button::ButtonSize::Large`]
-/// child (`has_large_child`).
+/// the group's own content starts on (`text_row`) and how many rows that
+/// content spans (`content_rows` — [`super::group_content_rows`]).
 ///
 /// A plain group's content is one row (`text_row`), so the caption goes
 /// directly under it when `rows` has a second row to spare, otherwise
 /// directly over it, otherwise `None` (a single-row slot has no second
 /// row to spare — the caption silently doesn't paint, the same graceful
 /// degrade every other TUI chrome in this module falls back to under
-/// width pressure). A `Large` child's content is *two* rows
-/// (`text_row`, `text_row + 1` — the stacked icon and label), so its
-/// caption goes two rows under `text_row` when there's room, otherwise
-/// one row over it (never between the stacked pair), otherwise `None`.
+/// width pressure). Taller content — a
+/// [`crate::primitives::button::ButtonSize::Large`] child's icon over
+/// label, a [`ToolbarButton::Stack`]'s rows — puts the caption
+/// `content_rows` rows under `text_row` when there's room, otherwise one
+/// row over it (never between content rows), otherwise `None`.
 ///
 /// The single source of truth for "which row is the caption's" — both
 /// the paint path (which row to paint `caption` on, and which rows to
@@ -304,19 +79,11 @@ fn tui_toolbar_effective(bar: &Toolbar, width: f32) -> Toolbar {
 pub(super) fn group_caption_row(
     text_row: u16,
     rows: &std::ops::Range<u16>,
-    has_large_child: bool,
+    content_rows: u16,
 ) -> Option<u16> {
-    if has_large_child {
-        return if text_row + 2 < rows.end {
-            Some(text_row + 2)
-        } else if text_row > rows.start {
-            Some(text_row - 1)
-        } else {
-            None
-        };
-    }
-    if text_row + 1 < rows.end {
-        Some(text_row + 1)
+    let below = text_row + content_rows.max(1);
+    if below < rows.end {
+        Some(below)
     } else if text_row > rows.start {
         Some(text_row - 1)
     } else {
@@ -365,16 +132,22 @@ fn exclude_group_caption_rows(
         else {
             continue;
         };
-        let has_large_child = items
-            .iter()
-            .any(|item| matches!(item, ToolbarButton::Action { spec, .. } if super::is_large_action(spec)));
-        let Some(caption_row) = group_caption_row(text_row, &rows, has_large_child) else {
+        let content_rows = super::group_content_rows(items) as u16;
+        let Some(caption_row) = group_caption_row(text_row, &rows, content_rows) else {
             continue;
         };
         trim_caption_row(&mut vis.bounds, text_row, caption_row);
         for child in &mut vis.group_children {
             trim_caption_row(&mut child.bounds, text_row, caption_row);
         }
+        // Stacked buttons re-tile the carved span row by row rather than
+        // keeping whatever a per-row trim left of their original rows.
+        super::restack_group_children(
+            &mut vis.group_children,
+            items,
+            vis.bounds.y,
+            vis.bounds.height,
+        );
     }
 }
 
@@ -661,7 +434,7 @@ mod tests {
             buttons: vec![mk_nav_group("g1"), mk_nav_group("g2"), mk_nav_group("g3")],
             ..Default::default()
         };
-        let tiers = choose_group_tiers(&bar, 70.0);
+        let tiers = choose_group_tiers(&bar, 70.0, tui_item_width);
         assert_eq!(
             tiers,
             vec![
@@ -712,7 +485,7 @@ mod tests {
             buttons: vec![mk_nav_group("g1"), mk_nav_group("g2"), mk_nav_group("g3")],
             ..Default::default()
         };
-        let tiers = choose_group_tiers(&bar, 55.0);
+        let tiers = choose_group_tiers(&bar, 55.0, tui_item_width);
         assert_eq!(
             tiers,
             vec![
@@ -739,7 +512,7 @@ mod tests {
             buttons: vec![mk_nav_group("g1"), mk_nav_group("g2")],
             ..Default::default()
         };
-        let tiers = choose_group_tiers(&bar, 200.0);
+        let tiers = choose_group_tiers(&bar, 200.0, tui_item_width);
         assert_eq!(tiers, vec![GroupDegradeTier::Full, GroupDegradeTier::Full]);
         assert_eq!(tui_toolbar_effective(&bar, 200.0), bar);
     }
@@ -767,7 +540,7 @@ mod tests {
         // Full (27) doesn't fit; `g2`'s children have no icon so
         // `IconOnly` can't shrink it either (still 27) — only `Flat`
         // (24) does.
-        let tiers = choose_group_tiers(&bar, 25.0);
+        let tiers = choose_group_tiers(&bar, 25.0, tui_item_width);
         assert_eq!(
             tiers,
             vec![

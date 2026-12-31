@@ -11,6 +11,7 @@ Run against a built wheel/extension, e.g.:
 
 import json
 import pathlib
+import re
 
 import pytest
 
@@ -18,6 +19,8 @@ from quadraui import CodeEditorHandle
 from quadraui.app import App, CodeEditor, Column, Document
 
 _NO_MODS = {"shift": False, "ctrl": False, "alt": False, "cmd": False}
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 # One case list, shared verbatim with `quadraui-node`'s
 # `app_code_editor_node.test.ts` -- see that fixture's own `_comment` for
@@ -523,6 +526,57 @@ def test_edit_menu_click_undo_drives_the_document_with_no_keys_to_synthesize():
     assert doc.get_text() == "hello"
 
 
+def test_code_editor_mouse_press_places_the_cursor_through_the_real_app_harness():
+    """End-to-end (not the raw `CodeEditorHandle` fixture cases below):
+    a real click, routed through the app's own generic native-leaf
+    pointer routing exactly like a user's mouse would, places the cursor
+    -- proving `Document.handle_key`'s `app._focused_id == "ed"` gate
+    (the recipe `_editor_app` uses) covers a mouse press too, with no
+    extra wiring."""
+    from quadraui.testing import harness
+
+    doc = Document("hello world", "vscode", line_numbers=False)
+    app = _editor_app(doc)
+    ui = harness(app)
+    ui.click_at(2, 0)
+    assert doc.get_selection() == {"anchor": {"line": 0, "col": 2}, "head": {"line": 0, "col": 2}}
+
+
+def test_code_editor_mouse_drag_extends_the_selection_through_the_real_app_harness():
+    from quadraui.testing import harness
+
+    doc = Document("hello world", "vscode", line_numbers=False)
+    app = _editor_app(doc)
+    ui = harness(app)
+    ui.drag_at((0, 0), (10, 0))
+    assert doc.get_selection() == {"anchor": {"line": 0, "col": 0}, "head": {"line": 0, "col": 10}}
+
+
+def test_code_editor_double_click_selects_the_word_through_the_real_app_harness():
+    from quadraui.testing import harness
+
+    doc = Document("hello world", "vscode", line_numbers=False)
+    app = _editor_app(doc)
+    ui = harness(app)
+    ui.double_click_at(1, 0)
+    assert doc.get_selection() == {"anchor": {"line": 0, "col": 0}, "head": {"line": 0, "col": 5}}
+
+
+def test_code_editor_wheel_scroll_through_the_real_app_harness():
+    from quadraui.testing import harness
+
+    lines = [f"line{i:02}" for i in range(40)]
+    doc = Document("\n".join(lines), "vscode", line_numbers=False)
+    doc.set_viewport_size(5, 40)
+    app = _editor_app(doc)
+    ui = harness(app)
+    ui.focus("ed")
+    scroll_before = doc._handle.descriptor_json()["scroll_top"]
+    ui.scroll_at(2, 2, -1)
+    scroll_after = doc._handle.descriptor_json()["scroll_top"]
+    assert scroll_after > scroll_before
+
+
 @pytest.mark.parametrize("case", _HANDLE_EVENT_CASES, ids=lambda c: c["name"])
 def test_code_editor_handle_event_shared_cases(case):
     """Runs the language-neutral case list both bindings share --
@@ -548,6 +602,8 @@ def test_code_editor_handle_event_shared_cases(case):
         assert result["edits"] == expect["edits"], result
     if "edits_complete" in expect:
         assert result["edits_complete"] == expect["edits_complete"], result
+    if "selection" in expect:
+        assert result["selection"] == expect["selection"], result
 
 
 def test_document_line_numbers_kwarg_and_setter_without_a_render_override():
@@ -602,3 +658,382 @@ def test_code_editor_size_kwarg_drives_the_same_viewport_as_the_setter():
     app.push_event(_char("G"))
     app.step()
     assert doc._handle.descriptor_json()["scroll_top"] >= 45
+
+
+def test_document_wrap_defaults_off_and_set_wrap_marks_continuation_rows():
+    """`doc.get_wrap()` is `False` until `set_wrap(True)` -- once on, a
+    line longer than the narrow viewport produces a wrap-continuation
+    row (`EditorLine.is_wrap_continuation`) instead of scrolling off the
+    right edge."""
+    doc = Document("one two three four five six seven eight nine ten", "vim", line_numbers=False)
+    doc.set_viewport_size(5, 10)
+    assert doc.get_wrap() is False
+    lines = doc._handle.descriptor_json()["lines"]
+    assert not any(line["is_wrap_continuation"] for line in lines), lines
+
+    doc.set_wrap(True)
+    assert doc.get_wrap() is True
+    lines = doc._handle.descriptor_json()["lines"]
+    assert any(line["is_wrap_continuation"] for line in lines), lines
+
+
+def test_code_editor_wrap_kwarg_drives_the_same_state_as_the_setter():
+    doc = Document("a long line that needs wrapping", "vim", line_numbers=False)
+    doc.set_viewport_size(5, 10)
+    app = App(
+        10,
+        5,
+        view=lambda: Column(CodeEditor(doc, id="ed", keymap="vim", wrap=True)),
+        on_event=lambda e: app._focused_id == "ed" and doc.handle_key(e),
+    )
+    app.step()
+    assert doc.get_wrap() is True
+    lines = doc._handle.descriptor_json()["lines"]
+    assert any(line["is_wrap_continuation"] for line in lines), lines
+
+
+def test_document_fold_lifecycle_hides_and_reveals_lines_on_screen():
+    """`close_fold` hides its body from the rendered screen under the
+    always-visible header; `open_fold` reveals it again; `fold_at`
+    reports the region only while it's closed."""
+    doc = Document("one\ntwo\nthree\nfour\nfive", "vim")
+    assert doc.fold_at(0) is None
+
+    doc.close_fold(0, 2)
+    assert doc.fold_at(0) == {"start": 0, "end": 2}
+    app = _editor_app(doc)
+    assert app.screen_contains("one")
+    assert not app.screen_contains("two"), app.screen()
+    assert not app.screen_contains("three"), app.screen()
+    assert app.screen_contains("four")
+
+    doc.open_fold(0)
+    assert doc.fold_at(0) is None
+    app = _editor_app(doc)
+    assert app.screen_contains("two")
+    assert app.screen_contains("three")
+
+
+def test_document_toggle_fold_closes_then_reopens_a_defined_region():
+    doc = Document("one\ntwo\nthree\nfour", "vim")
+    doc.define_fold(0, 2)
+    assert doc.fold_at(0) is None, "defined, not yet closed"
+
+    assert doc.toggle_fold(0) is True
+    assert doc.fold_at(0) == {"start": 0, "end": 2}
+
+    assert doc.toggle_fold(0) is True
+    assert doc.fold_at(0) is None
+
+
+def test_document_open_all_folds_clears_every_closed_region_at_once():
+    doc = Document("one\ntwo\nthree\nfour\nfive\nsix", "vim")
+    doc.close_fold(0, 1)
+    doc.close_fold(3, 5)
+    doc.open_all_folds()
+    assert doc.fold_at(0) is None
+    assert doc.fold_at(3) is None
+
+
+def test_document_diagnostic_lifecycle_round_trips_and_paints_through_the_descriptor():
+    doc = Document("one\ntwo\nthree", "vim")
+    assert doc.get_diagnostics() == []
+
+    diagnostic_id = doc.set_diagnostic(1, 0, 1, 3, "error", "boom")
+    diagnostics = doc.get_diagnostics()
+    assert len(diagnostics) == 1
+    assert diagnostics[0]["id"] == diagnostic_id
+    assert diagnostics[0]["start"] == {"line": 1, "col": 0}
+    assert diagnostics[0]["end"] == {"line": 1, "col": 3}
+    assert diagnostics[0]["severity"] == "error"
+    assert diagnostics[0]["message"] == "boom"
+
+    lines = doc._handle.descriptor_json()["lines"]
+    assert len(lines[1]["diagnostics"]) == 1
+
+    assert doc.remove_diagnostic(diagnostic_id) is True
+    assert doc.remove_diagnostic(diagnostic_id) is False, "already removed"
+    assert doc.get_diagnostics() == []
+
+    doc.set_diagnostic(0, 0, 0, 1, "warning", "again")
+    doc.clear_diagnostics()
+    assert doc.get_diagnostics() == []
+
+
+def test_document_set_diagnostic_raises_for_an_unknown_severity():
+    doc = Document("one", "vim")
+    with pytest.raises(ValueError):
+        doc.set_diagnostic(0, 0, 0, 1, "catastrophic", "oops")
+
+
+def test_document_annotation_lifecycle_round_trips_and_paints_as_annotation_runs():
+    doc = Document("one\ntwo", "vim")
+    assert doc.get_annotations() == []
+
+    annotation_id = doc.set_annotation(0, "// blame: alice")
+    annotations = doc.get_annotations()
+    assert len(annotations) == 1
+    assert annotations[0]["id"] == annotation_id
+    assert annotations[0]["line"] == 0
+    assert annotations[0]["text"] == "// blame: alice"
+
+    lines = doc._handle.descriptor_json()["lines"]
+    assert len(lines[0]["annotation_runs"]) == 1
+    assert lines[1]["annotation_runs"] == []
+
+    assert doc.remove_annotation(annotation_id) is True
+    assert doc.get_annotations() == []
+
+    doc.set_annotation(1, "second")
+    doc.clear_annotations()
+    assert doc.get_annotations() == []
+
+
+def test_document_indent_width_round_trips_and_drives_the_descriptors_indent_guides():
+    doc = Document("fn main() {\n        let x = 1;\n}", "vim")
+    assert doc.get_indent_width() == 0, "no guides by default"
+    lines = doc._handle.descriptor_json()["lines"]
+    assert lines[1]["indent_guides"] == []
+
+    doc.set_indent_width(4)
+    assert doc.get_indent_width() == 4
+    lines = doc._handle.descriptor_json()["lines"]
+    assert lines[1]["indent_guides"] == [4]
+
+
+def test_code_editor_indent_width_kwarg_drives_the_same_state_as_the_setter():
+    doc = Document("fn main() {\n        let x = 1;\n}", "vim")
+    app = App(
+        40,
+        10,
+        view=lambda: Column(CodeEditor(doc, id="ed", keymap="vim", indent_width=4)),
+        on_event=lambda e: False,
+    )
+    app.step()
+    assert doc.get_indent_width() == 4
+
+
+def test_document_get_bracket_match_reports_the_pair_under_the_cursor():
+    from quadraui.testing import harness
+
+    doc = Document("fn main() {}", "vim", line_numbers=False)
+    assert doc.get_bracket_match() is None
+
+    app = _editor_app(doc)
+    ui = harness(app)
+    ui.click_at(10, 0)
+    assert doc.get_bracket_match() == {
+        "open": {"line": 0, "col": 10},
+        "close": {"line": 0, "col": 11},
+    }
+
+
+def test_document_open_search_cancel_and_prompt_state_round_trip():
+    """`Document.open_search`/`cancel_prompt` open and close the built-in
+    search prompt with no key to synthesize, and `get_prompt_kind`/
+    `get_prompt_input`/`get_prompt_cursor` report `None` with no prompt
+    open, then track every character `handle_key` types into it
+    afterwards."""
+    doc = Document("one\ntwo", "vim")
+    assert doc.get_prompt_kind() is None
+    assert doc.get_prompt_input() is None
+    assert doc.get_prompt_cursor() is None
+
+    doc.open_search(True)
+    assert doc.get_prompt_kind() == "search_forward"
+    assert doc.get_prompt_input() == ""
+    assert doc.get_prompt_cursor() == 0
+
+    doc.handle_key(_char("o"))
+    doc.handle_key(_char("n"))
+    assert doc.get_prompt_input() == "on"
+    assert doc.get_prompt_cursor() == 2
+
+    doc.cancel_prompt()
+    assert doc.get_prompt_kind() is None, "cancel closes the prompt"
+    assert doc.get_prompt_input() is None
+    assert doc.get_prompt_cursor() is None
+
+
+def test_document_open_search_backward_reports_the_backward_kind():
+    doc = Document("one", "vim")
+    doc.open_search(False)
+    assert doc.get_prompt_kind() == "search_backward"
+
+
+def test_document_search_submitted_with_enter_jumps_the_cursor_to_the_match():
+    """A search opened through `open_search`, typed into via ordinary
+    `handle_key` calls, then submitted with Enter, jumps the cursor to the
+    match and closes the prompt -- the same engine path a raw `/`
+    keystroke would drive, just opened without one. Only the vim keymap's
+    own grammar actually runs a submitted search; `open_search` itself
+    tracks the same transient state under either keymap."""
+    doc = Document("foo bar foo", "vim")
+    doc.open_search(True)
+    for c in "bar":
+        doc.handle_key(_char(c))
+    assert doc.handle_key(_named("Enter")) is True
+    assert doc.get_prompt_kind() is None, "submitting closes the prompt"
+    assert doc.get_selection() == {
+        "anchor": {"line": 0, "col": 4},
+        "head": {"line": 0, "col": 4},
+    }
+
+
+def test_code_editor_ctrl_f_opens_search_through_the_real_app_harness():
+    """A host wiring `Ctrl-F` to `doc.open_search(True)` in its own
+    `on_event` (as `code_editor_demo.py` does) opens the prompt with no
+    `/` key to synthesize, through the same real `App`/`on_event` path
+    every other editor input test drives."""
+    doc = Document("needle in a haystack", "vim")
+
+    def on_event(event):
+        press = event.get("KeyPressed") if isinstance(event, dict) else None
+        if press is not None and press["key"].get("Char") == "f" and press["modifiers"].get("ctrl"):
+            doc.open_search(True)
+            return True
+        return app._focused_id == "ed" and doc.handle_key(event)
+
+    app = App(40, 10, view=lambda: Column(CodeEditor(doc, id="ed", keymap="vim")), on_event=on_event)
+    _focus(app, "ed")
+    assert doc.get_prompt_kind() is None
+
+    app.push_event({"KeyPressed": {"key": {"Char": "f"}, "modifiers": {**_NO_MODS, "ctrl": True}, "repeat": False}})
+    app.step()
+    assert doc.get_prompt_kind() == "search_forward"
+
+
+def _parity_table_method_names(column: int) -> list:
+    """Every lowercase-leading method name in `column` (0-indexed, after the
+    leading `|`) of every data row of `docs/CODE_EDITOR_BINDING_PARITY.md`'s
+    table -- `quadraui-node`'s own test parses the same file for its own
+    column. A cell naming more than one method (`` `a` / `b` ``) contributes
+    both; a cell naming a constructor or free function (`` `Document()` ``,
+    `` `new Document()` ``, `` `CodeEditor(keymap=)` ``) contributes nothing
+    -- those aren't a `Document` instance method, so there is nothing on
+    `Document` to check them against (a free identifier starts uppercase,
+    or `new `, in every row this table has today)."""
+    text = (_REPO_ROOT / "docs" / "CODE_EDITOR_BINDING_PARITY.md").read_text()
+    names = []
+    for line in text.splitlines():
+        if not line.startswith("|") or set(line.replace("|", "").strip()) <= {"-", " ", ":"}:
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) <= column or cells[0].startswith("`EditorWidget`"):
+            continue
+        for part in cells[column].split("/"):
+            part = part.strip().strip("`").strip()
+            if part.startswith("new "):
+                continue
+            match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", part)
+            if match and match.group(1)[0].islower():
+                names.append(match.group(1))
+    return names
+
+
+def test_code_editor_binding_parity_table_names_a_real_method_in_both_bindings():
+    """`docs/CODE_EDITOR_BINDING_PARITY.md`'s Python column names a real
+    `Document` method -- a row can't drift from the binding it describes."""
+    names = _parity_table_method_names(1)
+    assert names, "the parity table's Python column produced no method names to check"
+    for name in names:
+        assert hasattr(Document, name), f"docs/CODE_EDITOR_BINDING_PARITY.md names Document.{name}, which doesn't exist"
+
+
+def _split_app(left, right, *, right_read_only=None):
+    """Two `CodeEditor`s side by side in one column, `left` focused by id
+    `"left"` and `right` by `"right"`, each forwarding only its own
+    focused events."""
+
+    def on_event(event):
+        if app._focused_id == "left":
+            return left.handle_key(event)
+        if app._focused_id == "right":
+            return right.handle_key(event)
+        return False
+
+    app = App(
+        40,
+        12,
+        view=lambda: Column(
+            CodeEditor(left, id="left", keymap="vim"),
+            CodeEditor(right, id="right", keymap="vim", read_only=right_read_only),
+        ),
+        on_event=on_event,
+    )
+    return app
+
+
+def test_document_share_renders_one_buffer_in_two_code_editors():
+    doc = Document("hello", "vim")
+    other = doc.share()
+    assert doc.shares_document_with(other)
+    assert not doc.shares_document_with(Document("hello", "vim"))
+    app = _split_app(doc, other)
+    _focus(app, "left")
+    app.push_event(_char("i"))
+    app.step()
+    _type(app, "AB")
+    assert other.get_text() == "ABhello", "the shared document sees the left pane's edit"
+    assert app.screen().count("ABhello") == 2, app.screen()
+
+    _focus(app, "right")
+    app.push_event(_char("x"))
+    app.step()
+    # The left pane's insert at the right pane's cursor pushed that cursor
+    # along with the text, so `x` there deletes the `h` after "AB".
+    assert doc.get_text() == "ABello", "an edit through the right pane lands in the left one too"
+    assert app.screen().count("ABello") == 2, app.screen()
+    assert doc.get_mode_label() == "Insert"
+    assert other.get_mode_label() != "Insert", "each pane keeps its own mode"
+
+
+def test_code_editor_read_only_refuses_typing_but_a_shared_sibling_still_edits():
+    doc = Document("hello", "vim")
+    viewer = doc.share()
+    app = _split_app(doc, viewer, right_read_only=True)
+    app._render()
+    assert viewer.get_read_only()
+    assert not doc.get_read_only()
+
+    _focus(app, "right")
+    app.push_event(_char("x"))
+    app.step()
+    assert viewer.get_text() == "hello", "x in a read-only pane deletes nothing"
+    assert not viewer.paste("zz")
+    assert not viewer.undo()
+    app.push_event(_char("l"))
+    app.step()
+    assert viewer.get_selection()["head"] == {"line": 0, "col": 1}, "navigation still works"
+
+    _focus(app, "left")
+    app.push_event(_char("x"))
+    app.step()
+    assert doc.get_text() == "ello"
+    assert viewer.get_text() == "ello", "the read-only pane shows the writable one's edit"
+
+    viewer.set_read_only(False)
+    assert not viewer.get_read_only()
+    viewer.set_text("loaded")
+    assert doc.get_text() == "loaded"
+
+
+def test_document_read_only_handle_event_reports_no_text_change():
+    doc = Document("hello", "vscode")
+    doc.set_read_only(True)
+    result = doc._handle.handle_event(_char("Z"), include_text=False)
+    assert result["consumed"]
+    assert not result["text_changed"]
+    assert result["edits"] == []
+    assert result["message"]
+    assert doc.get_text() == "hello"
+
+
+def test_every_public_document_method_has_a_parity_table_row():
+    """The reverse of the check above: every public `Document` method is
+    named in the parity table's Python column, so a capability can't
+    reach this binding without a row in the table."""
+    documented = set(_parity_table_method_names(1))
+    public = {name for name in vars(Document) if not name.startswith("_") and callable(getattr(Document, name))}
+    missing = sorted(public - documented)
+    assert not missing, f"Document methods with no row in docs/CODE_EDITOR_BINDING_PARITY.md: {missing}"

@@ -81,6 +81,24 @@ impl MarkSet {
             mark.range = shift_range_for_edit(mark.range, edit);
         }
     }
+
+    /// Replaces this set's marks with `snapshot`'s own — [`crate::Document`]
+    /// undo/redo's own path, rather than a plain assignment of the cloned
+    /// `MarkSet` a jump to an older/newer snapshot carries.
+    ///
+    /// `next_id` only ever moves forward: it becomes
+    /// `max(self.next_id, snapshot.next_id)`, never `snapshot.next_id`
+    /// outright. An id minted after `snapshot` was taken (by an edit this
+    /// jump undoes, or by a mark set outside the undo group the jump
+    /// crosses) stays retired even though the mark it named is gone from
+    /// the restored set — so [`Self::insert`] can never hand that id back
+    /// out and have it alias a mark some other caller (a host's highlight,
+    /// `crate::ex`'s own `ExState::named_marks`) still holds under it.
+    pub fn restore(&mut self, snapshot: MarkSet) {
+        let next_id = self.next_id.max(snapshot.next_id);
+        self.marks = snapshot.marks;
+        self.next_id = next_id;
+    }
 }
 
 fn shift_range_for_edit(range: Range, edit: &Edit) -> Range {
@@ -213,5 +231,40 @@ mod tests {
         let id = marks.insert(range((0, 0), (0, 2)), None);
         marks.notify_edit(&Edit::delete(range((0, 5), (0, 8))));
         assert_eq!(marks.get(id).unwrap().range, range((0, 0), (0, 2)));
+    }
+
+    #[test]
+    fn restore_never_lets_next_id_move_backward() {
+        // Mirrors `crate::Document::restore` jumping back to a snapshot
+        // taken before a mark a caller still holds an id for was created.
+        let mut marks = MarkSet::new();
+        let snapshot = marks.clone(); // next_id == 0, no marks.
+        let stale_id = marks.insert(range((0, 0), (0, 1)), None); // next_id -> 1.
+
+        marks.restore(snapshot);
+
+        // The restored set has no marks (the snapshot predates the one
+        // above), so the id the caller is still holding doesn't resolve...
+        assert!(marks.get(stale_id).is_none());
+        // ...but a new mark never reuses that id, so a caller holding
+        // `stale_id` under some other name can never have it start
+        // resolving to an unrelated mark this inserts next.
+        let new_id = marks.insert(range((0, 2), (0, 3)), None);
+        assert_ne!(new_id, stale_id);
+    }
+
+    #[test]
+    fn restore_still_moves_next_id_forward_when_the_snapshot_is_newer() {
+        // A redo (or any jump to a snapshot taken later) should still pick
+        // up that snapshot's higher `next_id`, not get stuck behind it.
+        let mut marks = MarkSet::new();
+        let mut newer = marks.clone();
+        newer.insert(range((0, 0), (0, 1)), None);
+        newer.insert(range((0, 2), (0, 3)), None); // newer.next_id == 2.
+
+        marks.restore(newer.clone());
+        assert_eq!(marks, newer);
+        let next = marks.insert(range((0, 4), (0, 5)), None);
+        assert_eq!(next, MarkId(2));
     }
 }

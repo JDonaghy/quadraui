@@ -4,7 +4,7 @@ name = "quadraui-binding-core"
 # both the crate's and every binding leaf's own patch — see
 # `quadraui/docs/decisions/BINDING_VERSION_POLICY.md`. Checked in CI by
 # `scripts/release_decide.py check-binding-versions`.
-version = "0.26.0"
+version = "0.27.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -90,7 +90,7 @@ schema = ["quadraui/schema", "dep:schemars"]
 # check-binding-versions` fails the bump PR if this line ever drifts from
 # the other two.
 #
-quadraui = { path = "../quadraui", version = "0.26", default-features = false }
+quadraui = { path = "../quadraui", version = "0.27", default-features = false }
 # Optional, pulled in by this crate's own `tui` feature:
 # `ScriptedPrimitive::paint_cells` (`scripted.rs`) names
 # `ratatui::buffer::Buffer` by type, the exact signature
@@ -105,7 +105,7 @@ ratatui = { version = "0.30", optional = true }
 # `quadraui_editor` (see `quadraui::app`'s own `pub use`) but not
 # `quadraui-text`. Same path/version `quadraui/Cargo.toml` depends on, so
 # it's always the same crate, never a second copy.
-quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
+quadraui-text = { version = "0.2.0", path = "../quadraui-text" }
 # `code_editor.rs`'s own dependency, not `quadraui`'s re-export: resolving
 # `CodeEditorHandle`'s `language` string to a `SyntaxLanguage`
 # (`from_language_id`/`from_name`) needs this crate directly. Default
@@ -113,7 +113,7 @@ quadraui-text = { version = "0.1.0", path = "../quadraui-text" }
 # `quadraui`'s own `syntax` feature compiles in for its demo) — a
 # general-purpose binding's `language=` should cover whatever a host's
 # file is in, not just the grammars one in-tree example exercises.
-quadraui-syntax = { version = "0.1.1", path = "../quadraui-syntax", optional = true }
+quadraui-syntax = { version = "0.2.0", path = "../quadraui-syntax", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 # The decode medium for every entry point in `wire.rs` (via `wire::materialize`,
 # a `serde_json::Value`-producing `Visitor` with two deltas from `Value`'s own

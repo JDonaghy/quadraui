@@ -275,7 +275,7 @@ use serde_json::Value as JsonValue;
 use quadraui::shell::ShellRequest;
 use quadraui::shell_adapter::{shell_app_logic, ShellHost};
 use quadraui::tui::testing::{driver_with_shell, TuiDriver};
-use quadraui::tui::{RunConfig, StepOutcome, TuiRunner};
+use quadraui::tui::{RunConfig, StepOutcome, TuiBackend, TuiRunner};
 use quadraui::DrawsPrimitives;
 use quadraui::{
     A11yChild, A11yInfo, AppLogic, Backend, BackendCaps, BottomPanelEvent, CanvasRegion,
@@ -321,10 +321,10 @@ use quadraui_binding_core::{
     set_app_identifier, set_as_default_protocol_client, set_dock_menu, set_jump_list,
     set_login_item, step_driver, take_pending_error as core_take_pending_error,
     text_display_from_lines, theme_color_value, thumbnail_for_path, update_apply_on_quit,
-    update_check_for_update, update_download_and_stage, validate_style_set_name,
-    widget_state_snapshot, window_close_reaction, with_tray, with_window, BindingHost, DecodeError,
-    DragGestureWireEvent, ErasedShellDriver, EventSink, GuardedFailure, HitDetail,
-    InteractionEngine, OverrideError, RenderOutput, ScriptWidget, ScriptedA11y,
+    update_check_for_update, update_download_and_stage, validate_content_bearing_overlay,
+    validate_style_set_name, widget_state_snapshot, window_close_reaction, with_tray, with_window,
+    BindingHost, DecodeError, DragGestureWireEvent, ErasedShellDriver, EventSink, GuardedFailure,
+    HitDetail, InteractionEngine, OverrideError, RenderOutput, ScriptWidget, ScriptedA11y,
     ScriptedConstraints, ScriptedInputEvent, ScriptedPaint, ScriptedPrimitive, ScriptedProps,
     ScriptedSize, ScriptedState, ServiceError, ShellRequests, StyleContext, UpdateInfoWire,
     WindowCloseHandling,
@@ -927,6 +927,10 @@ impl ShellApp for ShellContent {
         self.0.render_in(backend, main, &extras);
     }
 
+    fn paints_title_bar(&self) -> bool {
+        self.0.title_bar_callback.is_some()
+    }
+
     fn handle(
         &mut self,
         event: UiEvent,
@@ -1033,8 +1037,9 @@ impl NodeAppLogic {
             &self.host.wire_diagnostics,
         );
         drop(ctx_scope);
-        // `App.showDialog`'s own re-walk of its content, queued by the
-        // callback just above (via `QuiAppActions::setLayoutDialogContent`)
+        // `App.showDialog`/`App.showPopover`'s own re-walk of its content,
+        // queued by the callback just above (via
+        // `QuiAppActions::setLayoutDialogContent`/`setPopoverContent`)
         // every render while the dialog stays open, applied here -- not
         // left for `flush_deferred_actions`'s own post-dispatch drain --
         // so the overlay this same frame's `render_overlays` call paints
@@ -1045,7 +1050,7 @@ impl NodeAppLogic {
             &self.engine,
             &self.host,
             &theme,
-            "showDialog",
+            "showDialog/showPopover",
         ) {
             record_error(&self.pending_error, deferred_error_to_napi(err));
         }
@@ -2476,6 +2481,23 @@ fn service_result(what: &str, result: quadraui::ServiceResult<()>) -> Result<()>
     result.map_err(|err| internal_error(format!("{what}: {err:?}")))
 }
 
+/// Runs `f` against the lazily constructed, lifetime-persistent clipboard
+/// [`TuiBackend`] behind `cell` -- shared by [`QuiApp`]'s own clipboard
+/// methods (`clipboard.rs`) and [`QuiAppActions`]'s own clipboard methods,
+/// which hold a clone of the same `Rc` so a handler can reach the clipboard
+/// without re-borrowing the `QuiApp` napi-rs instance itself. The napi-rs
+/// analog of `quadraui-py`'s own `with_clipboard_backend`; see [`QuiApp`]'s
+/// `clipboard` field doc for why the backend is constructed once and kept
+/// alive rather than fresh per call.
+fn with_clipboard_backend<R>(
+    cell: &Rc<RefCell<Option<TuiBackend>>>,
+    f: impl FnOnce(&TuiBackend) -> R,
+) -> R {
+    let mut slot = cell.borrow_mut();
+    let backend = slot.get_or_insert_with(TuiBackend::new);
+    f(backend)
+}
+
 /// Mirrors [`invalid_descriptor_error`] for a byte buffer whose length
 /// doesn't match the `width`/`height` it's supposed to encode --
 /// [`QuiApp::clipboard_write_image`]'s own check -- the napi-rs analog of
@@ -2681,6 +2703,47 @@ fn rect_to_json(rect: Rect) -> serde_json::Value {
         "y": rect.y as f64,
         "width": rect.width as f64,
         "height": rect.height as f64,
+    })
+}
+
+/// `shell`'s activity bar as the wire-shaped JSON node
+/// [`QuiApp::activity_bar_wire`] returns: one `{"id", "text", "title",
+/// "is_active", "is_keyboard_selected"}` entry per panel/bottom item,
+/// zipped from [`quadraui::ShellView::panels`]/`bottom_items` (which carry
+/// each panel's `title`) against [`quadraui::ShellView::build_activity_bar`]'s
+/// resolved [`quadraui::ActivityItem`]s (which carry `tooltip`, `is_active`
+/// and `is_keyboard_selected`) -- the two sides are built from the same
+/// `panels`/`bottom_items` vectors in the same order, so the zip always
+/// pairs a definition with its own built item.
+fn activity_bar_wire_json(shell: &quadraui::ShellView) -> serde_json::Value {
+    let bar = shell.build_activity_bar();
+    let item_json = |def: &quadraui::PanelDefinition, item: &quadraui::ActivityItem| {
+        serde_json::json!({
+            "id": def.id.as_str(),
+            "text": item.tooltip,
+            "title": def.title,
+            "is_active": item.is_active,
+            "is_keyboard_selected": item.is_keyboard_selected,
+        })
+    };
+    let top_items: Vec<_> = shell
+        .panels
+        .iter()
+        .zip(bar.top_items.iter())
+        .map(|(def, item)| item_json(def, item))
+        .collect();
+    let bottom_items: Vec<_> = shell
+        .bottom_items
+        .iter()
+        .zip(bar.bottom_items.iter())
+        .map(|(def, item)| item_json(def, item))
+        .collect();
+    serde_json::json!({
+        "activity_bar": {
+            "id": bar.id.as_str(),
+            "top_items": top_items,
+            "bottom_items": bottom_items,
+        }
     })
 }
 
@@ -2958,6 +3021,11 @@ impl QuiShellControl {
 /// records the already-decoded action on a queue shared with the owning
 /// `QuiApp`, rather than applying it right away; `viewport` instead reads
 /// a cached value shared the same way, with no queue involved at all.
+/// `clipboardReadText`/`clipboardWriteText`/`clipboardReadPrimarySelection`/
+/// `clipboardReadImage` (`clipboard.rs`) are a third shape: see
+/// [`QuiAppActions::clipboard_write_text`]'s own doc for why those apply
+/// straight through the shared clipboard backend instead of either of the
+/// above.
 ///
 /// Call `QuiApp::actions()` once up front, from top-level script code, and
 /// share the result with whatever closure is registered as the event/tick
@@ -2973,6 +3041,10 @@ pub struct QuiAppActions {
     /// Shares [`QuiApp::viewport_cache`] -- see [`ViewportCache`]'s own
     /// doc and [`QuiAppActions::viewport`] (`metrics.rs`).
     viewport_cache: ViewportCache,
+    /// Shares `QuiApp`'s own lazily constructed clipboard [`TuiBackend`] --
+    /// see that field's doc comment on [`QuiApp`] for why clipboard access
+    /// never needs to go through `queue`.
+    clipboard: Rc<RefCell<Option<TuiBackend>>>,
 }
 
 #[napi]
@@ -3452,6 +3524,24 @@ pub struct QuiApp {
     /// with every [`QuiAppWaker`] handle [`Self::waker`] has ever returned
     /// -- see [`WakeNotify`]'s own doc.
     wake_notify: WakeNotify,
+    /// Lazily constructed on the first `clipboardReadText`/
+    /// `clipboardWriteText`/... call and then kept alive for this
+    /// `QuiApp`'s whole lifetime, independent of whether `startTui`/
+    /// `startNative` is (or has ever been) running. [`TuiBackend`]'s
+    /// wrapped `TuiClipboard` holds an `arboard::Clipboard` handle that
+    /// must stay alive for its Linux X11/Wayland clipboard-serving thread
+    /// to keep running: constructing and dropping a fresh `TuiBackend` per
+    /// call would risk the clipboard being silently cleared again right
+    /// after a write.
+    ///
+    /// `Rc<RefCell<..>>`, not a bare field, so [`QuiApp::actions`] can hand
+    /// a [`QuiAppActions`] a clone of the same cell: clipboard access never
+    /// touches `self.driver` (the live `(Backend, NodeAppLogic)` pair a
+    /// handler's own dispatch already holds borrowed), so
+    /// `QuiAppActions`'s clipboard methods apply straight through this
+    /// cell instead of going through the deferred-action queue every other
+    /// `QuiAppActions` method uses.
+    clipboard: Rc<RefCell<Option<TuiBackend>>>,
 }
 
 #[napi]
@@ -3564,6 +3654,22 @@ impl QuiApp {
         Ok(())
     }
 
+    /// The shell chrome's activity bar, as a wire-shaped JSON node --
+    /// `{"activity_bar": {"id", "top_items", "bottom_items"}}`, each item
+    /// `{"id", "text", "title", "is_active", "is_keyboard_selected"}` --
+    /// or `null` on a plain app with no shell config. `js/testing.ts`'s
+    /// `Harness` folds this into the same widget tree a sidebar/bottom-panel
+    /// region gets, so a panel row is addressable by `id`/`text` the way a
+    /// sidebar-tab click already is, instead of only by the single-cell
+    /// glyph `clickText` hits.
+    #[napi(js_name = "activityBarWire")]
+    pub fn activity_bar_wire(&self) -> Option<serde_json::Value> {
+        match self.driver.app() {
+            AppHost::Plain(_) => None,
+            AppHost::Shell(host) => Some(activity_bar_wire_json(host.shell_view())),
+        }
+    }
+
     /// A handle for changing the shell from app code: show or hide the
     /// sidebar and bottom panel, switch the sidebar panel or bottom-panel
     /// tab. Safe to call from any callback (like [`Self::actions`] it only
@@ -3594,6 +3700,7 @@ impl QuiApp {
             live_exited: Cell::new(false),
             current_waker,
             wake_notify: Arc::new(Mutex::new(None)),
+            clipboard: Rc::new(RefCell::new(None)),
         })
     }
 
@@ -3678,6 +3785,43 @@ impl QuiApp {
     #[napi]
     pub fn step(&mut self, env: Env) -> Result<bool> {
         self.guarded(env, |app| app.step_once())
+    }
+
+    /// Flushes [`Self::driver`]'s deferred-action/dialog queues against
+    /// the current frame and repaints if anything applied -- the same
+    /// [`flush_deferred_actions`]/[`flush_deferred_dialogs`] drain
+    /// [`NodeAppLogic::handle`]/[`NodeAppLogic::tick`] run right after a
+    /// dispatch, called here directly against [`Self::driver`]'s own
+    /// backend/logic rather than through either of those, so this never
+    /// runs a registered tick handler the way an empty-queue [`Self::step`]
+    /// would. Exists for `actions.setFocus`'s own one-shot queued move
+    /// (`LayoutOptions.autoFocus`'s first-render call, `js/app/runtime.ts`'s
+    /// `_renderOnce`): a live `startTui`/`startNative` session already
+    /// settles that move in the background, ticking long before a real key
+    /// could physically arrive, but a headless caller with nothing else
+    /// queued never ticks at all until its first dispatch -- by which
+    /// point that dispatch's own key has already been routed with no
+    /// focus to receive it. `js/testing.ts`'s `Harness` calls this once
+    /// right after its first render for exactly that reason. Returns
+    /// whether anything was applied. Raises `LiveRunnerActiveError` while
+    /// `startTui`/`startNative` is active -- see [`Self::screen`]'s doc.
+    #[napi]
+    pub fn settle(&mut self, env: Env) -> Result<bool> {
+        self.check_not_live()?;
+        self.guarded(env, |app| {
+            let applied = {
+                let (backend, host) = app.driver.parts_mut();
+                let logic = host.logic_mut();
+                let applied = flush_deferred_actions(backend, logic);
+                flush_deferred_dialogs(backend, logic) || applied
+            };
+            take_pending_error(app.driver.app_mut().logic_mut())?;
+            if applied {
+                app.driver.render();
+                take_pending_error(app.driver.app_mut().logic_mut())?;
+            }
+            Ok(applied)
+        })
     }
 
     /// Runs up to `max_steps` steps (default 1). Stops early once the app
@@ -3867,6 +4011,7 @@ impl QuiApp {
             queue: Rc::clone(&self.driver.app().logic().deferred_actions),
             dialogs: Rc::clone(&self.driver.app().logic().deferred_dialogs),
             viewport_cache: Rc::clone(&self.driver.app().logic().viewport_cache),
+            clipboard: Rc::clone(&self.clipboard),
         })
     }
 
@@ -3953,6 +4098,52 @@ impl QuiApp {
         };
         let rect = quadraui::primitive::with_painted_widgets(|painted| {
             painted.painted_sub_rect(&bar_id, part.sub_target())
+        })?;
+        Some(rect_to_json(rect))
+    }
+
+    /// The absolute rect of one activity-bar row this frame -- a panel's
+    /// or bottom item's own icon cell, by its panel `id` -- resolved
+    /// through the same painted-layout sub-rect record
+    /// [`Self::toolbar_button_rect`] reads.
+    ///
+    /// The `SubTarget` index a row answers to is its position in *this
+    /// frame's own* [`quadraui::primitives::activity_bar::ActivityBarLayout::hit_regions`]
+    /// (same order as `visible_items`, which
+    /// [`quadraui::primitives::activity_bar::ActivityBar::sub_regions`] enumerates
+    /// verbatim), not `bottom_items.len() + <panel index>`: a bar that
+    /// overflows a short viewport drops whichever rows don't fit
+    /// ([`quadraui::primitives::activity_bar::ActivityBar::layout`] skips
+    /// non-`Action` items and any row clipped to zero height), so a
+    /// fixed arithmetic offset would point at the wrong row -- or the
+    /// wrong panel's rect entirely -- once a row upstream of `id` is
+    /// missing. Reading the actual painted
+    /// [`quadraui::primitives::activity_bar::ActivityBarPrimitiveLayout`]
+    /// back out via [`quadraui::primitive::PaintedWidgets::painted_layout`]
+    /// finds `id`'s real row, or correctly answers `None` when that row
+    /// didn't paint this frame.
+    ///
+    /// `null` on a plain app with no shell config, when `id` names
+    /// neither a panel nor a bottom item, or when the row isn't currently
+    /// on screen. `js/testing.ts`'s `Harness.clickPanel` clicks through
+    /// this, so a panel switch in a test is driven the same real
+    /// mouse-click round trip every other click helper uses.
+    #[napi(js_name = "activityBarItemRect")]
+    pub fn activity_bar_item_rect(&self, id: String) -> Option<serde_json::Value> {
+        let AppHost::Shell(_) = self.driver.app() else {
+            return None;
+        };
+        let target = WidgetId::new(id);
+        let bar_id = WidgetId::new(quadraui::compose::app_shell::APP_SHELL_ACTIVITY_BAR_ID);
+        let rect = quadraui::primitive::with_painted_widgets(|painted| {
+            let (_, layout) = painted.painted_layout(&bar_id)?;
+            let bar_layout = layout
+                .downcast_ref::<quadraui::primitives::activity_bar::ActivityBarPrimitiveLayout>(
+            )?;
+            let idx = bar_layout.layout.hit_regions.iter().position(|(_, hit)| {
+                matches!(hit, quadraui::ActivityBarHit::Item(hit_id) if *hit_id == target)
+            })?;
+            painted.painted_sub_rect(&bar_id, quadraui::interactive::SubTarget(idx as u64))
         })?;
         Some(rect_to_json(rect))
     }

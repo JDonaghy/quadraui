@@ -114,6 +114,64 @@ fn action_content_cells(icon: Option<&str>, label: &str, key_hint: Option<&str>)
     cells
 }
 
+/// A non-`Large` [`ToolbarButton::SplitButton`]'s cells: its primary
+/// action's `[ icon label ` then `│▾]` — the divider, then the chevron
+/// in the two-cell strip [`super::SPLIT_CHEVRON_CELLS`] reserves.
+fn split_button_cells(icon: Option<&str>, label: &str) -> Vec<char> {
+    let mut cells = vec!['[', ' '];
+    cells.extend(action_content_cells(icon, label, None));
+    cells.extend([' ', '\u{2502}', '\u{25BE}', ']']);
+    cells
+}
+
+/// A [`ToolbarButton::Combo`]'s `[value ▾]` cells, exactly `width` cells
+/// wide: the value (cut short with `…` when it doesn't fit) padded so the
+/// chevron and closing bracket always sit on the slot's trailing edge.
+/// A slot narrower than four cells paints only as much of `[▾]` as fits.
+fn combo_cells(value: &str, width: u16) -> Vec<char> {
+    if width < 4 {
+        return ['[', '\u{25BE}', ']']
+            .into_iter()
+            .take(width as usize)
+            .collect();
+    }
+    let budget = width - 4;
+    let (count, truncated, used) = fit_chars_to_cells(value, budget);
+    let mut cells = vec!['['];
+    cells.extend(value.chars().take(count as usize));
+    if truncated {
+        cells.push('\u{2026}');
+    }
+    let used = if truncated { used } else { used.min(budget) };
+    cells.extend(std::iter::repeat_n(
+        ' ',
+        budget.saturating_sub(used) as usize,
+    ));
+    cells.extend([' ', '\u{25BE}', ']']);
+    cells
+}
+
+/// Put `cells` on `row` from `x`, wide-char aware, stopping before the
+/// first glyph that would cross `max_w` cells.
+fn put_cells(
+    surface: &mut dyn CellSurface,
+    x: u16,
+    row: u16,
+    max_w: u16,
+    cells: impl IntoIterator<Item = char>,
+    style: CellStyle,
+) {
+    let mut col: u16 = 0;
+    for ch in cells {
+        let cw = char_cell_width(ch);
+        if col + cw > max_w {
+            break;
+        }
+        surface.put_char(x + col, row, ch, style);
+        col += cw;
+    }
+}
+
 /// Draw a [`Toolbar`] into `area` on `surface`. Returns the layout for host
 /// click dispatch.
 ///
@@ -285,6 +343,12 @@ fn draw_toolbar_item(
                 crate::primitives::button::ButtonVariant::Warning => Some(theme.warning_fg),
                 _ => None,
             });
+            // `ButtonSpec::indicator`'s cell degrade: tint the icon's
+            // own cell background rather than painting a spare row — see
+            // `button::cell_paint::paint`'s matching treatment for a
+            // standalone `Button`. Suppressed while disabled, same as
+            // that painter.
+            let indicator = spec.as_ref().and_then(|s| s.indicator).filter(|_| *enabled);
             // Priority: pressed > hovered > focused > is_active > enabled > intent.
             let (cell_fg, cell_bg) = if !*enabled {
                 (muted, bar_bg)
@@ -327,6 +391,7 @@ fn draw_toolbar_item(
                         label,
                         cell_fg,
                         cell_bg,
+                        indicator,
                     );
                 } else {
                     draw_stacked_action_fallback_row(
@@ -356,15 +421,28 @@ fn draw_toolbar_item(
             cells.push(' ');
             cells.push(']');
 
+            // The icon's own cell range within `cells` -- always leading
+            // right after `[ ` (index 2), since this path never honours
+            // `ButtonIconPosition::Trailing` (see `intent_fg`'s own doc
+            // above). `indicator`'s bar degrades to tinting just these
+            // cells' background, the same treatment the stacked `Large`
+            // painter below and `button::cell_paint::paint` both use.
+            let icon_cells = 2..2 + icon.as_deref().map_or(0, |s| s.chars().count());
+
             // Paint text on the vertically-centred row, advancing
             // by the wide-char-aware cell width of each glyph.
             let mut col: u16 = 0;
-            for ch in cells {
+            for (i, ch) in cells.into_iter().enumerate() {
                 let cw = char_cell_width(ch);
                 if col + cw > item_w {
                     break;
                 }
-                surface.put_char(item_x + col, text_row, ch, solid_style(cell_fg, cell_bg));
+                let bg = if icon_cells.contains(&i) {
+                    indicator.unwrap_or(cell_bg)
+                } else {
+                    cell_bg
+                };
+                surface.put_char(item_x + col, text_row, ch, solid_style(cell_fg, bg));
                 col += cw;
             }
         }
@@ -395,8 +473,9 @@ fn draw_toolbar_item(
         }
         // A `Spacer`'s slot is painted already (the bar-background
         // fill loop above), and it is never clickable, so there is
-        // nothing further to draw here.
-        ToolbarButton::Spacer => {}
+        // nothing further to draw here. A top-level `Stack` is inert the
+        // same way; it paints only as a `Group` child.
+        ToolbarButton::Spacer | ToolbarButton::Stack { .. } => {}
         ToolbarButton::Group { items, caption, .. } => {
             draw_group_horizontal(
                 surface,
@@ -439,6 +518,117 @@ fn draw_toolbar_item(
                 // assume (they arrive pre-resolved by the host, which
                 // picks the fallback half on this backend).
                 draw_embedded_text_field(surface, field_rect, field, theme);
+            }
+        }
+        // `[Calibri ▾]` on the text row, tinted like a pull-down button.
+        ToolbarButton::Combo { id, combo, .. } => {
+            let is_hovered = !combo.disabled && (hovered_id == Some(id) || item_hovered);
+            let is_pressed = !combo.disabled && pressed_id == Some(id);
+            let (cell_fg, cell_bg) = if combo.disabled {
+                (muted, bar_bg)
+            } else if is_pressed || combo.open {
+                (fg, active_bg)
+            } else if is_hovered {
+                (hover_fg, hover_bg)
+            } else if item_focused {
+                (fg, focus_bg)
+            } else {
+                (fg, bar_bg)
+            };
+            let style = solid_style(cell_fg, cell_bg);
+            for y in rows.clone() {
+                for dx in 0..item_w {
+                    surface.put_char(item_x + dx, y, ' ', style);
+                }
+            }
+            put_cells(
+                surface,
+                item_x,
+                text_row,
+                item_w,
+                combo_cells(&combo.text, item_w),
+                style,
+            );
+        }
+        // A `Large` split paints as the stacked action whose label row
+        // carries the chevron; any other size as one `[ label │▾]` row.
+        // Both halves share the one id, so a hover or press on either
+        // tints the whole button.
+        ToolbarButton::SplitButton {
+            id,
+            label,
+            icon,
+            enabled,
+            is_active,
+            spec,
+            ..
+        } => {
+            if let Some(large) = super::split_large_action(btn) {
+                draw_toolbar_item(
+                    surface,
+                    rows,
+                    text_row,
+                    vis,
+                    &large,
+                    item_focused,
+                    item_hovered,
+                    theme,
+                    hovered_id,
+                    pressed_id,
+                    bar_bg,
+                    fg,
+                    muted,
+                    hover_bg,
+                    hover_fg,
+                    active_bg,
+                    focus_bg,
+                    hovered_group_child,
+                    focused_group_child,
+                );
+                return;
+            }
+            let is_hovered = *enabled && (hovered_id == Some(id) || item_hovered);
+            let is_pressed = *enabled && pressed_id == Some(id);
+            let (cell_fg, cell_bg) = if !*enabled {
+                (muted, bar_bg)
+            } else if is_pressed || *is_active {
+                (fg, active_bg)
+            } else if is_hovered {
+                (hover_fg, hover_bg)
+            } else if *enabled && item_focused {
+                (fg, focus_bg)
+            } else {
+                (fg, bar_bg)
+            };
+            let style = solid_style(cell_fg, cell_bg);
+            for y in rows.clone() {
+                for dx in 0..item_w {
+                    surface.put_char(item_x + dx, y, ' ', style);
+                }
+            }
+            // `ButtonSpec::indicator`'s cell degrade, same treatment as
+            // the `Action` arm above: tint the icon's own cells'
+            // background rather than painting a spare row. The icon
+            // sits right after the opening `[ ` (index 2), same as
+            // `split_button_cells` builds it.
+            let indicator = spec.as_ref().and_then(|s| s.indicator).filter(|_| *enabled);
+            let icon_cells = 2..2 + icon.as_deref().map_or(0, |s| s.chars().count());
+            let mut col: u16 = 0;
+            for (i, ch) in split_button_cells(icon.as_deref(), label)
+                .into_iter()
+                .enumerate()
+            {
+                let cw = char_cell_width(ch);
+                if col + cw > item_w {
+                    break;
+                }
+                let bg = if icon_cells.contains(&i) {
+                    indicator.unwrap_or(cell_bg)
+                } else {
+                    cell_bg
+                };
+                surface.put_char(item_x + col, text_row, ch, solid_style(cell_fg, bg));
+                col += cw;
             }
         }
         ToolbarButton::MenuButton {
@@ -501,6 +691,7 @@ fn draw_stacked_action_rows(
     label: &str,
     fg: Color,
     bg: Color,
+    indicator: Option<Color>,
 ) {
     let style = solid_style(fg, bg);
     for row in [icon_row, label_row] {
@@ -514,7 +705,7 @@ fn draw_stacked_action_rows(
     let inner_w = item_w.saturating_sub(2);
     let inner_x = item_x + 1;
     paint_stacked_action_content(
-        surface, inner_x, inner_w, icon_row, label_row, icon, label, style,
+        surface, inner_x, inner_w, icon_row, label_row, icon, label, style, indicator,
     );
 }
 
@@ -526,6 +717,13 @@ fn draw_stacked_action_rows(
 /// bracket pair the caller paints around this) and
 /// [`draw_group_horizontal`] (a `Large` [`ToolbarButton::Group`] child,
 /// with no bracket of its own — see that function's own doc).
+///
+/// `indicator`, when set, tints the icon glyph's own cells' background
+/// instead of `style`'s — [`ButtonSpec::indicator`]'s cell degrade, same
+/// treatment [`draw_toolbar_item`]'s `Normal`-size `Action` arm and
+/// `button::cell_paint::paint` both give a standalone `Button`'s icon
+/// cell. [`draw_group_horizontal`] always passes `None` — a `Large`
+/// `Group` child has no `indicator` story yet.
 #[allow(clippy::too_many_arguments)]
 fn paint_stacked_action_content(
     surface: &mut dyn CellSurface,
@@ -536,6 +734,7 @@ fn paint_stacked_action_content(
     icon: Option<&str>,
     label: &str,
     style: CellStyle,
+    indicator: Option<Color>,
 ) {
     if inner_w == 0 {
         return;
@@ -544,9 +743,16 @@ fn paint_stacked_action_content(
     if let Some(icon) = icon {
         let icon_w = display_width(icon) as u16;
         if icon_w <= inner_w {
+            let icon_style = match indicator {
+                Some(color) => CellStyle {
+                    bg: Some(color),
+                    ..style
+                },
+                None => style,
+            };
             let mut col = inner_x + (inner_w - icon_w) / 2;
             for ch in icon.chars() {
-                surface.put_char(col, icon_row, ch, style);
+                surface.put_char(col, icon_row, ch, icon_style);
                 col += char_cell_width(ch);
             }
         }
@@ -700,6 +906,12 @@ fn stacked_action_fallback_content(icon: Option<&str>, label: &str, content_w: u
 /// caption took the only spare row) falls back to the single-row fit
 /// [`stacked_action_fallback_content`] also gives a top-level `Large`
 /// action with no second row to stack into.
+///
+/// A [`ToolbarButton::Stack`] child's buttons each fill only their own
+/// row(s) of `content_rows` (their [`GroupChildBounds::bounds`]), paint
+/// their text on the first of them, and draw their `│` divider along
+/// those rows only — so a column of three reads as three one-row buttons
+/// beside a full-height neighbour.
 #[allow(clippy::too_many_arguments)]
 fn draw_group_horizontal(
     surface: &mut dyn CellSurface,
@@ -737,11 +949,11 @@ fn draw_group_horizontal(
     // (`text_row`, `text_row + 1`), so a caption on a group that holds
     // one lands two rows under `text_row` instead of one — see
     // `group_caption_row`'s own doc.
-    let has_large_child = items
-        .iter()
-        .any(|item| matches!(item, ToolbarButton::Action { spec, .. } if is_large_action(spec)));
-    let caption_row = caption.and_then(|_| group_caption_row(text_row, &rows, has_large_child));
+    let caption_row = caption
+        .and_then(|_| group_caption_row(text_row, &rows, super::group_content_rows(items) as u16));
     let content_rows = caption_rows_excluding(&rows, text_row, caption_row);
+    let leaves = super::group_leaves(items);
+    let leaf_rows = super::group_leaf_rows(items);
 
     // The group's own leading/trailing bracket cells.
     for y in content_rows.clone() {
@@ -751,6 +963,10 @@ fn draw_group_horizontal(
         }
     }
 
+    let first_x = vis
+        .group_children
+        .first()
+        .map_or(item_x, |c| c.bounds.x.round() as u16);
     for child in &vis.group_children {
         let cx = child.bounds.x.round() as u16;
         let cw = child.bounds.width.round() as u16;
@@ -758,17 +974,42 @@ fn draw_group_horizontal(
             continue;
         }
 
-        // Divider cell immediately before this child (every child but
-        // the first).
-        if child.item_idx > 0 && cx > item_x {
-            for y in content_rows.clone() {
+        // A stacked button owns only its own row(s) of the content span,
+        // and paints its text on the first of them; every other child
+        // owns the whole span and paints on the bar's `text_row`.
+        let stacked = matches!(leaf_rows.get(child.item_idx), Some(Some(_)));
+        let (child_rows, child_text_row) = if stacked {
+            let top = (child.bounds.y.round() as u16).max(content_rows.start);
+            let bottom = ((child.bounds.y + child.bounds.height).round() as u16)
+                .min(content_rows.end)
+                .max(top);
+            (top..bottom, top)
+        } else {
+            (content_rows.clone(), text_row)
+        };
+        if child_rows.is_empty() {
+            continue;
+        }
+
+        // Divider cell immediately before this child — every child with
+        // a neighbour to its left, so not the first child, nor any
+        // button in a leading Stack's first column.
+        if cx > first_x && cx > item_x {
+            for y in child_rows.clone() {
                 surface.put_char(cx - 1, y, '│', solid_style(muted, group_bg));
             }
         }
 
-        let Some(btn) = items.get(child.item_idx) else {
+        let Some(leaf) = leaves.get(child.item_idx).copied() else {
             continue;
         };
+        // A `Large` split child paints as the `Large` action whose label
+        // carries the chevron.
+        let large_split = super::split_large_action(leaf);
+        let btn = large_split.as_ref().unwrap_or(leaf);
+        // The pull-down affordance a menu or split child appends after
+        // its content, inside the cells its own measure reserved.
+        let mut chevron: &[char] = &[];
         let (label, icon, key_hint, enabled, large): (
             &str,
             Option<&str>,
@@ -776,6 +1017,19 @@ fn draw_group_horizontal(
             bool,
             bool,
         ) = match btn {
+            ToolbarButton::MenuButton { label, icon, .. } => {
+                chevron = &[' ', '\u{25BE}'];
+                (label.as_str(), icon.as_deref(), None, true, false)
+            }
+            ToolbarButton::SplitButton {
+                label,
+                icon,
+                enabled,
+                ..
+            } => {
+                chevron = &[' ', '\u{2502}', '\u{25BE}'];
+                (label.as_str(), icon.as_deref(), None, *enabled, false)
+            }
             ToolbarButton::Action {
                 label,
                 icon,
@@ -788,7 +1042,7 @@ fn draw_group_horizontal(
                 icon.as_deref(),
                 key_hint.as_deref(),
                 *enabled,
-                is_large_action(spec),
+                is_large_action(spec) && !stacked,
             ),
             ToolbarButton::Label { text, .. } => (text.as_str(), None, None, true, false),
             _ => continue,
@@ -811,7 +1065,7 @@ fn draw_group_horizontal(
             (fg, group_bg)
         };
 
-        for y in content_rows.clone() {
+        for y in child_rows.clone() {
             for dx in 0..cw {
                 surface.put_char(cx + dx, y, ' ', solid_style(cell_fg, cell_bg));
             }
@@ -834,6 +1088,7 @@ fn draw_group_horizontal(
                 icon,
                 label,
                 solid_style(cell_fg, cell_bg),
+                None,
             );
             continue;
         }
@@ -848,7 +1103,12 @@ fn draw_group_horizontal(
         //
         // A `Large` child with no second row to stack into fits the same
         // way a top-level `Large` action's own 1-row fallback does.
-        let is_action = matches!(btn, ToolbarButton::Action { .. });
+        let is_action = matches!(
+            btn,
+            ToolbarButton::Action { .. }
+                | ToolbarButton::MenuButton { .. }
+                | ToolbarButton::SplitButton { .. }
+        );
         let mut cells: Vec<char> = Vec::with_capacity(cw as usize);
         if large {
             cells.push(' ');
@@ -862,6 +1122,7 @@ fn draw_group_horizontal(
             cells.push(' ');
             cells.push(' ');
             cells.extend(action_content_cells(icon, label, key_hint));
+            cells.extend_from_slice(chevron);
             cells.push(' ');
             cells.push(' ');
         } else {
@@ -874,7 +1135,7 @@ fn draw_group_horizontal(
             if col + cw2 > cw {
                 break;
             }
-            surface.put_char(cx + col, text_row, ch, solid_style(cell_fg, cell_bg));
+            surface.put_char(cx + col, child_text_row, ch, solid_style(cell_fg, cell_bg));
             col += cw2;
         }
     }
@@ -1063,7 +1324,7 @@ pub fn draw_toolbar_oriented(
             }
             // The spacer's rows are already bar-background from the fill
             // loop above; nothing more to paint, and it's never clickable.
-            ToolbarButton::Spacer => {}
+            ToolbarButton::Spacer | ToolbarButton::Stack { .. } => {}
             // A vertical rail's `row_h` is always 1 (one item per row —
             // see this function's own doc), so `draw_group_horizontal`'s
             // caption row never finds the extra row it needs here; the
@@ -1097,6 +1358,59 @@ pub fn draw_toolbar_oriented(
             ToolbarButton::Field { field, .. } => {
                 let field_rect = Rect::new(area.x, row, area.width, 1);
                 draw_embedded_text_field(surface, field_rect, field, theme);
+            }
+            ToolbarButton::Combo { combo, .. } => {
+                let fg = if combo.disabled { muted } else { fg };
+                let style = solid_style(fg, bar_bg);
+                for dx in 0..area.width {
+                    surface.put_char(area.x + dx, row, ' ', style);
+                }
+                put_cells(
+                    surface,
+                    area.x,
+                    row,
+                    area.width,
+                    combo_cells(&combo.text, area.width),
+                    style,
+                );
+            }
+            // One row per item on a rail, so a `Large` split paints its
+            // one-row form too.
+            ToolbarButton::SplitButton {
+                id,
+                label,
+                icon,
+                enabled,
+                is_active,
+                ..
+            } => {
+                let is_hovered =
+                    *enabled && (hovered_id == Some(id) || bar.hovered_index == Some(vis.item_idx));
+                let is_pressed = *enabled && pressed_id == Some(id);
+                let is_focused = *enabled && bar.focused_index == Some(vis.item_idx);
+                let (cell_fg, cell_bg) = if !*enabled {
+                    (muted, bar_bg)
+                } else if is_pressed || *is_active {
+                    (fg, active_bg)
+                } else if is_hovered {
+                    (hover_fg, hover_bg)
+                } else if is_focused {
+                    (fg, focus_bg)
+                } else {
+                    (fg, bar_bg)
+                };
+                let style = solid_style(cell_fg, cell_bg);
+                for dx in 0..area.width {
+                    surface.put_char(area.x + dx, row, ' ', style);
+                }
+                put_cells(
+                    surface,
+                    area.x,
+                    row,
+                    area.width,
+                    split_button_cells(icon.as_deref(), label),
+                    style,
+                );
             }
             ToolbarButton::MenuButton { icon, label, .. } => {
                 let mut cells: Vec<char> = Vec::new();
@@ -2832,6 +3146,89 @@ mod tests {
         assert_eq!(cell_fg(&buf, 2, 0), qc(theme.foreground));
     }
 
+    /// A `Normal`-size spec-backed `Action`'s [`ButtonSpec::indicator`]
+    /// degrades to tinting the icon's own cell background — the cell
+    /// grid has no spare row for a real bar — leaving every other cell
+    /// at the item's own resting background.
+    #[test]
+    fn action_indicator_tints_only_the_icon_cell() {
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let indicator = crate::types::Color::rgb(220, 20, 20);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Delete");
+        spec.indicator = Some(indicator);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("a"),
+                label: "Delete".into(),
+                icon: Some("S".into()),
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        // `[ S Delete ]` — the icon glyph lands at column 2.
+        assert_eq!(cell_char(&buf, 2, 0), 'S');
+        assert_eq!(cell_bg(&buf, 2, 0), qc(indicator));
+        assert_eq!(cell_bg(&buf, 4, 0), qc(theme.header_bg));
+    }
+
+    /// A disabled `Action` never shows its indicator, same as a
+    /// disabled standalone `Button`.
+    #[test]
+    fn disabled_action_indicator_is_suppressed() {
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let indicator = crate::types::Color::rgb(220, 20, 20);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Delete");
+        spec.indicator = Some(indicator);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("a"),
+                label: "Delete".into(),
+                icon: Some("S".into()),
+                key_hint: None,
+                enabled: false,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        assert_ne!(cell_bg(&buf, 2, 0), qc(indicator));
+    }
+
     // ── `ButtonSize::Large` stacked `Action` ────────────────────────────
 
     /// A [`crate::primitives::button::ButtonSize::Large`] `Action`
@@ -2881,6 +3278,137 @@ mod tests {
         );
         assert_eq!(cell_char(&buf, 0, 0), '[');
         assert_eq!(cell_char(&buf, 0, 1), '[');
+    }
+
+    /// [`ButtonSpec::indicator`] on a stacked `Large` action tints the
+    /// icon glyph's own cell on the icon row, leaving the label row's
+    /// cells (and every other icon-row cell) at the item's own resting
+    /// background.
+    #[test]
+    fn large_action_indicator_tints_only_the_icon_cell() {
+        let area = Rect::new(0, 0, 10, 2);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let indicator = crate::types::Color::rgb(220, 20, 20);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Save");
+        spec.size = crate::primitives::button::ButtonSize::Large;
+        spec.indicator = Some(indicator);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("a"),
+                label: "Save".into(),
+                icon: Some("S".into()),
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        let row0: String = (0..area.width).map(|x| cell_char(&buf, x, 0)).collect();
+        let icon_col = row0.find('S').expect("icon glyph must paint") as u16;
+        assert_eq!(cell_bg(&buf, icon_col, 0), qc(indicator));
+        assert_eq!(cell_bg(&buf, icon_col + 1, 0), qc(theme.header_bg));
+        assert_eq!(cell_bg(&buf, 2, 1), qc(theme.header_bg));
+    }
+
+    /// A `Normal`-size [`ToolbarButton::SplitButton`]'s
+    /// [`ButtonSpec::indicator`] degrades the same way a plain `Action`'s
+    /// does: tint the icon glyph's own cell, leave the rest of the pill
+    /// (including the trailing chevron) at the item's own resting
+    /// background. This is the Excel Font-colour/Fill-colour button's
+    /// own shape — a split button whose `spec` carries the current
+    /// colour.
+    #[test]
+    fn split_button_indicator_tints_only_the_icon_cell() {
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let indicator = crate::types::Color::rgb(220, 20, 20);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Font Color");
+        spec.indicator = Some(indicator);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::SplitButton {
+                id: WidgetId::new("a"),
+                label: "Font Color".into(),
+                icon: Some("A".into()),
+                menu: Vec::new(),
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+                spec: Some(spec),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &theme,
+            None,
+            None,
+        );
+
+        // `[ A Font Color │▾]` — the icon glyph lands at column 2.
+        assert_eq!(cell_char(&buf, 2, 0), 'A');
+        assert_eq!(cell_bg(&buf, 2, 0), qc(indicator));
+        assert_eq!(cell_bg(&buf, 4, 0), qc(theme.header_bg));
+    }
+
+    /// A disabled `SplitButton` never shows its indicator, same as a
+    /// disabled `Action`.
+    #[test]
+    fn disabled_split_button_indicator_is_suppressed() {
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buf = Buffer::empty(area);
+        let indicator = crate::types::Color::rgb(220, 20, 20);
+        let mut spec = crate::primitives::button::ButtonSpec::new("Font Color");
+        spec.indicator = Some(indicator);
+        let bar = Toolbar {
+            id: WidgetId::new("tb"),
+            buttons: vec![ToolbarButton::SplitButton {
+                id: WidgetId::new("a"),
+                label: "Font Color".into(),
+                icon: Some("A".into()),
+                menu: Vec::new(),
+                enabled: false,
+                is_active: false,
+                tooltip: String::new(),
+                spec: Some(spec),
+            }],
+            bg: None,
+            focused_index: None,
+            ..Default::default()
+        };
+
+        draw_toolbar(
+            &mut crate::tui::BufferCellSurface::new(&mut buf),
+            area,
+            &bar,
+            &Theme::default(),
+            None,
+            None,
+        );
+
+        assert_ne!(cell_bg(&buf, 2, 0), qc(indicator));
     }
 
     /// The same [`crate::primitives::button::ButtonSize::Large`] action

@@ -34,7 +34,7 @@
 use crate::backend::PointerShape;
 use crate::event::{Key, NamedKey, Point, Rect};
 use crate::style::Style;
-use crate::types::{Icon, Modifiers, WidgetId};
+use crate::types::{Color, Icon, Modifiers, WidgetId};
 use serde::{Deserialize, Serialize};
 
 /// Visual emphasis variant. Purely descriptive — `Button` carries
@@ -109,9 +109,9 @@ fn default_icon_gap() -> f32 {
 /// instead — a toolbar "big button" variant (e.g. a ribbon-style
 /// action) rather than a pill-shaped one.
 ///
-/// **TUI story: [`crate::primitives::toolbar::ToolbarButton::Action`]
-/// only, today.** [`super::toolbar::cell_paint`]'s `Action` painter
-/// reads only [`ButtonSpec::size`] (and
+/// **Applies to [`crate::primitives::toolbar::ToolbarButton::Action`]
+/// only.** On a cell grid, [`super::toolbar::cell_paint`]'s `Action`
+/// painter reads only [`ButtonSpec::size`] (and
 /// [`ButtonSpec::variant`](ButtonVariant) for colour) off the `spec` —
 /// the icon/label it actually paints are the `Action`'s own legacy
 /// `icon`/`label` fields, not `ButtonSpec::icon`/`ButtonSpec::label`,
@@ -121,13 +121,23 @@ fn default_icon_gap() -> f32 {
 /// toolbar's own area has one, falling back to a single row — icon and
 /// label fitted into that same stack-sized slot, the label truncated
 /// with `…` if it still doesn't fit, `key_hint` dropped either way —
-/// when the area is only one row tall. Stacking onto two rows applies
-/// only to a top-level `Action` on a horizontal toolbar: a `Large`
-/// child of a [`crate::primitives::toolbar::ToolbarButton::Group`] keeps
-/// its stack-sized slot but always paints that same single-row fitted
-/// fallback, and a vertical (rail) toolbar paints a `Large` action
-/// exactly like a [`Self::Normal`] one. A standalone [`Button`] — and
-/// every other `spec`-carrying kind
+/// when the area is only one row tall. Stacking applies to a top-level
+/// `Action` and to a `Large` child of a
+/// [`crate::primitives::toolbar::ToolbarButton::Group`] on a horizontal
+/// toolbar; a vertical (rail) toolbar paints a `Large` action exactly
+/// like a [`Self::Normal`] one.
+///
+/// On a pixel surface (GTK/macOS/Win), a `Large` action — top-level or a
+/// `Group` child — is measured as wide as the wider of its icon and
+/// label and paints the shared `Button` chrome with the icon centred
+/// above the label whenever its slot is tall enough for both lines
+/// (each read off the `Action`'s own `icon`/`label`, falling back to the
+/// spec's), or the spec's ordinary single-row content clipped to the
+/// slot otherwise. A toolbar holding a `Group` with a `Large` child
+/// measures one text line taller so the stack fits, and one more when
+/// that `Group` also carries a `caption`, which paints below the stack.
+///
+/// A standalone [`Button`] — and every other `spec`-carrying kind
 /// ([`crate::DialogButton`]/[`crate::ToastButton`]/
 /// [`crate::ButtonRowItem`]) — keeps painting through its existing
 /// single-row layout regardless of this field; same "a new field is
@@ -296,6 +306,19 @@ pub struct Button {
     /// Default `4.0` — a tight but visually separated icon/label pairing.
     #[serde(default = "default_icon_gap")]
     pub icon_gap: f32,
+    /// Current-colour swatch painted as a bar under [`Button::icon`].
+    /// `None` (the default) paints no bar — every existing construction
+    /// site keeps compiling and painting exactly as before. No effect
+    /// while `icon` is `None`, and suppressed while [`Button::disabled`].
+    ///
+    /// **Pixel story:** `native_surface_paint::paint` fills a thin bar
+    /// flush with the button's own bottom edge, spanning the painted
+    /// icon's own width. **TUI story:** `cell_paint::paint` tints the
+    /// icon glyph's own cell background instead of painting a separate
+    /// row — a terminal button is exactly one cell tall, so there is no
+    /// spare row to paint a bar into.
+    #[serde(default)]
+    pub indicator: Option<Color>,
 }
 
 impl Button {
@@ -314,6 +337,7 @@ impl Button {
             icon: None,
             icon_position: ButtonIconPosition::Leading,
             icon_gap: default_icon_gap(),
+            indicator: None,
         }
     }
 
@@ -339,6 +363,7 @@ impl Button {
             tooltip: None,
             disabled: self.disabled,
             size: ButtonSize::Normal,
+            indicator: self.indicator,
         }
     }
 
@@ -420,6 +445,19 @@ pub struct ButtonSpec {
     /// this today.
     #[serde(default)]
     pub size: ButtonSize,
+    /// Current-colour swatch painted as a bar under [`Self::icon`] —
+    /// the Excel-style font-colour/fill-colour toolbar button, whose
+    /// bar shows the colour a click would apply. `None` (the default)
+    /// paints no bar at all. Has no effect while [`Self::icon`] is
+    /// `None` — there is no icon to paint a bar under — and is
+    /// suppressed while [`Self::disabled`], same as [`Icon::color`]'s
+    /// own disabled-dims-to-content-colour rule in
+    /// [`crate::primitives::button::native_surface_paint::icon_fg`].
+    ///
+    /// Read by [`Self::to_button`] onto the resulting [`Button::indicator`]
+    /// — see that field's own doc for every rasteriser that paints it.
+    #[serde(default)]
+    pub indicator: Option<Color>,
 }
 
 impl ButtonSpec {
@@ -436,6 +474,7 @@ impl ButtonSpec {
             tooltip: None,
             disabled: false,
             size: ButtonSize::Normal,
+            indicator: None,
         }
     }
 
@@ -482,6 +521,7 @@ impl ButtonSpec {
             icon: self.icon.clone(),
             icon_position: self.icon_position,
             icon_gap: self.icon_gap,
+            indicator: self.indicator,
         }
     }
 
@@ -1062,6 +1102,19 @@ pub(crate) mod cell_paint {
                 }
             }
         };
+        // The icon's own column within `text` -- a terminal cell grid has
+        // no spare row to paint `Button::indicator`'s bar into, so it
+        // degrades to tinting this one cell's background instead (see
+        // that field's own doc).
+        let inner_len = inner.chars().count();
+        let icon_col = icon_ch.map(|_| {
+            let prefix = usize::from(!is_icon) * 2;
+            match button.icon_position {
+                ButtonIconPosition::Leading => prefix,
+                ButtonIconPosition::Trailing => prefix + inner_len.saturating_sub(1),
+            }
+        });
+        let indicator_bg = button.indicator.filter(|_| !button.disabled);
         let text: String = if is_icon {
             inner
         } else {
@@ -1076,7 +1129,12 @@ pub(crate) mod cell_paint {
             }
             let is_bracket = !is_icon && (i == 0 || i == last_idx);
             let ch_fg = if is_bracket { brk_fg } else { fg };
-            surface.put_char(col, y, ch, solid(ch_fg, bg));
+            let ch_bg = if icon_col == Some(i) {
+                indicator_bg.unwrap_or(bg)
+            } else {
+                bg
+            };
+            surface.put_char(col, y, ch, solid(ch_fg, ch_bg));
             col += 1;
         }
         while col < end {
@@ -1576,6 +1634,31 @@ pub(crate) mod cell_paint {
             assert!(!without_nerd_fonts.contains('\u{f071}'));
         }
 
+        /// A cell grid has no inline per-glyph graphics slot in a
+        /// single-row `[ icon label ]` run, so an [`Icon::from_image`]
+        /// icon degrades to its fallback character here regardless of
+        /// `nerd_fonts_enabled` — the TUI story for an image-backed
+        /// icon the module doc on `crate::primitives::toolbar` and
+        /// [`Icon::from_image`]'s own doc both describe: readable
+        /// fallback text, never a blank cell.
+        #[test]
+        fn image_backed_icon_degrades_to_fallback_char_on_a_cell_grid() {
+            let area = RRect::new(0, 0, 14, 1);
+            let mut button = mk_button("Bold");
+            let source = crate::ImageSource::Path("/tmp/bold.svg".into());
+            button.icon = Some(Icon::from_image(source, "B"));
+
+            let (buf, _) = paint_button(area, &button, &Theme::default());
+            let row: String = (area.x..area.x + area.width)
+                .map(|x| cell_char(&buf, x, area.y))
+                .collect();
+            assert!(
+                row.contains('B'),
+                "an image-backed icon must still paint its fallback char, got {row:?}"
+            );
+            assert!(row.contains("Bold"));
+        }
+
         /// A huge/non-finite `icon_gap` must neither panic nor allocate
         /// anywhere near its raw size — the unit-level clamp is covered
         /// directly by [`icon_gap_cells_clamps_non_finite_and_huge_gaps`];
@@ -1608,6 +1691,75 @@ pub(crate) mod cell_paint {
                 icon_idx > save_idx,
                 "a Trailing icon must paint after the label, got {row:?}"
             );
+        }
+
+        /// [`Button::indicator`]'s cell degrade: the icon glyph's own
+        /// column paints in the indicator colour, every other cell keeps
+        /// the button's own resting background.
+        #[test]
+        fn indicator_tints_only_the_leading_icon_cell() {
+            let area = RRect::new(0, 0, 14, 1);
+            let theme = Theme::default();
+            let mut button = mk_button("Save");
+            button.icon = Some(Icon::new("S", "S"));
+            let indicator = crate::types::Color::rgb(220, 20, 20);
+            button.indicator = Some(indicator);
+
+            let (buf, _) = paint_button(area, &button, &theme);
+            // `[ S Save ]` — the icon glyph lands at column 2.
+            assert_eq!(cell_char(&buf, 2, 0), 'S');
+            assert_eq!(cell_bg(&buf, 2, 0), ratatui_color(indicator));
+            assert_eq!(cell_bg(&buf, 4, 0), ratatui_color(theme.accent_bg));
+            assert_eq!(cell_bg(&buf, 0, 0), ratatui_color(theme.accent_bg));
+        }
+
+        /// Same degrade, `Trailing` placement: the bar follows the icon
+        /// wherever it paints.
+        #[test]
+        fn indicator_tints_only_the_trailing_icon_cell() {
+            let area = RRect::new(0, 0, 14, 1);
+            let theme = Theme::default();
+            let mut button = mk_button("Save");
+            button.icon = Some(Icon::new("S", "S"));
+            button.icon_position = ButtonIconPosition::Trailing;
+            let indicator = crate::types::Color::rgb(220, 20, 20);
+            button.indicator = Some(indicator);
+
+            let (buf, _) = paint_button(area, &button, &theme);
+            let row: String = (area.x..area.x + area.width)
+                .map(|x| cell_char(&buf, x, area.y))
+                .collect();
+            let icon_col = row.rfind('S').expect("icon glyph must paint") as u16;
+            assert_eq!(cell_bg(&buf, icon_col, 0), ratatui_color(indicator));
+        }
+
+        /// A disabled button never shows its indicator — same
+        /// "inert overrides its own colour" rule [`icon_fg`] already
+        /// applies to [`Icon::color`].
+        #[test]
+        fn disabled_button_suppresses_the_indicator() {
+            let area = RRect::new(0, 0, 14, 1);
+            let theme = Theme::default();
+            let mut button = mk_button("Save");
+            button.icon = Some(Icon::new("S", "S"));
+            button.indicator = Some(crate::types::Color::rgb(220, 20, 20));
+            button.disabled = true;
+
+            let (buf, _) = paint_button(area, &button, &theme);
+            assert_eq!(cell_bg(&buf, 2, 0), ratatui_color(theme.surface_bg));
+        }
+
+        /// No icon, no bar to paint — an indicator with no icon is a
+        /// no-op rather than tinting some unrelated cell.
+        #[test]
+        fn indicator_with_no_icon_is_a_no_op() {
+            let area = RRect::new(0, 0, 8, 1);
+            let theme = Theme::default();
+            let mut button = mk_button("OK");
+            button.indicator = Some(crate::types::Color::rgb(220, 20, 20));
+
+            let (buf, _) = paint_button(area, &button, &theme);
+            assert_eq!(cell_bg(&buf, 2, 0), ratatui_color(theme.accent_bg));
         }
 
         #[test]
@@ -1675,11 +1827,38 @@ pub(crate) mod native_surface_paint {
     use crate::backend::PressableVisual;
     use crate::event::Rect;
     use crate::paint_surface::PaintSurface;
+    use crate::primitives::image::{Image, ImageFit};
     use crate::style::Style;
     use crate::theme::Theme;
-    use crate::types::Color;
+    use crate::types::{Color, Icon, WidgetId};
 
     use super::FOCUS_RING_GAP;
+
+    /// Paint one icon run into `rect`: [`Icon::image`] through
+    /// [`PaintSurface::surface_draw_image`] (the same decode path a
+    /// standalone [`crate::Image`] widget paints through — `fit:
+    /// Contain` scales the decoded asset to `rect` without stretching
+    /// its aspect ratio) when set, otherwise [`Icon::glyph`] as a text
+    /// run. `rect` is sized from [`Icon::glyph`]'s own measured width —
+    /// see [`Icon::from_image`]'s doc for why that's `== fallback` for
+    /// an image-backed icon, so the reserved box is still a sensible
+    /// size even though no text is actually measured against the
+    /// surface's codicon-font fallback chain for it.
+    fn paint_icon(surface: &mut dyn PaintSurface, rect: Rect, icon: &Icon, color: Color) {
+        match &icon.image {
+            Some(source) => {
+                let image = Image {
+                    id: WidgetId::new("button-icon-image"),
+                    source: source.clone(),
+                    intrinsic_size: None,
+                    fit: ImageFit::Contain,
+                    fallback_text: icon.fallback.clone(),
+                };
+                surface.surface_draw_image(rect, &image);
+            }
+            None => surface.surface_draw_text_run(rect, &icon.glyph, color),
+        }
+    }
 
     /// Resolved pixel geometry for a primitive's focus-visible ring:
     /// the outset rect to stroke, the corner radius to stroke it with,
@@ -1753,6 +1932,38 @@ pub(crate) mod native_surface_paint {
             return max_width;
         }
         icon_gap.clamp(0.0, max_width)
+    }
+
+    /// The colour `button`'s label paints in: `theme.muted_fg` when
+    /// disabled, `theme.button_primary_fg()` on a `Primary` variant,
+    /// `theme.foreground` otherwise. [`paint`] and every caller that
+    /// lays `button`'s content out itself (the toolbar's stacked
+    /// `ButtonSize::Large` painter) read it from here.
+    pub(crate) fn content_fg(button: &Button, theme: &Theme) -> Color {
+        if button.disabled {
+            theme.muted_fg
+        } else if matches!(button.variant, ButtonVariant::Primary) {
+            theme.button_primary_fg()
+        } else {
+            theme.foreground
+        }
+    }
+
+    /// The colour `button`'s icon paints in: its own `Icon::color` when
+    /// set and the button is enabled, [`content_fg`] otherwise — a
+    /// disabled button dims its icon with its label, so it never reads
+    /// as enabled through the icon alone.
+    pub(crate) fn icon_fg(button: &Button, theme: &Theme) -> Color {
+        let fg = content_fg(button, theme);
+        if button.disabled {
+            fg
+        } else {
+            button
+                .icon
+                .as_ref()
+                .and_then(|icon| icon.color)
+                .unwrap_or(fg)
+        }
     }
 
     /// Paint a [`Button`] into `rect` on `surface`, returning
@@ -1870,13 +2081,7 @@ pub(crate) mod native_surface_paint {
         }
 
         if !button.label.is_empty() || button.icon.is_some() {
-            let fg = if button.disabled {
-                theme.muted_fg
-            } else if matches!(button.variant, ButtonVariant::Primary) {
-                theme.button_primary_fg()
-            } else {
-                theme.foreground
-            };
+            let fg = content_fg(button, theme);
 
             // `style.text_transform` applied to the already-resolved
             // label content, before it is measured or painted, so the
@@ -1920,26 +2125,14 @@ pub(crate) mod native_surface_paint {
             let text_y = rect.y + ((rect.height - content_h) / 2.0).max(0.0);
             let mut x = centered_x;
 
-            // A disabled button dims its label to `theme.muted_fg` above;
-            // an icon with its own explicit `Icon::color` must dim the
-            // same way rather than keep painting at full saturation, or a
-            // disabled control reads as enabled through its icon alone.
-            let icon_color = if button.disabled {
-                fg
-            } else {
-                icon_metrics
-                    .as_ref()
-                    .and_then(|(icon, _, _)| icon.color)
-                    .unwrap_or(fg)
-            };
+            let icon_color = icon_fg(button, theme);
 
+            let mut icon_rect: Option<Rect> = None;
             match (icon_metrics, button.icon_position) {
                 (Some((icon, w, _)), ButtonIconPosition::Leading) => {
-                    surface.surface_draw_text_run(
-                        Rect::new(x, text_y, w, content_h),
-                        &icon.glyph,
-                        icon_color,
-                    );
+                    let r = Rect::new(x, text_y, w, content_h);
+                    paint_icon(surface, r, icon, icon_color);
+                    icon_rect = Some(r);
                     x += w + gap;
                     if !button.label.is_empty() {
                         surface.surface_draw_text_run(
@@ -1958,11 +2151,9 @@ pub(crate) mod native_surface_paint {
                         );
                         x += label_w + gap;
                     }
-                    surface.surface_draw_text_run(
-                        Rect::new(x, text_y, w, content_h),
-                        &icon.glyph,
-                        icon_color,
-                    );
+                    let r = Rect::new(x, text_y, w, content_h);
+                    paint_icon(surface, r, icon, icon_color);
+                    icon_rect = Some(r);
                 }
                 (None, _) => {
                     surface.surface_draw_text_run(
@@ -1972,9 +2163,53 @@ pub(crate) mod native_surface_paint {
                     );
                 }
             }
+
+            if let (Some(color), Some(icon_rect)) =
+                (button.indicator.filter(|_| !button.disabled), icon_rect)
+            {
+                paint_indicator_bar(surface, icon_rect, rect, color);
+            }
         }
 
         layout
+    }
+
+    /// Fixed height, px/DIPs, of [`Button::indicator`]'s painted bar —
+    /// thin enough to read as an underline, not a second fill. `pub(crate)`
+    /// so `crate::primitives::toolbar::native_surface_paint`'s stacked
+    /// [`crate::primitives::button::ButtonSize::Large`] painter can
+    /// reserve the same amount of room between its icon and label rows.
+    pub(crate) const INDICATOR_BAR_HEIGHT: f32 = 3.0;
+
+    /// Paint [`Button::indicator`]'s bar flush with `available`'s own
+    /// bottom edge, spanning `icon_rect`'s horizontal span clipped to
+    /// `available` — the Excel-style swatch under a font-colour/fill-
+    /// colour toolbar button's glyph. `available` is the vertical slot
+    /// the bar may use, not necessarily the whole button: [`paint`]
+    /// passes the button's own `rect` (the bar sits at its bottom edge,
+    /// below the single content row), while
+    /// `crate::primitives::toolbar::native_surface_paint`'s stacked
+    /// [`crate::primitives::button::ButtonSize::Large`] painter passes
+    /// just the gap between the icon row and the label row, so the bar
+    /// never paints over either.
+    pub(crate) fn paint_indicator_bar(
+        surface: &mut dyn PaintSurface,
+        icon_rect: Rect,
+        available: Rect,
+        color: Color,
+    ) {
+        let height = INDICATOR_BAR_HEIGHT.min(available.height.max(0.0));
+        if height <= 0.0 {
+            return;
+        }
+        let x = icon_rect.x.max(available.x);
+        let right = (icon_rect.x + icon_rect.width).min(available.x + available.width);
+        let width = (right - x).max(0.0);
+        if width <= 0.0 {
+            return;
+        }
+        let y = available.y + available.height - height;
+        surface.surface_fill_rect(Rect::new(x, y, width, height), color);
     }
 
     #[cfg(test)]
@@ -1995,6 +2230,15 @@ pub(crate) mod native_surface_paint {
             /// Every `surface_draw_text_run` call, in paint order —
             /// `(rect, text, color)`.
             text_runs: Vec<(Rect, String, Color)>,
+            /// Every `surface_draw_image` call, in paint order —
+            /// `(rect, source)`.
+            images: Vec<(Rect, crate::ImageSource)>,
+            /// Every `surface_fill_rect` call, in paint order —
+            /// `(rect, color)`. Distinct from `fills`, which only
+            /// records `surface_fill_rounded_rect` (the button's own
+            /// body fill); `Button::indicator`'s bar paints through the
+            /// square-corner `surface_fill_rect` instead.
+            fill_rects: Vec<(Rect, Color)>,
         }
 
         impl PaintSurface for RecordingSurface {
@@ -2012,7 +2256,9 @@ pub(crate) mod native_surface_paint {
             fn surface_measure_text(&self, text: &str) -> (f32, f32) {
                 (text.chars().count() as f32 * 8.0, 14.0)
             }
-            fn surface_fill_rect(&mut self, _rect: Rect, _color: Color) {}
+            fn surface_fill_rect(&mut self, rect: Rect, color: Color) {
+                self.fill_rects.push((rect, color));
+            }
             fn surface_fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
                 self.fills.push((rect, radius, color));
             }
@@ -2034,8 +2280,9 @@ pub(crate) mod native_surface_paint {
             fn surface_draw_line(&mut self, _from: Point, _to: Point, _color: Color, _sw: f32) {}
             fn surface_push_clip(&mut self, _rect: Rect) {}
             fn surface_pop_clip(&mut self) {}
-            fn surface_draw_image(&mut self, _rect: Rect, _image: &Image) -> ImagePaintResult {
-                ImagePaintResult::Unsupported
+            fn surface_draw_image(&mut self, rect: Rect, image: &Image) -> ImagePaintResult {
+                self.images.push((rect, image.source.clone()));
+                ImagePaintResult::Painted
             }
         }
 
@@ -2277,6 +2524,60 @@ pub(crate) mod native_surface_paint {
                 .text_runs
                 .iter()
                 .any(|(_, text, _)| text == "Save Draft"));
+        }
+
+        /// An [`Icon::from_image`] icon paints through
+        /// `surface_draw_image`, never as a text run — the image-backed
+        /// escape hatch for an icon outside the bundled codicon font's
+        /// coverage.
+        #[test]
+        fn image_backed_icon_paints_via_surface_draw_image_not_text_run() {
+            let mut button = Button::new(WidgetId::new("b"), "Bold");
+            let source = crate::ImageSource::Path("/tmp/bold.svg".into());
+            button.icon = Some(Icon::from_image(source.clone(), "B"));
+            let theme = Theme::default();
+            let style = Style::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(&button, &mut surface, &theme, RECT, &style, false, false);
+
+            assert_eq!(
+                surface.images.len(),
+                1,
+                "exactly one image must paint: {:?}",
+                surface.images
+            );
+            assert_eq!(surface.images[0].1, source);
+            assert!(
+                !surface.text_runs.iter().any(|(_, text, _)| text == "B"),
+                "the fallback text must not also paint as a text run: {:?}",
+                surface.text_runs
+            );
+            assert!(
+                surface.text_runs.iter().any(|(_, text, _)| text == "Bold"),
+                "the label must still paint as a text run: {:?}",
+                surface.text_runs
+            );
+        }
+
+        /// A plain glyph icon (no [`Icon::image`]) keeps painting as a
+        /// text run, never through `surface_draw_image` — the
+        /// pre-existing behaviour every other `Icon` still gets.
+        #[test]
+        fn glyph_icon_paints_via_text_run_not_surface_draw_image() {
+            let mut button = Button::new(WidgetId::new("b"), "Save");
+            button.icon = Some(Icon::new("\u{eb4b}", "S"));
+            let theme = Theme::default();
+            let style = Style::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(&button, &mut surface, &theme, RECT, &style, false, false);
+
+            assert!(surface.images.is_empty());
+            assert!(surface
+                .text_runs
+                .iter()
+                .any(|(_, text, _)| text == "\u{eb4b}"));
         }
 
         #[test]
@@ -2525,6 +2826,80 @@ pub(crate) mod native_surface_paint {
                 label_rect.x,
                 icon_rect.x,
             );
+        }
+
+        /// [`Button::indicator`] paints a bar flush with `rect`'s bottom
+        /// edge, spanning the icon's own painted width.
+        #[test]
+        fn indicator_paints_a_bar_under_the_icon() {
+            let mut button = Button::new(WidgetId::new("b"), "Save");
+            button.icon = Some(Icon::new("S", "S"));
+            let indicator = Color::rgb(220, 20, 20);
+            button.indicator = Some(indicator);
+            let theme = Theme::default();
+            let style = Style::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(&button, &mut surface, &theme, RECT, &style, false, false);
+
+            let (icon_rect, _, _) = surface
+                .text_runs
+                .iter()
+                .find(|(_, text, _)| text == "S")
+                .expect("icon glyph must paint a text run");
+            let (bar, color) = surface
+                .fill_rects
+                .iter()
+                .find(|(_, c)| *c == indicator)
+                .map(|(r, c)| (*r, *c))
+                .expect("the indicator must paint a fill_rect in its own colour");
+
+            assert_eq!(color, indicator);
+            assert!(
+                (bar.y + bar.height - (RECT.y + RECT.height)).abs() < 0.5,
+                "the bar must sit flush with the button's own bottom edge"
+            );
+            assert!(
+                bar.x >= icon_rect.x - 0.5
+                    && bar.x + bar.width <= icon_rect.x + icon_rect.width + 0.5,
+                "the bar must span no wider than the icon it sits under"
+            );
+        }
+
+        /// A disabled button never paints its indicator bar — same
+        /// "inert overrides its own colour" rule [`icon_fg`] applies to
+        /// [`Icon::color`].
+        #[test]
+        fn disabled_button_paints_no_indicator_bar() {
+            let mut button = Button::new(WidgetId::new("b"), "Save");
+            button.icon = Some(Icon::new("S", "S"));
+            button.indicator = Some(Color::rgb(220, 20, 20));
+            button.disabled = true;
+            let theme = Theme::default();
+            let style = Style::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(&button, &mut surface, &theme, RECT, &style, false, false);
+
+            assert!(
+                surface.fill_rects.is_empty(),
+                "a disabled button must not paint an indicator bar"
+            );
+        }
+
+        /// No icon, nothing for the bar to sit under — the indicator is
+        /// a no-op rather than painting against some other content.
+        #[test]
+        fn indicator_with_no_icon_paints_no_bar() {
+            let mut button = Button::new(WidgetId::new("b"), "OK");
+            button.indicator = Some(Color::rgb(220, 20, 20));
+            let theme = Theme::default();
+            let style = Style::default();
+            let mut surface = RecordingSurface::default();
+
+            paint(&button, &mut surface, &theme, RECT, &style, false, false);
+
+            assert!(surface.fill_rects.is_empty());
         }
 
         /// The label is inset from `rect`'s own edge by at least
@@ -2957,6 +3332,7 @@ mod tests {
         spec.icon_gap = 6.0;
         spec.tooltip = Some("Permanently delete".to_string());
         spec.disabled = true;
+        spec.indicator = Some(Color::rgb(220, 20, 20));
 
         let id = WidgetId::new("dialog:delete");
         let button = spec.to_button(id.clone(), true);
@@ -2970,6 +3346,7 @@ mod tests {
         assert_eq!(button.tooltip, spec.tooltip);
         assert!(button.disabled);
         assert!(button.focused);
+        assert_eq!(button.indicator, spec.indicator);
     }
 
     #[test]

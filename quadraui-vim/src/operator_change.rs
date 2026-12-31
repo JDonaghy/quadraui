@@ -181,10 +181,15 @@ pub(crate) fn substitute_char<B: TextBuffer, R: RegisterStore>(
 /// cursor with `key` — a single typed character repeated `count` times, or
 /// (`key` being `<CR>`) a single line break regardless of `count`'s value
 /// (`:h r`). Fails (touching nothing) when fewer than `count` characters
-/// remain on the line — `r` never crosses a line boundary itself.
+/// remain on the line — `r` never crosses a line boundary itself. `key`
+/// being `<Tab>` expands (with `'expandtab'` set) to the screen width a
+/// `<Tab>` typed at each replaced column would occupy, the same way
+/// Insert mode's own `<Tab>` does, rather than inserting a literal `<Tab>`
+/// character (`:h r`'s own cross-reference to `i_<Tab>`).
 pub(crate) fn replace_chars<B: TextBuffer>(
     engine: &mut VimEngine,
     buf: &mut B,
+    ctx: &HostContext,
     count: usize,
     key: Key,
 ) -> Vec<Effect> {
@@ -196,7 +201,10 @@ pub(crate) fn replace_chars<B: TextBuffer>(
     // A key that isn't a replaceable character (`r<Esc>`, `r<F1>`, …)
     // replaces nothing — bail before opening an undo group at all, rather
     // than emitting an empty `UndoGroupBegin`/`UndoGroupEnd` pair.
-    if !matches!(key, Key::Named(NamedKey::Enter) | Key::Char(_)) {
+    if !matches!(
+        key,
+        Key::Named(NamedKey::Enter | NamedKey::Tab) | Key::Char(_)
+    ) {
         return Vec::new();
     }
     let range = Range::new(pos, Pos::new(pos.line, pos.col + count));
@@ -206,6 +214,29 @@ pub(crate) fn replace_chars<B: TextBuffer>(
             if buf.apply(Edit::delete(range)).is_ok() && buf.apply(Edit::insert(pos, "\n")).is_ok()
             {
                 Some(Pos::new(pos.line + 1, 0))
+            } else {
+                None
+            }
+        }
+        Key::Named(NamedKey::Tab) => {
+            let replacement = if ctx.expandtab {
+                let ts = ctx.tabstop.max(1);
+                let mut vcol = insert::display_col_at_insert(buf, ctx, pos);
+                let mut s = String::new();
+                for _ in 0..count {
+                    let width = ts - vcol % ts;
+                    s.extend(std::iter::repeat_n(' ', width));
+                    vcol += width;
+                }
+                s
+            } else {
+                std::iter::repeat_n('\t', count).collect()
+            };
+            let landed_col = pos.col + replacement.chars().count() - 1;
+            if buf.apply(Edit::delete(range)).is_ok()
+                && buf.apply(Edit::insert(pos, replacement)).is_ok()
+            {
+                Some(Pos::new(pos.line, landed_col))
             } else {
                 None
             }
@@ -476,7 +507,13 @@ mod tests {
     fn r_with_a_count_that_does_not_fit_is_a_no_op() {
         let mut buf = VecBuffer::from_text("abc");
         let mut engine = VimEngine::new();
-        replace_chars(&mut engine, &mut buf, 5, Key::Char('x'));
+        replace_chars(
+            &mut engine,
+            &mut buf,
+            &HostContext::default(),
+            5,
+            Key::Char('x'),
+        );
         assert_eq!(buf.text(), "abc");
     }
 
@@ -484,7 +521,13 @@ mod tests {
     fn r_replaces_count_characters_and_lands_on_the_last_one() {
         let mut buf = VecBuffer::from_text("abcd");
         let mut engine = VimEngine::new();
-        replace_chars(&mut engine, &mut buf, 2, Key::Char('x'));
+        replace_chars(
+            &mut engine,
+            &mut buf,
+            &HostContext::default(),
+            2,
+            Key::Char('x'),
+        );
         assert_eq!(buf.text(), "xxcd");
         assert_eq!(engine.selections().primary().head, Pos::new(0, 1));
     }
@@ -493,8 +536,42 @@ mod tests {
     fn r_enter_replaces_with_a_single_line_break() {
         let mut buf = VecBuffer::from_text("abcd");
         let mut engine = VimEngine::new();
-        replace_chars(&mut engine, &mut buf, 2, Key::Named(NamedKey::Enter));
+        replace_chars(
+            &mut engine,
+            &mut buf,
+            &HostContext::default(),
+            2,
+            Key::Named(NamedKey::Enter),
+        );
         assert_eq!(buf.text(), "\ncd");
         assert_eq!(engine.selections().primary().head, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn r_tab_with_expandtab_expands_to_the_next_tabstop_not_a_literal_tab() {
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext {
+            expandtab: true,
+            tabstop: 4,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        replace_chars(&mut engine, &mut buf, &ctx, 1, Key::Named(NamedKey::Tab));
+        assert_eq!(buf.text(), "    b");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 3));
+    }
+
+    #[test]
+    fn r_tab_without_expandtab_inserts_a_literal_tab() {
+        let mut buf = VecBuffer::from_text("ab");
+        let ctx = HostContext {
+            expandtab: false,
+            tabstop: 4,
+            ..HostContext::default()
+        };
+        let mut engine = VimEngine::new();
+        replace_chars(&mut engine, &mut buf, &ctx, 1, Key::Named(NamedKey::Tab));
+        assert_eq!(buf.text(), "\tb");
+        assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
     }
 }

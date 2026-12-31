@@ -1,57 +1,89 @@
-//! Backend-agnostic demo for the Markdown → [`StyledText`] adapter
+//! Backend-agnostic `AppLogic` for the [`Markdown`] widget demo
 //! ([`tui_markdown`] / `gtk_markdown`).
 //!
-//! [`MarkdownDemo`] renders a fixed markdown document through
-//! [`render_markdown_to_styled`] and paints the result inside a
-//! [`RichTextPopup`]. The same `AppLogic` impl drives every backend; the
-//! per-backend runner files are ~3 lines each.
+//! [`MarkdownDemo`] paints a single [`Markdown`] over the full viewport and
+//! registers it in the frame tree, so the runtime routes every wheel and
+//! link click to it the same way a real host would. The document is long
+//! and deliberately wide enough to exercise:
 //!
-//! The document deliberately includes `snake_case` identifiers and a
-//! whitespace-flanked `*` so the flanking guard is exercised visually:
-//! `foo_bar` and `a * b` must render upright, while `*italic*`, `_also_`,
-//! `**bold**`, and `` `code` `` get their styling.
+//! - two headings (`# Markdown widget demo`, `## See also`) at different
+//!   scales;
+//! - a nested bullet list (three levels, a different marker glyph per
+//!   level);
+//! - a pipe table (aligned columns, bold header, box-drawing borders —
+//!   never the raw `|---|` separator line);
+//! - a fenced code block;
+//! - a long paragraph that word-wraps at the widget's own width and
+//!   re-wraps on resize;
+//! - a link, below both headings, clickable through
+//!   [`UiEvent::RichTextLinkClicked`];
+//! - a distinctive last line, so scrolling to the bottom of the document
+//!   is visibly verifiable.
 //!
-//! `f` toggles the popup's [`FontRole`] between `Chrome` (the UI font,
-//! the default) and `Editor` (the editor's own monospace font). The
-//! descriptor carries the role, so one [`DrawsPrimitives::draw_dyn`]
-//! call paints either, and [`RichTextPopup::measure_for`] sizes the box
-//! at that role's line height so every row it was sized for is painted.
-//! TUI has one font per cell and ignores the role.
+//! The same `AppLogic` drives every backend; the per-backend runner files
+//! are ~3 lines each. On TUI the document is pre-wrapped to the terminal's
+//! own column width; on GTK (and, through the same shared painter, macOS
+//! and Win) headings paint at their scaled size in rows tall enough for
+//! them, body text in the proportional UI font and the fenced block in
+//! the editor font — see `quadraui::primitives::markdown`'s module doc.
+//!
+//! - mouse wheel — scroll (the widget is reached by pointer, not focus)
+//! - click the link — reports `UiEvent::RichTextLinkClicked`
+//! - `q` / `Esc` — quit
 
-use quadraui::DrawsPrimitives;
 use quadraui::{
-    render_markdown_to_styled, AppLogic, Backend, FontRole, Key, NamedKey, PopupPlacement,
-    Reaction, Rect, RichTextPopup, Theme, UiEvent, WidgetId,
+    AppLogic, Backend, FrameTree, Key, Markdown, NamedKey, Reaction, Rect, ScreenLayout, Surface,
+    TextDisplayEvent, UiEvent, WidgetId,
 };
+use std::cell::Cell;
 
 /// The markdown source rendered by the demo.
 const DOC: &str = "\
-# Markdown adapter demo
-## Headings scale up
-### And down again
-Body text with **bold**, *italic*, _also italic_, and `inline_code`.
-Identifiers like foo_bar and baz_qux stay upright (no intraword emphasis).
-Arithmetic like a * b * c is left alone too.
-Use `render_markdown_to_styled` to convert this into styled lines.
+# Markdown widget demo
 
-Fenced code blocks render with a language header and a `┃` rail:
+This paragraph is long enough to wrap across several rows at the widget's \
+own width, re-flowing whenever the terminal is resized, breaking only at \
+word boundaries rather than mid-word.
+
+- Top-level bullet
+  - Nested one level in, a different marker glyph
+    - Nested twice, a third marker glyph
+- Back to the top level
+
+| Column | Value |
+|---|---|
+| alpha  | 10    |
+| beta   | 250   |
 
 ```rust
-fn main() {
-    println!(\"no raw backticks here\");
-}
-```";
+fn main() {}
+```
 
+## See also
+
+This project is open source; see [the quadraui repo](https://example.com/quadraui) for more.
+
+The document keeps going after the table so scrolling all the way down \
+reaches this very last line: END-OF-DOCUMENT.
+";
+
+/// Demo app owning a [`Markdown`].
 pub struct MarkdownDemo {
-    scroll_top: usize,
-    font_role: FontRole,
+    md: Markdown,
+    /// Where the widget painted last frame, for `frame_tree` to register.
+    area: Cell<Rect>,
+    /// Every URL reported by a `UiEvent::RichTextLinkClicked`, in click
+    /// order — a driver test's view into whether a click landed on the
+    /// link.
+    pub clicked_links: Vec<String>,
 }
 
 impl MarkdownDemo {
     pub fn new() -> Self {
         Self {
-            scroll_top: 0,
-            font_role: FontRole::Chrome,
+            md: Markdown::new(WidgetId::new("markdown:demo"), DOC),
+            area: Cell::new(Rect::new(0.0, 0.0, 0.0, 0.0)),
+            clicked_links: Vec::new(),
         }
     }
 }
@@ -66,81 +98,39 @@ impl AppLogic for MarkdownDemo {
     type AreaId = ();
 
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
-        let theme = Theme::default();
-        let rendered = render_markdown_to_styled(DOC, &theme);
-
-        let viewport = backend.viewport();
-        let col_w = backend.char_width();
-
-        // Content width = widest line, in backend units.
-        let widest = rendered
-            .line_text
-            .iter()
-            .map(|l| l.chars().count())
-            .max()
-            .unwrap_or(0);
-        let content_w = (widest as f32 + 1.0) * col_w;
-
-        let popup = RichTextPopup {
-            id: WidgetId::new("markdown:demo"),
-            lines: rendered.lines,
-            line_text: rendered.line_text,
-            line_scales: rendered.line_scales,
-            scroll_top: self.scroll_top,
-            max_visible_rows: 16,
-            has_focus: true,
-            selection: None,
-            links: Vec::new(),
-            focused_link: None,
-            placement: PopupPlacement::Below,
-            padding: 1.0,
-            fg: None,
-            bg: None,
-            // `f` toggles this; the descriptor carries the role, so one
-            // call exercises both the chrome-font and editor-font
-            // measure/paint paths.
-            font_role: self.font_role,
-        };
-
-        // Rows at the line height of the popup's own font role, taller
-        // for headings on backends that scale text (GTK); TUI keeps
-        // 1 cell/row. The same measure the widget contract resolves the
-        // painted rows with, so the box shows every row it is sized for.
-        let measure = popup.measure_for(backend, content_w);
-        // Anchor near the top-left so "Below" placement keeps it on-screen.
-        // The viewport origin is (0, 0) in every backend.
-        let anchor_x = viewport.width * 0.05;
-        let anchor_y = measure.row_height;
-        let vp = Rect::new(0.0, 0.0, viewport.width, viewport.height);
-        let layout = popup.layout(anchor_x, anchor_y, vp, measure, |_, start, end| {
-            (end - start) as f32 * col_w
+        let vp = backend.viewport();
+        let rect = Rect::new(0.0, 0.0, vp.width, vp.height);
+        self.area.set(rect);
+        let mut frame = ScreenLayout::new();
+        frame.push(Surface::Widget {
+            rect,
+            widget: Box::new(self.md.clone()),
         });
-        backend.draw_dyn(layout.bounds, &popup, &());
+        frame.draw(backend);
+    }
+
+    fn frame_tree(&self, _area: ()) -> FrameTree {
+        let mut tree = FrameTree::new();
+        tree.push(self.md.id, self.area.get(), Box::new(self.md.clone()));
+        tree
     }
 
     fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
         match event {
-            UiEvent::KeyPressed { key, .. } => match key {
-                Key::Char('q') | Key::Named(NamedKey::Escape) => Reaction::Exit,
-                Key::Named(NamedKey::Down) => {
-                    self.scroll_top = self.scroll_top.saturating_add(1);
-                    Reaction::Redraw
-                }
-                Key::Named(NamedKey::Up) => {
-                    self.scroll_top = self.scroll_top.saturating_sub(1);
-                    Reaction::Redraw
-                }
-                Key::Char('f') => {
-                    self.font_role = match self.font_role {
-                        FontRole::Chrome | FontRole::ChromeBold | FontRole::Icon => {
-                            FontRole::Editor
-                        }
-                        FontRole::Editor => FontRole::Chrome,
-                    };
-                    Reaction::Redraw
-                }
-                _ => Reaction::Continue,
-            },
+            UiEvent::TextDisplay(id, TextDisplayEvent::Scrolled { new_offset })
+                if id == self.md.id =>
+            {
+                self.md.scroll_offset = new_offset;
+                Reaction::Redraw
+            }
+            UiEvent::RichTextLinkClicked(id, url) if id == self.md.id => {
+                self.clicked_links.push(url);
+                Reaction::Continue
+            }
+            UiEvent::KeyPressed {
+                key: Key::Char('q') | Key::Named(NamedKey::Escape),
+                ..
+            } => Reaction::Exit,
             UiEvent::WindowResized { .. } => Reaction::Redraw,
             _ => Reaction::Continue,
         }

@@ -456,8 +456,57 @@ for (const testCase of HANDLE_EVENT_CASES) {
     if ("edits_complete" in expect) {
       assert.equal(result.editsComplete, expect.edits_complete, JSON.stringify(result));
     }
+    if ("selection" in expect) {
+      assert.deepEqual(result.selection, expect.selection, JSON.stringify(result));
+    }
   });
 }
+
+function editorAppNoGutter(doc: InstanceType<typeof Document>) {
+  const app: any = new App(40, 10, {
+    view: () => Column([CodeEditor(doc, { id: "ed", keymap: "vscode" })]),
+    onEvent: (e: unknown) => app._focusedId === "ed" && doc.handleKey(e),
+  });
+  return app;
+}
+
+test("CodeEditor mouse press places the cursor through the real app harness", () => {
+  // End-to-end (not the raw CodeEditorHandle shared cases above): a real
+  // click, routed through the app's own generic native-leaf pointer
+  // routing exactly like a user's mouse would, places the cursor --
+  // proving `Document.handleKey`'s `app._focusedId === "ed"` gate covers
+  // a mouse press too, with no extra wiring.
+  const doc = new Document("hello world", "vscode", undefined, "linear", false);
+  const h = harness(editorAppNoGutter(doc));
+  h.clickAt(2, 0);
+  assert.deepEqual(doc.getSelection(), { anchor: { line: 0, col: 2 }, head: { line: 0, col: 2 } });
+});
+
+test("CodeEditor mouse drag extends the selection through the real app harness", () => {
+  const doc = new Document("hello world", "vscode", undefined, "linear", false);
+  const h = harness(editorAppNoGutter(doc));
+  h.dragAt([0, 0], [10, 0]);
+  assert.deepEqual(doc.getSelection(), { anchor: { line: 0, col: 0 }, head: { line: 0, col: 10 } });
+});
+
+test("CodeEditor double click selects the word through the real app harness", () => {
+  const doc = new Document("hello world", "vscode", undefined, "linear", false);
+  const h = harness(editorAppNoGutter(doc));
+  h.doubleClickAt(1, 0);
+  assert.deepEqual(doc.getSelection(), { anchor: { line: 0, col: 0 }, head: { line: 0, col: 5 } });
+});
+
+test("CodeEditor wheel scroll through the real app harness", () => {
+  const lines = Array.from({ length: 40 }, (_, i) => `line${String(i).padStart(2, "0")}`);
+  const doc = new Document(lines.join("\n"), "vscode", undefined, "linear", false);
+  doc.setViewportSize(5, 40);
+  const h = harness(editorAppNoGutter(doc));
+  h.focus("ed");
+  const scrollBefore = (doc._handle.descriptorJson() as Record<string, unknown>).scroll_top as number;
+  h.scrollAt(2, 2, -1);
+  const scrollAfter = (doc._handle.descriptorJson() as Record<string, unknown>).scroll_top as number;
+  assert.ok(scrollAfter > scrollBefore, `${scrollAfter} vs ${scrollBefore}`);
+});
 
 test("Document setViewportSize feeds scroll-to-cursor the real rows", () => {
   // `Document.setViewportSize` (and `CodeEditor`'s `size` option) is the
@@ -503,4 +552,412 @@ test("CodeEditor size option drives the same viewport as setViewportSize", () =>
   h.press("G");
   const descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
   assert.ok((descriptor.scroll_top as number) >= 45);
+});
+
+test("Document getWrap defaults off and setWrap marks continuation rows", () => {
+  // `doc.getWrap()` is `false` until `setWrap(true)` -- once on, a line
+  // longer than the narrow viewport produces a wrap-continuation row
+  // (`EditorLine.isWrapContinuation`) instead of scrolling off the right
+  // edge.
+  const doc = new Document("one two three four five six seven eight nine ten", "vim", undefined, "linear", false);
+  doc.setViewportSize(5, 10);
+  assert.equal(doc.getWrap(), false);
+  let lines = (doc._handle.descriptorJson() as Record<string, unknown>).lines as Record<string, unknown>[];
+  assert.ok(!lines.some((line) => line.is_wrap_continuation), JSON.stringify(lines));
+
+  doc.setWrap(true);
+  assert.equal(doc.getWrap(), true);
+  lines = (doc._handle.descriptorJson() as Record<string, unknown>).lines as Record<string, unknown>[];
+  assert.ok(lines.some((line) => line.is_wrap_continuation), JSON.stringify(lines));
+});
+
+test("CodeEditor wrap option drives the same state as setWrap", () => {
+  const doc = new Document("a long line that needs wrapping", "vim", undefined, "linear", false);
+  doc.setViewportSize(5, 10);
+  const app: any = new App(10, 5, {
+    view: () => Column([CodeEditor(doc, { id: "ed", keymap: "vim", wrap: true })]),
+    onEvent: () => false,
+  });
+  app.step();
+  assert.equal(doc.getWrap(), true);
+  const lines = (doc._handle.descriptorJson() as Record<string, unknown>).lines as Record<string, unknown>[];
+  assert.ok(lines.some((line) => line.is_wrap_continuation), JSON.stringify(lines));
+});
+
+test("Document fold lifecycle hides and reveals lines on screen", () => {
+  // `closeFold` hides its body from the rendered screen under the
+  // always-visible header; `openFold` reveals it again; `foldAt` reports
+  // the region only while it's closed.
+  const doc = new Document("one\ntwo\nthree\nfour\nfive", "vim");
+  assert.equal(doc.foldAt(0), null);
+
+  doc.closeFold(0, 2);
+  assert.deepEqual(doc.foldAt(0), { start: 0, end: 2 });
+  let app = editorApp(doc);
+  assert.ok(app.screenContains("one"));
+  assert.ok(!app.screenContains("two"), app.screen());
+  assert.ok(!app.screenContains("three"), app.screen());
+  assert.ok(app.screenContains("four"));
+
+  doc.openFold(0);
+  assert.equal(doc.foldAt(0), null);
+  app = editorApp(doc);
+  assert.ok(app.screenContains("two"));
+  assert.ok(app.screenContains("three"));
+});
+
+test("Document toggleFold closes then reopens a defined region", () => {
+  const doc = new Document("one\ntwo\nthree\nfour", "vim");
+  doc.defineFold(0, 2);
+  assert.equal(doc.foldAt(0), null, "defined, not yet closed");
+
+  assert.equal(doc.toggleFold(0), true);
+  assert.deepEqual(doc.foldAt(0), { start: 0, end: 2 });
+
+  assert.equal(doc.toggleFold(0), true);
+  assert.equal(doc.foldAt(0), null);
+});
+
+test("Document diagnostic lifecycle round-trips and paints through the descriptor", () => {
+  const doc = new Document("one\ntwo\nthree", "vim");
+  assert.deepEqual(doc.getDiagnostics(), []);
+
+  const id = doc.setDiagnostic(1, 0, 1, 3, "error", "boom");
+  const diags = doc.getDiagnostics();
+  assert.equal(diags.length, 1);
+  assert.equal(diags[0].id, id);
+  assert.deepEqual(diags[0].start, { line: 1, col: 0 });
+  assert.deepEqual(diags[0].end, { line: 1, col: 3 });
+  assert.equal(diags[0].severity, "error");
+  assert.equal(diags[0].message, "boom");
+
+  const descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
+  const lines = descriptor.lines as Record<string, unknown>[];
+  assert.equal((lines[1].diagnostics as unknown[]).length, 1);
+
+  assert.equal(doc.removeDiagnostic(id), true);
+  assert.equal(doc.removeDiagnostic(id), false, "already removed");
+  assert.deepEqual(doc.getDiagnostics(), []);
+
+  doc.setDiagnostic(0, 0, 0, 1, "warning", "again");
+  doc.clearDiagnostics();
+  assert.deepEqual(doc.getDiagnostics(), []);
+});
+
+test("Document setDiagnostic throws for an unknown severity", () => {
+  const doc = new Document("one", "vim");
+  assert.throws(() => doc.setDiagnostic(0, 0, 0, 1, "catastrophic" as any, "oops"));
+});
+
+test("Document annotation lifecycle round-trips and paints as annotationRuns", () => {
+  const doc = new Document("one\ntwo", "vim");
+  assert.deepEqual(doc.getAnnotations(), []);
+
+  const id = doc.setAnnotation(0, "// blame: alice");
+  const annotations = doc.getAnnotations();
+  assert.equal(annotations.length, 1);
+  assert.equal(annotations[0].id, id);
+  assert.equal(annotations[0].line, 0);
+  assert.equal(annotations[0].text, "// blame: alice");
+
+  const descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
+  const lines = descriptor.lines as Record<string, unknown>[];
+  assert.equal((lines[0].annotation_runs as unknown[]).length, 1);
+  assert.equal((lines[1].annotation_runs as unknown[]).length, 0);
+
+  assert.equal(doc.removeAnnotation(id), true);
+  assert.deepEqual(doc.getAnnotations(), []);
+
+  doc.setAnnotation(1, "second");
+  doc.clearAnnotations();
+  assert.deepEqual(doc.getAnnotations(), []);
+});
+
+test("Document indentWidth round-trips and drives the descriptor's indent guides", () => {
+  const doc = new Document("fn main() {\n        let x = 1;\n}", "vim");
+  assert.equal(doc.getIndentWidth(), 0, "no guides by default");
+  let descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
+  let lines = descriptor.lines as Record<string, unknown>[];
+  assert.deepEqual(lines[1].indent_guides, []);
+
+  doc.setIndentWidth(4);
+  assert.equal(doc.getIndentWidth(), 4);
+  descriptor = doc._handle.descriptorJson() as Record<string, unknown>;
+  lines = descriptor.lines as Record<string, unknown>[];
+  assert.deepEqual(lines[1].indent_guides, [4]);
+});
+
+test("CodeEditor indentWidth option drives the same state as setIndentWidth", () => {
+  const doc = new Document("fn main() {\n        let x = 1;\n}", "vim");
+  const app: any = new App(40, 10, {
+    view: () => Column([CodeEditor(doc, { id: "ed", keymap: "vim", indentWidth: 4 })]),
+    onEvent: () => false,
+  });
+  app.step();
+  assert.equal(doc.getIndentWidth(), 4);
+});
+
+test("Document getBracketMatch reports the pair under the cursor", () => {
+  const doc = new Document("fn main() {}", "vscode");
+  assert.equal(doc.getBracketMatch(), null);
+  doc.handleKey({
+    Editor: [
+      "ed",
+      {
+        Pointer: {
+          hit: { BufferPos: { line: 0, col: 10 } },
+          col: 10,
+          kind: { Down: "Left" },
+          mods: {},
+        },
+      },
+    ],
+  });
+  assert.deepEqual(doc.getBracketMatch(), {
+    open: { line: 0, col: 10 },
+    close: { line: 0, col: 11 },
+  });
+});
+
+test("CodeEditor Ctrl-F (the example app's own binding) opens search through the real app harness", () => {
+  const doc = new Document("needle in a haystack", "vim");
+  const app: any = new App(40, 10, {
+    view: () => Column([CodeEditor(doc, { id: "ed", keymap: "vim" })]),
+    onEvent: (e: unknown) => {
+      const press = (e as Record<string, any>)?.KeyPressed;
+      if (press?.key?.Char?.toLowerCase() === "f" && press.modifiers?.ctrl) {
+        doc.openSearch(true);
+        return true;
+      }
+      return app._focusedId === "ed" && doc.handleKey(e);
+    },
+  });
+  const h = harness(app);
+  h.focus("ed");
+  assert.equal(doc.getPromptKind(), null);
+  h.press("f", { ctrl: true });
+  assert.equal(doc.getPromptKind(), "search_forward");
+});
+
+test("Document openAllFolds clears every closed region at once", () => {
+  const doc = new Document("one\ntwo\nthree\nfour\nfive\nsix", "vim");
+  doc.closeFold(0, 1);
+  doc.closeFold(3, 5);
+  doc.openAllFolds();
+  assert.equal(doc.foldAt(0), null);
+  assert.equal(doc.foldAt(3), null);
+});
+
+test(
+  "Document openSearch/cancelPrompt open and close the search prompt with no key to synthesize, " +
+    "and promptKind/promptInput/promptCursor track it",
+  () => {
+    const doc = new Document("one\ntwo", "vim");
+    assert.equal(doc.getPromptKind(), null);
+    assert.equal(doc.getPromptInput(), null);
+    assert.equal(doc.getPromptCursor(), null);
+
+    doc.openSearch(true);
+    assert.equal(doc.getPromptKind(), "search_forward");
+    assert.equal(doc.getPromptInput(), "");
+    assert.equal(doc.getPromptCursor(), 0);
+
+    doc.handleKey({ CharTyped: "o" });
+    doc.handleKey({ CharTyped: "n" });
+    assert.equal(doc.getPromptInput(), "on");
+    assert.equal(doc.getPromptCursor(), 2);
+
+    doc.cancelPrompt();
+    assert.equal(doc.getPromptKind(), null, "cancel closes the prompt");
+    assert.equal(doc.getPromptInput(), null);
+    assert.equal(doc.getPromptCursor(), null);
+  },
+);
+
+test("Document openSearch(false) opens the backward (?) kind", () => {
+  const doc = new Document("one", "vim");
+  doc.openSearch(false);
+  assert.equal(doc.getPromptKind(), "search_backward");
+});
+
+test(
+  "Document search opened through openSearch, typed via handleKey, then submitted with Enter, " +
+    "jumps the cursor to the match and closes the prompt",
+  () => {
+    // Only the vim keymap's own grammar actually runs a submitted search
+    // (`VsCodeKeymap`'s `submit_prompt` is a no-op); `openSearch`/
+    // `cancelPrompt`/`getPromptKind`/`getPromptInput`/`getPromptCursor`
+    // themselves track the same transient state under either keymap.
+    const doc = new Document("foo bar foo", "vim");
+    doc.openSearch(true);
+    for (const c of "bar") {
+      doc.handleKey({ CharTyped: c });
+    }
+    const consumed = doc.handleKey({
+      KeyPressed: { key: { Named: "Enter" }, modifiers: {}, repeat: false },
+    });
+    assert.equal(consumed, true);
+    assert.equal(doc.getPromptKind(), null, "submitting closes the prompt");
+    assert.deepEqual(doc.getSelection(), {
+      anchor: { line: 0, col: 4 },
+      head: { line: 0, col: 4 },
+    });
+  },
+);
+
+/**
+ * Every lowercase-leading method name in `column` (0-indexed, after the
+ * leading `|`) of every data row of `docs/CODE_EDITOR_BINDING_PARITY.md`'s
+ * table -- `quadraui-py`'s own test parses the same file for its own
+ * column. A cell naming more than one method (`` `a` / `b` ``) contributes
+ * both; a cell naming a constructor or free function (`` `Document()` ``,
+ * `` `new Document()` ``, `` `CodeEditor(keymap=)` ``) contributes nothing
+ * -- those aren't a `Document` instance method, so there is nothing on
+ * `Document` to check them against (a free identifier starts uppercase, or
+ * `new `, in every row this table has today).
+ */
+function parityTableMethodNames(column: number): string[] {
+  const text = fs.readFileSync(
+    path.join(__dirname, "..", "..", "docs", "CODE_EDITOR_BINDING_PARITY.md"),
+    "utf8",
+  );
+  const names: string[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("|") || /^[-|: ]*$/.test(line)) {
+      continue;
+    }
+    const cells = line
+      .replace(/^\||\|$/g, "")
+      .split("|")
+      .map((c: string) => c.trim());
+    if (cells.length <= column || cells[0].startsWith("`EditorWidget`")) {
+      continue;
+    }
+    for (const rawPart of cells[column].split("/")) {
+      const part = rawPart.trim().replace(/`/g, "").trim();
+      if (part.startsWith("new ")) {
+        continue;
+      }
+      const match = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
+      if (match && /[a-z]/.test(match[1][0])) {
+        names.push(match[1]);
+      }
+    }
+  }
+  return names;
+}
+
+test("CodeEditor binding parity table names a real method in both bindings", () => {
+  const names = parityTableMethodNames(2);
+  assert.ok(names.length > 0, "the parity table's Node column produced no method names to check");
+  for (const name of names) {
+    assert.equal(
+      typeof (Document.prototype as any)[name],
+      "function",
+      `docs/CODE_EDITOR_BINDING_PARITY.md names Document.${name}, which doesn't exist`,
+    );
+  }
+});
+
+/**
+ * Two `CodeEditor`s stacked in one column, `left` focused by id `"left"`
+ * and `right` by `"right"`, each forwarding only its own focused events.
+ */
+function splitApp(
+  left: InstanceType<typeof Document>,
+  right: InstanceType<typeof Document>,
+  rightReadOnly?: boolean,
+) {
+  const app: any = new App(40, 12, {
+    view: () =>
+      Column([
+        CodeEditor(left, { id: "left", keymap: "vim" }),
+        CodeEditor(right, { id: "right", keymap: "vim", readOnly: rightReadOnly }),
+      ]),
+    onEvent: (e: unknown) => {
+      if (app._focusedId === "left") return left.handleKey(e);
+      if (app._focusedId === "right") return right.handleKey(e);
+      return false;
+    },
+  });
+  return app;
+}
+
+function occurrences(haystack: string, needle: string): number {
+  return haystack.split(needle).length - 1;
+}
+
+test("Document.share renders one buffer in two CodeEditors", () => {
+  const doc = new Document("hello", "vim");
+  const other = doc.share();
+  assert.ok(doc.sharesDocumentWith(other));
+  assert.ok(!doc.sharesDocumentWith(new Document("hello", "vim")));
+  const app = splitApp(doc, other);
+  const h = harness(app);
+  h.focus("left");
+  h.press("i");
+  h.type("AB");
+  assert.equal(other.getText(), "ABhello", "the shared document sees the left pane's edit");
+  assert.equal(occurrences(h.screen(), "ABhello"), 2, h.screen());
+
+  h.focus("right");
+  h.press("x");
+  // The left pane's insert at the right pane's cursor pushed that cursor
+  // along with the text, so `x` there deletes the `h` after "AB".
+  assert.equal(doc.getText(), "ABello", "an edit through the right pane lands in the left one too");
+  assert.equal(occurrences(h.screen(), "ABello"), 2, h.screen());
+  assert.equal(doc.getModeLabel(), "Insert");
+  assert.notEqual(other.getModeLabel(), "Insert", "each pane keeps its own mode");
+});
+
+test("CodeEditor readOnly refuses typing but a shared sibling still edits", () => {
+  const doc = new Document("hello", "vim");
+  const viewer = doc.share();
+  const app = splitApp(doc, viewer, true);
+  const h = harness(app);
+  h.focus("right");
+  assert.ok(viewer.getReadOnly());
+  assert.ok(!doc.getReadOnly());
+
+  h.press("x");
+  assert.equal(viewer.getText(), "hello", "x in a read-only pane deletes nothing");
+  assert.ok(!viewer.paste("zz"));
+  assert.ok(!viewer.undo());
+  h.press("l");
+  assert.deepEqual(viewer.getSelection().head, { line: 0, col: 1 }, "navigation still works");
+
+  h.focus("left");
+  h.press("x");
+  assert.equal(doc.getText(), "ello");
+  assert.equal(viewer.getText(), "ello", "the read-only pane shows the writable one's edit");
+
+  viewer.setReadOnly(false);
+  assert.ok(!viewer.getReadOnly());
+  viewer.setText("loaded");
+  assert.equal(doc.getText(), "loaded");
+});
+
+test("a read-only Document's handleEvent reports no text change", () => {
+  const doc = new Document("hello", "vscode");
+  doc.setReadOnly(true);
+  const result = doc._handle.handleEvent(
+    { KeyPressed: { key: { Char: "Z" }, modifiers: { shift: false, ctrl: false, alt: false, cmd: false }, repeat: false } },
+    false,
+  ) as Record<string, unknown>;
+  assert.equal(result.consumed, true);
+  assert.equal(result.textChanged, false);
+  assert.deepEqual(result.edits, []);
+  assert.ok(result.message);
+  assert.equal(doc.getText(), "hello");
+});
+
+test("every public Document method has a CodeEditor binding parity table row", () => {
+  const documented = new Set(parityTableMethodNames(2));
+  const isMethod = (name: string) =>
+    name !== "constructor" && typeof (Document.prototype as any)[name] === "function";
+  const isPublic = (name: string) => !name.startsWith("_");
+  const missing = Object.getOwnPropertyNames(Document.prototype)
+    .filter((name) => isMethod(name) && isPublic(name) && !documented.has(name))
+    .sort();
+  assert.deepEqual(missing, [], `Document methods with no row in docs/CODE_EDITOR_BINDING_PARITY.md: ${missing}`);
 });

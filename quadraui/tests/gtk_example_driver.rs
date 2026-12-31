@@ -30,6 +30,18 @@ use data_table_app::DataTableApp;
 mod toolbar_app;
 use toolbar_app::ToolbarApp;
 
+#[path = "../examples/common/toolbar_button_size_demo.rs"]
+mod toolbar_button_size_demo;
+use toolbar_button_size_demo::ToolbarButtonSizeDemo;
+
+#[path = "../examples/common/toolbar_combo_demo.rs"]
+mod toolbar_combo_demo;
+use toolbar_combo_demo::ToolbarComboDemo;
+
+#[path = "../examples/common/toolbar_stack_demo.rs"]
+mod toolbar_stack_demo;
+use toolbar_stack_demo::ToolbarStackDemo;
+
 #[path = "../examples/common/shell_app.rs"]
 mod shell_app;
 use shell_app::ShellApp;
@@ -595,6 +607,218 @@ fn data_table_body_rows_draw_separators_at_same_x_as_header() {
             body_pxs.iter().any(|&px| close(px, header_px, 3)),
             "column {col_idx}'s body separator should sit at the same x={sep_x} as the \
              header's: header pixel {header_px:?}, body pixels down the row {body_pxs:?}"
+        );
+    }
+}
+
+// ─── ToolbarButtonSizeDemo: `ButtonSize::Large` on a pixel surface ─────────
+
+/// The ribbon group's `Large` "Bold" child paints its icon and label as
+/// two separate runs, the label below the icon, and the group's "Font"
+/// caption below the label — icon over label over caption.
+#[test]
+fn gtk_toolbar_button_size_large_group_child_stacks_above_its_caption() {
+    let driver = GtkDriver::new(ToolbarButtonSizeDemo::new(), W, H);
+    assert!(
+        driver.painted_texts().contains(&"B"),
+        "the Large child's icon paints as its own run: {:?}",
+        driver.painted_texts()
+    );
+    let icon = driver.find_bounds("B").expect("icon painted");
+    let label = driver.find_bounds("Bold").expect("label painted");
+    let caption = driver.find_bounds("Font").expect("caption painted");
+    assert!(
+        label.y >= icon.y + icon.height - 0.5,
+        "{label:?} below {icon:?}"
+    );
+    assert!(
+        caption.y >= label.y + label.height - 0.5,
+        "{caption:?} below {label:?}"
+    );
+    assert!(
+        (icon.x + icon.width / 2.0 - (label.x + label.width / 2.0)).abs() < 1.0,
+        "icon {icon:?} and label {label:?} share a centre"
+    );
+}
+
+/// Clicking the stacked "Bold" label fires that child's action.
+#[test]
+fn gtk_toolbar_button_size_clicking_a_large_group_child_fires_it() {
+    let mut driver = GtkDriver::new(ToolbarButtonSizeDemo::new(), W, H);
+    let (x, y) = driver.find("Bold").expect("label painted");
+    driver.click(x, y);
+    driver.render();
+    let status = driver.find_bounds("  Bold ").expect("status names Bold");
+    assert!(status.y > y, "status line paints below the toolbar");
+}
+
+/// The top-level "New" action stacks too, and `l` puts it back on one
+/// row.
+#[test]
+fn gtk_toolbar_button_size_top_level_large_toggles_to_one_row() {
+    let mut driver = GtkDriver::new(ToolbarButtonSizeDemo::new(), W, H);
+    let icon = driver.find_bounds("+").expect("icon painted");
+    let label = driver.find_bounds("New").expect("label painted");
+    assert!(label.y > icon.y, "Large: {label:?} below {icon:?}");
+    driver.type_char('l');
+    driver.render();
+    assert!(driver.screen_contains("size:Normal"));
+    let label = driver.find_bounds("New").expect("label painted");
+    assert!(
+        !driver.painted_texts().contains(&"+"),
+        "Normal: no separate icon run: {:?}",
+        driver.painted_texts()
+    );
+    assert!(label.y < icon.y + icon.height + label.height);
+}
+
+// ─── ToolbarComboDemo: dropdown combos on a pixel surface ──────────────────
+
+fn gtk_toolbar_combo_driver() -> GtkDriver<ToolbarComboDemo> {
+    let mut driver = GtkDriver::new(ToolbarComboDemo::new(), W, H);
+    driver.set_double_click_folding(false);
+    driver
+}
+
+/// Click the centre of the first painted run of `text`.
+fn gtk_click_text(driver: &mut GtkDriver<ToolbarComboDemo>, text: &str) {
+    let b = driver
+        .find_bounds(text)
+        .unwrap_or_else(|| panic!("{text} painted: {:?}", driver.painted_texts()));
+    driver.click(b.x + b.width / 2.0, b.y + b.height / 2.0);
+    driver.render();
+}
+
+/// A click on the Font combo opens its popup list on a pixel surface;
+/// a click on a row commits it under the combo's own id.
+#[test]
+fn gtk_toolbar_combo_pick_from_popup_commits_under_the_item_id() {
+    let mut driver = gtk_toolbar_combo_driver();
+    assert!(driver.screen_contains("▾"), "{:?}", driver.painted_texts());
+    gtk_click_text(&mut driver, "Calibri");
+    assert_eq!(driver.app().last_message, "opened demo:font");
+    assert!(
+        driver.screen_contains("Verdana"),
+        "the list paints every font: {:?}",
+        driver.painted_texts()
+    );
+    gtk_click_text(&mut driver, "Georgia");
+    assert_eq!(
+        driver.app().last_message,
+        "demo:font = Georgia",
+        "{:?}",
+        driver.painted_texts()
+    );
+    assert_eq!(driver.app().value("demo:font"), "Georgia");
+    assert!(!driver.screen_contains("Verdana"), "the list closed");
+}
+
+/// Typing into the editable Size combo on a pixel surface reports each
+/// edit and Enter commits the typed value under the combo's id.
+#[test]
+fn gtk_toolbar_combo_typed_size_commits_under_the_item_id() {
+    let mut driver = gtk_toolbar_combo_driver();
+    gtk_click_text(&mut driver, "11");
+    assert_eq!(driver.app().last_message, "opened demo:size");
+    driver.press_named(NamedKey::Backspace);
+    driver.press_named(NamedKey::Backspace);
+    driver.type_char('1');
+    driver.type_char('3');
+    assert_eq!(driver.app().last_message, "typing demo:size = 13");
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(driver.app().last_message, "demo:size = 13");
+    assert_eq!(driver.app().value("demo:size"), "13");
+}
+
+// ─── ToolbarStackDemo: stacked small-button columns on a pixel surface ─────
+
+/// The absolute bounds of the toolbar group child whose action id is
+/// `id`, resolved by the driver's own backend at the rect the demo
+/// paints (and hit-tests) its toolbar in.
+fn gtk_toolbar_stack_child(driver: &GtkDriver<ToolbarStackDemo>, id: &str) -> quadraui::Rect {
+    use quadraui::DrawsPrimitives;
+    let backend = driver.backend();
+    let rect = ToolbarStackDemo::toolbar_rect(backend);
+    let layout = backend.layout_primitive(rect, &driver.app().toolbar());
+    let child = layout
+        .layout
+        .visible_items
+        .iter()
+        .flat_map(|vis| vis.group_children.iter())
+        .find(|c| c.action_id.as_ref().map(|a| a.as_str()) == Some(id))
+        .unwrap_or_else(|| panic!("{id} has a group-child entry"));
+    quadraui::Rect::new(
+        rect.x + child.bounds.x,
+        rect.y + child.bounds.y,
+        child.bounds.width,
+        child.bounds.height,
+    )
+}
+
+/// Cut / Copy / Painter stack in one column beside the `Large` Paste on
+/// a pixel surface too: three rows tiling exactly the Paste button's
+/// height, each label painted inside its own row, top to bottom.
+#[test]
+fn gtk_toolbar_stack_three_small_buttons_match_the_large_paste_height() {
+    let driver = GtkDriver::new(ToolbarStackDemo::new(), W, H);
+    let paste = gtk_toolbar_stack_child(&driver, "demo:paste");
+    let rows =
+        ["demo:cut", "demo:copy", "demo:painter"].map(|id| gtk_toolbar_stack_child(&driver, id));
+    assert!(rows[0].x > paste.x, "the stack sits right of Paste");
+    for r in &rows[1..] {
+        assert!((r.x - rows[0].x).abs() < 0.5, "one column: {rows:?}");
+    }
+    assert!(
+        (rows[0].y - paste.y).abs() < 0.5,
+        "starts on Paste's top edge"
+    );
+    for pair in rows.windows(2) {
+        assert!(
+            (pair[1].y - (pair[0].y + pair[0].height)).abs() < 0.5,
+            "rows tile with no gap: {rows:?}"
+        );
+    }
+    let total: f32 = rows.iter().map(|r| r.height).sum();
+    assert!(
+        (total - paste.height).abs() < 0.5,
+        "three rows ({total}) span the Large Paste's height ({})",
+        paste.height
+    );
+    for (label, row) in ["Cut", "Copy", "Painter"].iter().zip(&rows) {
+        let text = driver
+            .find_bounds(label)
+            .unwrap_or_else(|| panic!("{label} painted: {:?}", driver.painted_texts()));
+        let mid = text.y + text.height / 2.0;
+        assert!(
+            mid >= row.y && mid <= row.y + row.height,
+            "{label}'s text {text:?} paints inside its own row {row:?}"
+        );
+    }
+}
+
+/// Each stacked button — and the Large Paste beside them — fires its own
+/// id when clicked at the centre of its own row.
+#[test]
+fn gtk_toolbar_stack_each_inner_button_fires_by_its_own_id() {
+    for id in [
+        "demo:paste",
+        "demo:cut",
+        "demo:copy",
+        "demo:painter",
+        "demo:bold",
+        "demo:italic",
+        "demo:underline",
+        "demo:strike",
+    ] {
+        let mut driver = GtkDriver::new(ToolbarStackDemo::new(), W, H);
+        let b = gtk_toolbar_stack_child(&driver, id);
+        driver.click(b.x + b.width / 2.0, b.y + b.height / 2.0);
+        driver.render();
+        let fired = format!("  fired {id} ");
+        assert!(
+            driver.screen_contains(&fired),
+            "a click inside {id}'s row fires it: {:?}",
+            driver.painted_texts()
         );
     }
 }
@@ -2179,5 +2403,99 @@ fn chat_multi_line_input_paints_every_line() {
     assert!(
         second.y > first.y,
         "the second line paints below the first: {first:?} then {second:?}"
+    );
+}
+
+// ─── TextDisplay: a widened style-override row pitch stays centred and visible ──
+
+/// A style override's `font_size` large enough to widen
+/// `TextDisplay`'s row (`resolved_row_pitch` in
+/// `src/primitives/text_display.rs`) must still show its line once
+/// `measure`'s own answer is used to centre it in a taller slot:
+/// `measure` has to report the same widened pitch `layout`/`paint` use,
+/// or the row this app assigns from `measure`'s height is too short for
+/// the line `layout` actually lays out, and the line is dropped as
+/// overflowing its own box.
+struct CenteredHeadingApp;
+
+const CENTERED_HEADING_SLOT_W: f32 = 200.0;
+const CENTERED_HEADING_SLOT_H: f32 = 240.0;
+const CENTERED_HEADING_FONT_SIZE: f32 = 40.0;
+
+impl quadraui::AppLogic for CenteredHeadingApp {
+    type AreaId = ();
+
+    fn render(&self, backend: &mut dyn quadraui::Backend, _area: ()) {
+        use quadraui::primitive::LayoutCtx;
+        use quadraui::{DrawsPrimitives, FontRole, StyleOverride, TextDisplay, TextDisplayLine};
+
+        let td = TextDisplay {
+            id: WidgetId::new("heading"),
+            lines: vec![TextDisplayLine::plain("Heading")],
+            scroll_offset: 0,
+            items_window: None,
+            auto_scroll: false,
+            max_lines: 0,
+            has_focus: false,
+            title: None,
+            show_scrollbar: false,
+        };
+        let over = StyleOverride::new().font_size(CENTERED_HEADING_FONT_SIZE);
+
+        // Mirrors `DrawsPrimitives::layout_primitive`'s own ctx build
+        // (minus the real-glyph measurer, not needed for one short,
+        // unwrapped line) so `measure` sees the same metrics `layout`
+        // does, with the ambient style override `with_scoped_style`
+        // below attaches to both.
+        let style = backend.style();
+        let ctx = LayoutCtx::new(
+            LayoutCtx::resolve_row_height(backend.chrome_line_height(), &style),
+            backend.char_width(),
+            backend.nerd_fonts_enabled(),
+        )
+        .with_editor_line_height(backend.line_height())
+        .with_chrome_line_height(backend.chrome_line_height())
+        .with_chrome_text_line_height(backend.measure_text("M", FontRole::Chrome).1)
+        .with_scaled_text_rows(backend.scales_text_rows())
+        .with_style_override(&over);
+
+        let avail =
+            quadraui::primitive::Size::new(CENTERED_HEADING_SLOT_W, CENTERED_HEADING_SLOT_H);
+        let measured = quadraui::Primitive::measure(&td, &ctx, avail)
+            .height
+            .expect("TextDisplay always reports a height");
+
+        let slot = quadraui::Rect::new(0.0, 0.0, CENTERED_HEADING_SLOT_W, CENTERED_HEADING_SLOT_H);
+        let inner = quadraui::Rect::new(
+            slot.x,
+            slot.y + (slot.height - measured) / 2.0,
+            slot.width,
+            measured,
+        );
+
+        quadraui::with_scoped_style(backend, &over, |backend| {
+            backend.draw_primitive(inner, &td);
+        });
+    }
+
+    fn handle(&mut self, _event: UiEvent, _backend: &mut dyn quadraui::Backend) -> Reaction {
+        Reaction::Continue
+    }
+}
+
+/// The repro this issue describes: a `TextDisplay` with a style
+/// override's `font_size` widening its row, centred in a slot taller
+/// than one row, paints its line instead of dropping it.
+#[test]
+fn text_display_with_widened_font_size_row_stays_visible_when_centered() {
+    let driver = GtkDriver::new(
+        CenteredHeadingApp,
+        CENTERED_HEADING_SLOT_W as i32,
+        CENTERED_HEADING_SLOT_H as i32,
+    );
+    assert!(
+        driver.screen_contains("Heading"),
+        "measure's widened row pitch should keep the centred line on screen, got {:?}",
+        driver.painted_texts(),
     );
 }

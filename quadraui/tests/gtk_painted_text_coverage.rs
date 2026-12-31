@@ -313,19 +313,15 @@ fn ai_transcript_paints_locatable_message_rows_and_input() {
     );
 }
 
-// `MarkdownDemo::render` paints exclusively through
-// `backend.draw_rich_text_popup` (there is no `draw_primitive` call
-// anywhere in that file) — this doubles as the `draw_rich_text_popup`
-// coverage exemplar.
+// `MarkdownDemo::render` paints a `Markdown` widget through
+// `DrawsPrimitives::draw_dyn` (there is no per-backend `draw_*` call of
+// its own) — this doubles as the `draw_dyn`/`Markdown` coverage exemplar.
 #[test]
-fn markdown_demo_paints_locatable_rich_text_rows() {
+fn markdown_demo_paints_locatable_rows() {
     let driver = GtkDriver::new(markdown_demo::MarkdownDemo::new(), W, H);
     assert_locatable(
         &driver,
-        &[
-            ("draw_rich_text_popup", "Headings scale up"),
-            ("draw_rich_text_popup", "no raw backticks here"),
-        ],
+        &[("draw_dyn", "Markdown widget demo"), ("draw_dyn", "alpha")],
     );
 }
 

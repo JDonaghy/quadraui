@@ -72,7 +72,7 @@
 //!     &mut host,
 //!     view,
 //!     Key::Char('c'),
-//!     Modifiers { ctrl: true, ..Default::default() },
+//!     Modifiers::CTRL,
 //! );
 //! assert_eq!(host.clipboard, Some(("hello".to_string(), false)));
 //! ```

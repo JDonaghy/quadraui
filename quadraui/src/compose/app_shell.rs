@@ -392,6 +392,21 @@ pub struct ShellView {
     pub position: ShellPosition,
     /// Whether a title bar band is reserved along the top edge.
     pub has_title_bar: bool,
+    /// App title text. On a backend with a native window
+    /// ([`crate::Backend::backend_caps`]'s `window_chrome`) this is purely
+    /// informational here — the OS window title is set independently, from
+    /// the same source string, by each native shell runner. On a backend
+    /// with no native window (TUI) this is the only place the title can
+    /// show, so [`ShellAdapter`](crate::shell_adapter)'s default render
+    /// paints it into the title-bar band when [`Self::has_title_bar`] is
+    /// set, unless the app reports
+    /// [`ShellApp::paints_title_bar`](crate::shell::ShellApp::paints_title_bar)
+    /// `true` for the frame — an app painting its own title-bar content
+    /// through [`ShellApp::render_content`](crate::shell::ShellApp::render_content)
+    /// opts out that way instead of relying on its paint happening to
+    /// cover every cell the default text occupies. Empty by default; set
+    /// via [`Self::with_title`].
+    pub title: String,
     /// Title bar height in line-height multiples.
     pub title_bar_height_lh: f32,
     /// Fixed-pixel floor under the title bar height: the resolved height
@@ -717,6 +732,14 @@ impl ShellView {
     pub fn with_title_bar(mut self, height_lh: f32) -> Self {
         self.has_title_bar = true;
         self.title_bar_height_lh = height_lh;
+        self
+    }
+
+    /// Set [`Self::title`] — see its own doc for how it reaches the title
+    /// bar band on a backend with no native window (TUI).
+    #[must_use]
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
         self
     }
 
@@ -1569,6 +1592,7 @@ impl ShellView {
             activity_bar_width_px: None,
             position: ShellPosition::Left,
             has_title_bar: false,
+            title: String::new(),
             title_bar_height_lh: 1.5,
             title_bar_min_px: None,
             title_bar_leading_padding_px: 0.0,
@@ -2482,6 +2506,34 @@ mod tests {
     #[test]
     fn title_bar_height_tracks_line_height_by_default() {
         let s = shell().with_title_bar(1.5);
+        let h = s
+            .shell_layout(area(), 20.0)
+            .title_bar_bounds
+            .unwrap()
+            .height;
+        assert_eq!(h, 30.0);
+    }
+
+    /// On a cell grid the same 1.5-line-height default floors to one row
+    /// instead of rounding up to two, and the main content column starts
+    /// right under it — the row directly below a one-row `MenuBar` stays
+    /// usable instead of being left blank.
+    #[test]
+    fn title_bar_default_height_is_one_row_on_a_cell_grid() {
+        let mut s = shell();
+        s.has_title_bar = true; // default title_bar_height_lh (1.5), no with_title_bar call
+        let l = s.shell_layout(area(), 1.0);
+        let tb = l.title_bar_bounds.unwrap();
+        assert_eq!(tb.height, 1.0);
+        assert_eq!(l.main_content_bounds.y, 1.0);
+    }
+
+    /// A pixel backend is unaffected by the cell-grid floor: the same
+    /// 1.5-line-height default still resolves to the exact multiple.
+    #[test]
+    fn title_bar_default_height_is_unchanged_on_a_pixel_backend() {
+        let mut s = shell();
+        s.has_title_bar = true;
         let h = s
             .shell_layout(area(), 20.0)
             .title_bar_bounds
@@ -4020,8 +4072,9 @@ mod tests {
             .title_bar_bounds
             .expect("row now reserved");
         // Falls back to the default height (1.5 line-heights) since
-        // `with_title_bar` was never called: (1.5 * lh=1.0).round() == 2.0.
-        assert_eq!(tb.height, 2.0);
+        // `with_title_bar` was never called. On a cell grid the height
+        // floors to whole rows: (1.5 * lh=1.0).floor() == 1.0.
+        assert_eq!(tb.height, 1.0);
 
         s.set_title_bar_visible(false);
         assert!(!s.title_bar_visible());
@@ -4046,12 +4099,12 @@ mod tests {
         assert_eq!(l.main_content_bounds.y, area().y);
 
         // Toggle back on: restores the height configured via
-        // `with_title_bar` (2.0, from 1.5 lh) — hiding does not forget it
-        // and fall back to some other default.
+        // `with_title_bar` (1.0 row, floored from 1.5 lh) — hiding does
+        // not forget it and fall back to some other default.
         s.set_title_bar_visible(true);
         let l = s.shell_layout(area(), 1.0);
         let tb = l.title_bar_bounds.unwrap();
-        assert_eq!(tb.height, 2.0);
+        assert_eq!(tb.height, 1.0);
         assert_eq!(l.activity_bar_bounds.y, tb.y + tb.height);
     }
 

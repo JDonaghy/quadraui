@@ -379,10 +379,7 @@ fn a_search_address_finds_the_next_matching_row() {
 #[test]
 fn narrowed_builtins_hand_the_verb_to_the_host_with_its_range() {
     let mut s = sheet();
-    let mut state = ExState {
-        builtins: BuiltinSet::ALL.without(BuiltinSet::DELETE),
-        ..ExState::new()
-    };
+    let mut state = ExState::new().with_builtins(BuiltinSet::ALL.without(BuiltinSet::DELETE));
     let effects = execute_domain_line("2,3d", &mut s, &mut state);
     assert_eq!(s.rows.len(), 4, "d must not have run");
     assert_eq!(
@@ -400,6 +397,33 @@ fn text_buffer_verbs_are_host_commands_over_a_domain() {
     assert_eq!(
         effects,
         vec![Effect::HostCommand("m".to_string(), vec!["3".to_string()])]
+    );
+    assert_eq!(s.host_range, Some(Some((cell(0, 0), cell(0, 0)))));
+}
+
+#[test]
+fn mark_has_no_domain_neutral_meaning_and_surfaces_to_the_host() {
+    let mut s = sheet();
+    let mut state = ExState::new();
+    let effects = execute_domain_line("1mark x", &mut s, &mut state);
+    assert_eq!(
+        effects,
+        vec![Effect::HostCommand(
+            "mark".to_string(),
+            vec!["x".to_string()]
+        )]
+    );
+    assert_eq!(s.host_range, Some(Some((cell(0, 0), cell(0, 0)))));
+}
+
+#[test]
+fn k_mark_surfaces_to_the_host_the_same_shape_as_mark_does() {
+    let mut s = sheet();
+    let mut state = ExState::new();
+    let effects = execute_domain_line("1kx", &mut s, &mut state);
+    assert_eq!(
+        effects,
+        vec![Effect::HostCommand("k".to_string(), vec!["x".to_string()])]
     );
     assert_eq!(s.host_range, Some(Some((cell(0, 0), cell(0, 0)))));
 }

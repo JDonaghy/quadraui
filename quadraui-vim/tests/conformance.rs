@@ -143,7 +143,7 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `abbrev`: every vendored fixture defines its abbreviation with
     // `:iabbrev`/`:cabbrev` typed as real keystrokes, which needs
     // command-line mode — the same no-ex-command-grammar gap as every
-    // `ex`-area fixture below. `HostContext::abbrev_lookup` itself (a
+    // `ex`-area fixture below. `HostHooks::abbrev_lookup` itself (a
     // host-supplied word → expansion table) is implemented and unit-tested
     // directly in `src/insert.rs`; this corpus just can't reach it.
     // ---------------------------------------------------------------
@@ -525,30 +525,21 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // own specific reason below.
     // ---------------------------------------------------------------
 
-    // `&`/`g&` repeat the last `:s`, and `:`/`:s` themselves need an ex
-    // layer this crate doesn't have — same gap as every `ex`-area fixture
-    // above.
+    // `&`/`g&` hand `s` / `%s//~/&` to the host as `Effect::ExCommand`,
+    // and the host's ex layer runs the substitution
+    // (`quadraui-editor`'s `keymap::repeat_substitute_tests` drives these
+    // two fixtures through one); this reference host has no ex layer, so
+    // neither the first `:s` nor the repeat edits the buffer.
     ("misc", "misc:& after &&"),
     ("misc", "misc:g& after range"),
+    // `:`/`:s` themselves need an ex layer this reference host doesn't
+    // have — same gap as every `ex`-area fixture above.
     ("misc", "misc:: with count"),
     ("misc", "misc:3:s"),
     ("misc", "misc:count then : then range"),
     ("misc", "misc:. after :normal"),
     ("misc", "misc:. after :g normal"),
     ("misc", "misc:dot after @: "),
-    // `gq`/`gw` (format) have no real formatter — `VimEngine` forwards
-    // them as `Effect::HostCommand` rather than reflowing the buffer
-    // itself, same permanent deviation as the `op:gqq`/`op:gwip`/…
-    // fixtures already listed under `op` elsewhere in this file.
-    ("misc", "misc:gqgq"),
-    ("misc", "misc:gwgw"),
-    // `r`/`gR` replacing with a literal `<Tab>` keystroke insert the
-    // character itself rather than expanding/consuming the tab's full
-    // screen width to the next `'tabstop'`/`'softtabstop'` stop the way
-    // Insert mode's own `<Tab>` does — a gap in `r`/`gR`'s own key
-    // handling, not reused from Insert mode's tab-expansion.
-    ("misc", "misc:r Tab"),
-    ("misc", "misc:gR spans a tab's full width"),
     // Replace mode's `<BS>` keeps deleting past the point the Replace
     // session began, instead of stopping once every typed character has
     // been restored to its pre-session original (`:h i_Backspace` applies
@@ -600,28 +591,17 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("word", "word:[# backward to matching #if/#else"),
     // `>>`, `:`-commands and `'virtualedit'` — not this issue's `d`/`y`.
     ("word", "word:virtualedit=all lets l pass $"),
-    // `<BS>`/`<Tab>` rounding to a `'shiftwidth'`/`'softtabstop'` stop
-    // within the indent (`'smarttab'`) — this crate's `<BS>`/`<Tab>`
-    // always move/insert one character at a time.
-    ("ins", "ins:BS over indent (nvim smarttab)"),
-    ("ins", "ins:BS mid indent"),
+    // A `:`-command embedded in `keys` (`:set ts=8 sts=2<CR>`, `:set
+    // noet<CR>`, `:s/a/b/<CR>`) — this crate has no command-line mode
+    // yet, so the `:set` that would turn on `'softtabstop'` for these two
+    // never runs and `<Tab>`/`<BS>` round to `'tabstop'`/one character
+    // instead, same gap as every other `:`-command fixture below.
     ("ins", "ins:Tab uses softtabstop not tabstop"),
     ("ins", "ins:BS over softtabstop removes a whole soft-tab"),
-    // Backspacing over a line's pre-existing leading whitespace (not an
-    // autoindent this session itself inserted) joins with the previous
-    // line one character early, rather than deleting that whitespace as
-    // one `'backspace'`-"indent" unit first.
-    ("ins", "ins:BS join with autoindent"),
-    // A `:`-command embedded in `keys` (`:set ts=8<CR>`, `:set noet<CR>`,
-    // `:s/a/b/<CR>`) — this crate has no command-line mode yet.
     ("ins", "ins:Tab at start (nosmarttab)"),
     ("ins", "ins:Tab mid line ts8"),
     ("ins", "ins:C-t noet"),
     ("ins", "ins:C-o :s"),
-    // `Ctrl-E`/`Ctrl-Y` (copy the character below/above the cursor) aren't
-    // part of this issue's Insert-key list and aren't implemented.
-    ("ins", "ins:C-e"),
-    ("ins", "ins:C-y"),
     // Completion (`Ctrl-N`/`Ctrl-P`/`Ctrl-X{sub}`) is forwarded to the host
     // as `Effect::HostCommand` and never touches the buffer itself — these
     // fixtures expect Neovim's own completion engine to have inserted text.
@@ -654,10 +634,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // object itself.
     // ---------------------------------------------------------------
 
-    // `]p`/`[p` (indent-adjusted put) — a different feature from plain
-    // `p`/`P`.
-    ("op", "op:]p"),
-    ("op", "op:[p"),
     // These fixtures drive `:set <option>=<value><CR>` to change
     // 'tabstop'/'expandtab'/'shiftwidth'/'shiftround' at runtime before
     // shifting; `:`-commands are swallowed verbatim (not parsed) until
@@ -675,14 +651,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("op", "op:=G braces"),
     ("op", "op:=ip flat"),
     ("op", "op:== single"),
-    // `gq`/`gw` (format) — not `d`/`y`/`p`.
-    ("op", "op:gqq tw20"),
-    ("op", "op:gqip tw20"),
-    ("op", "op:gqj joins short"),
-    ("op", "op:gwip cursor"),
-    ("op", "op:gqq cursor"),
-    ("op", "op:gqq indented"),
-    ("op", "op:Vgq"),
     // `!` (filter through an external command) — needs a host process, not
     // part of this crate's buffer-only seam.
     ("op", "op:!Gsort"),
@@ -807,22 +775,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `ins:C-o :s`-style fixture above).
     ("scroll", "scroll:so=5 30G H"),
     ("scroll", "scroll:so=5 C-e"),
-    // `zl`/`zh`/`zL`/`zH`/`ze`/`zs` — Vim's *horizontal* scroll, a
-    // different axis (`'sidescroll'`/screen columns) from the vertical
-    // `zt`/`zz`/`zb` this issue lists; `crate::scroll` has no column-
-    // viewport concept at all yet.
-    (
-        "scroll",
-        "scroll:zl scrolls view right and pulls the cursor into it",
-    ),
-    (
-        "scroll",
-        "scroll:zh scrolls view left and pulls the cursor into it",
-    ),
-    ("scroll", "scroll:zL scrolls a half screenwidth right"),
-    ("scroll", "scroll:zH scrolls a half screenwidth left"),
-    ("scroll", "scroll:ze scrolls so cursor is at the right edge"),
-    ("scroll", "scroll:zs scrolls so cursor is at the left edge"),
     // ---------------------------------------------------------------
     // `undo`: `u`/`Ctrl-R`/`U` with counts (this issue's own area). Every
     // failure here either depends on a feature this crate doesn't have at
@@ -830,20 +782,15 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // what `` `[ ``/`` `] `` plus a host's own undo storage can restore.
     // ---------------------------------------------------------------
 
-    // `U` is this crate's simplified stand-in for Vim's real per-line
-    // undo/redo-toggle (`:h U`), which needs its own line-snapshot
-    // storage this issue doesn't add — same simplification vimcode's own
-    // Neovim-conformance harness settled on, and its
-    // `tests/nvim_conformance.rs` records the `[""]`/`["def"]` these two
-    // fixtures expect as an exporter artifact of `nvim_buf_set_lines`'s
-    // undofile interaction: typing `xxxU` on `"abcdef"` through a real,
+    // `undo:U` expects `[""]` for `xxxU` on `"abcdef"`, an exporter
+    // artifact of `nvim_buf_set_lines`'s undofile interaction recorded by
+    // vimcode's own Neovim-conformance harness (`tests/nvim_conformance.rs`)
+    // rather than real Vim behavior: typing `xxxU` through a real,
     // interactive `nvim --headless` gives back `"abcdef"`, matching
-    // `:h U`'s documented behavior, not what got recorded here.
+    // `:h U`'s documented per-line restore, which is what this crate's own
+    // `U` now does too — this fixture's own expectation is simply wrong,
+    // not a gap on this crate's side.
     ("undo", "undo:U"),
-    ("undo", "undo:UU"),
-    // `Ctrl-G u` (start a new undo-able change without leaving Insert
-    // mode) isn't a key this crate's Insert-mode grammar binds.
-    ("undo", "undo:C-g u splits"),
     // `:%s` actually substituting — this crate forwards `:`-command text
     // verbatim as `Effect::HostCommand` rather than running an ex layer
     // (`:h :s`), so nothing happens for `u` to undo.
@@ -867,9 +814,6 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // `=` has no real indenter (`:h v_ib`'s formatter), same permanent
     // deviation as `op:=ip flat` above.
     ("vis", "vis:Vj="),
-    // `gq` (format) — not `d`/`y`/`c`/a text object, same gap as
-    // `op:gqq tw20`/… above.
-    ("vis", "vis:vjgq"),
     // ---------------------------------------------------------------
     // `dot`: `.` for every operator/motion/text-object/Insert command,
     // with counts (this issue's own area). Every failure here falls into
@@ -877,12 +821,15 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // new one.
     // ---------------------------------------------------------------
 
-    // `:s`/`&`/`g&`/`@:` — this crate has no ex-command grammar (`:s`
-    // never actually substitutes, so there's nothing for `&`/`g&` to
-    // repeat and nothing for `@:` to re-run), same gap as every
-    // `ins:C-o :s`-style fixture above.
+    // `&`/`g&` hand `s` / `%s//~/&` to the host as `Effect::ExCommand`,
+    // and the host's ex layer runs the substitution
+    // (`quadraui-editor`'s `keymap::repeat_substitute_tests` drives these
+    // two fixtures through one); this reference host has no ex layer, so
+    // the leading `:s` never substitutes and neither does the repeat.
     ("dot", "dot:& repeat sub"),
     ("dot", "dot:g&"),
+    // `@:` re-runs the last `:` line, which this reference host has no ex
+    // layer to run — same gap as every `ins:C-o :s`-style fixture above.
     ("dot", "dot:@:"),
     // `:h redo-register`: repeating a numbered-register paste (`"1p . .`)
     // advances to the next register (1, then 2, then 3, …) each time `.`
@@ -993,10 +940,7 @@ fn parse_keys(keys: &str) -> Option<Vec<(Key, Modifiers)>> {
 }
 
 fn ctrl_mods() -> Modifiers {
-    Modifiers {
-        ctrl: true,
-        ..Modifiers::default()
-    }
+    Modifiers::CTRL
 }
 
 fn parse_named_key(name: &str) -> Option<(Key, Modifiers)> {
@@ -1110,7 +1054,6 @@ mod key_notation_tests {
 // name mappings this crate doesn't implement and are left unmapped).
 // ---------------------------------------------------------------------
 
-#[allow(deprecated)] // `vim.o.autoindent=` toggles `HostContext::autoindent` directly; see its own `#[deprecated]` note.
 fn host_context_from_setup(setup: &str) -> HostContext {
     let mut ctx = HostContext::default();
     for line in setup.lines() {
@@ -1129,9 +1072,7 @@ fn host_context_from_setup(setup: &str) -> HostContext {
             "whichwrap" => ctx.whichwrap = value,
             "startofline" => ctx.startofline = parse_lua_bool(&value),
             "joinspaces" => ctx.joinspaces = parse_lua_bool(&value),
-            "autoindent" => {
-                ctx.autoindent = parse_lua_bool(&value).then_some(quadraui_vim::default_autoindent);
-            }
+            "autoindent" => ctx.autoindent = parse_lua_bool(&value),
             "nrformats" => {
                 ctx.nrformats = value
                     .split(',')
@@ -1142,9 +1083,12 @@ fn host_context_from_setup(setup: &str) -> HostContext {
             "ignorecase" => ctx.ignorecase = parse_lua_bool(&value),
             "smartcase" => ctx.smartcase = parse_lua_bool(&value),
             "wrapscan" => ctx.wrapscan = parse_lua_bool(&value),
+            "smarttab" => ctx.smarttab = parse_lua_bool(&value),
+            "softtabstop" => assign_usize(&mut ctx.softtabstop, &value),
+            "wrap" => ctx.wrap = parse_lua_bool(&value),
             // Not read by this crate's current grammar (cindent,
             // backspace, completeopt, fold*, hidden, magic, showmatch,
-            // smartindent, smarttab, softtabstop, wrap, …).
+            // smartindent, …).
             _ => {}
         }
     }
@@ -1351,6 +1295,28 @@ fn apply_undo_redo_effects(
     }
 }
 
+/// The reference host's one `:set` option: `:set tw=N`/`:set textwidth=N`
+/// (`Effect::ExCommand`) updates [`HostContext::textwidth`], the option
+/// `gq`/`gw` read. Every other `:set` is left unapplied, so the
+/// deviations listed for those options above stay honest.
+fn apply_set_textwidth(ctx: &mut HostContext, effects: &[Effect]) {
+    for effect in effects {
+        let Effect::ExCommand(cmd) = effect else {
+            continue;
+        };
+        let Some(args) = cmd.trim().strip_prefix("set ") else {
+            continue;
+        };
+        for arg in args.split_whitespace() {
+            if let Some((name, value)) = arg.split_once('=') {
+                if matches!(name, "tw" | "textwidth") {
+                    assign_usize(&mut ctx.textwidth, value);
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // Running one fixture.
 // ---------------------------------------------------------------------
@@ -1401,7 +1367,7 @@ fn mode_name(mode: Mode) -> &'static str {
 /// unsupported key, or an `expect.mode` this crate's `Mode` can't name).
 fn run_fixture(fixture: &Fixture) -> Result<(), String> {
     let keys = parse_keys(&fixture.keys).ok_or("unsupported key notation in `keys`")?;
-    let ctx = host_context_from_setup(&fixture.setup);
+    let mut ctx = host_context_from_setup(&fixture.setup);
     let mut buf = VecBuffer::from_text(&fixture.lines.join("\n"));
     let selections = build_selections(&fixture.selections);
     let mode = initial_mode(&selections);
@@ -1410,6 +1376,7 @@ fn run_fixture(fixture: &Fixture) -> Result<(), String> {
     for (key, mods) in keys {
         let remaining =
             drive_key_through_history(&mut engine, &mut buf, &ctx, &mut history, key, mods);
+        apply_set_textwidth(&mut ctx, &remaining);
         apply_undo_redo_effects(&mut engine, &mut buf, &mut history, remaining);
     }
 
@@ -1842,6 +1809,208 @@ mod drift {
             let _ = writeln!(report, "{p}");
         }
         assert!(problems.is_empty(), "{report}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// README drift: `tools/gen_vim_feature_table.py` writes a per-area
+// "Pass rate" table (`pass = total cases - KNOWN_DEVIATIONS`) into every
+// editor-layer crate's README, between a pair of sentinel HTML comments.
+// This mirrors `quadraui/tests/readme_truth.rs`'s own approach (derive
+// ground truth from the crate itself, fail if a doc stops agreeing with
+// it) rather than re-running the python script from a Rust test.
+// ---------------------------------------------------------------------
+
+mod readme_drift {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::{CorpusFile, AREAS, KNOWN_DEVIATIONS};
+
+    const BEGIN_MARKER: &str = "<!-- BEGIN GENERATED: tools/gen_vim_feature_table.py -->";
+    const END_MARKER: &str = "<!-- END GENERATED: tools/gen_vim_feature_table.py -->";
+
+    /// Every README `tools/gen_vim_feature_table.py` writes the generated
+    /// table into, relative to the repo root (this crate's
+    /// `CARGO_MANIFEST_DIR`'s own parent).
+    const TARGET_READMES: &[&str] = &[
+        "quadraui-vim/README.md",
+        "quadraui-text/README.md",
+        "quadraui-edit/README.md",
+        "quadraui-editor/README.md",
+        "quadraui-syntax/README.md",
+    ];
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("quadraui-vim crate dir always has a parent (the repo root)")
+            .to_path_buf()
+    }
+
+    /// `{area: total case count}`, parsed the same way [`vim_corpus_conformance`]
+    /// parses `AREAS` — the vendored TOML is the ground truth for "how many
+    /// cases exist", not a count anything should hand-maintain.
+    fn area_totals() -> BTreeMap<&'static str, usize> {
+        AREAS
+            .iter()
+            .map(|&(area, toml_src)| {
+                let cases = toml::from_str::<CorpusFile>(toml_src)
+                    .expect("vendored corpus file must parse")
+                    .cases;
+                (area, cases.len())
+            })
+            .collect()
+    }
+
+    /// `{area: known-deviation count}` from [`KNOWN_DEVIATIONS`]. An area
+    /// with zero entries (`num`, `vb` today) is simply absent.
+    fn known_deviation_counts() -> BTreeMap<&'static str, usize> {
+        let mut counts = BTreeMap::new();
+        for &(area, _label) in KNOWN_DEVIATIONS {
+            *counts.entry(area).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// `pass = total - known_deviations` per area — the exact number
+    /// `vim_corpus_conformance`'s own per-area summary line prints, as
+    /// long as that test is green (no `Regression`/`StaleDeviation`).
+    fn expected_pass_rates() -> BTreeMap<&'static str, (usize, usize)> {
+        let totals = area_totals();
+        let deviations = known_deviation_counts();
+        totals
+            .into_iter()
+            .map(|(area, total)| {
+                let dev = deviations.get(area).copied().unwrap_or(0);
+                (area, (total.saturating_sub(dev), total))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_editor_crate_readme_has_the_generated_table_markers() {
+        for rel in TARGET_READMES {
+            let path = repo_root().join(rel);
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            assert!(
+                text.contains(BEGIN_MARKER) && text.contains(END_MARKER),
+                "{rel} is missing the generated-table markers ({BEGIN_MARKER:?} / \
+                 {END_MARKER:?}) that `tools/gen_vim_feature_table.py` writes \
+                 between — add them once by hand (see the other editor-layer \
+                 crates' READMEs for the shape), then run \
+                 `tools/gen_vim_feature_table.py` to fill the table in."
+            );
+        }
+    }
+
+    /// Pulls `{AREA_UPPER: pass-rate cell}` out of a generated table block,
+    /// one entry per `| **AREA_UPPER...** | N/M | ... | ... |` row, so a
+    /// caller can compare a specific area's own number instead of asking
+    /// "does this number appear anywhere in the block" — which an unrelated
+    /// area's identical or substring-matching rate would also satisfy.
+    ///
+    /// Returns `Err` naming any label that appears more than once, since a
+    /// duplicate row means later lookups would silently see only the last
+    /// one.
+    fn parse_table_rows(block: &str) -> Result<BTreeMap<String, String>, String> {
+        let mut rows = BTreeMap::new();
+        for line in block.lines() {
+            let line = line.trim();
+            let Some(after_bold) = line.strip_prefix("| **") else {
+                continue;
+            };
+            // The label is the run of uppercase ASCII letters/underscores
+            // right after the opening `**` — e.g. `INS` out of
+            // `INS (Insert/Replace mode — …)**`, or `VB` out of `VB**`.
+            let label_len = after_bold
+                .find(|c: char| !(c.is_ascii_uppercase() || c == '_'))
+                .unwrap_or(after_bold.len());
+            let label = &after_bold[..label_len];
+            if label.is_empty() {
+                continue;
+            }
+            let Some(rate) = line.split('|').nth(2) else {
+                continue;
+            };
+            if rows
+                .insert(label.to_string(), rate.trim().to_string())
+                .is_some()
+            {
+                return Err(format!(
+                    "label '{label}' appears more than once in the generated table"
+                ));
+            }
+        }
+        Ok(rows)
+    }
+
+    #[test]
+    fn every_editor_crate_readmes_pass_rates_match_the_corpus() {
+        let expected = expected_pass_rates();
+        let mut problems = Vec::new();
+
+        for rel in TARGET_READMES {
+            let path = repo_root().join(rel);
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let Some(start) = text.find(BEGIN_MARKER) else {
+                // Covered by `every_editor_crate_readme_has_the_generated_table_markers`.
+                continue;
+            };
+            let Some(end) = text.find(END_MARKER) else {
+                continue;
+            };
+            let block = &text[start..end];
+
+            let rows = match parse_table_rows(block) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    problems.push(format!("{rel}: {e}"));
+                    continue;
+                }
+            };
+
+            for (&area, &(pass, total)) in &expected {
+                let label = area.to_uppercase();
+                let expected_rate = format!("{pass}/{total}");
+                match rows.get(&label) {
+                    None => problems.push(format!(
+                        "{rel}: generated table has no row for area '{area}' \
+                         (expected a `| **{label}` row) — rerun \
+                         `tools/gen_vim_feature_table.py` to regenerate every \
+                         editor-layer crate's README."
+                    )),
+                    Some(actual_rate) if actual_rate != &expected_rate => {
+                        problems.push(format!(
+                            "{rel}: area '{area}'s row shows \"{actual_rate}\" but should \
+                             be \"{expected_rate}\" ({pass} passing of {total} total cases, \
+                             from tests/corpus/{area}.toml and KNOWN_DEVIATIONS in this \
+                             file) — rerun `tools/gen_vim_feature_table.py` to regenerate \
+                             every editor-layer crate's README."
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            // Every row in the table belongs to a known area — catches a
+            // stray or misspelled label that `expected`'s lookup above
+            // would otherwise never notice.
+            for label in rows.keys() {
+                if !expected.keys().any(|area| area.to_uppercase() == *label) {
+                    problems.push(format!(
+                        "{rel}: generated table has a row for unknown area '{label}' \
+                         (not one of {:?})",
+                        expected.keys().collect::<Vec<_>>()
+                    ));
+                }
+            }
+        }
+
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 }
 

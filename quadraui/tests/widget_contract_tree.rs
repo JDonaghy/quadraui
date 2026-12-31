@@ -16,8 +16,9 @@
 //! same app on a pixel surface, where the scrollbar overlays the rows.
 
 use quadraui::{
-    AppLogic, Backend, DrawsPrimitives, FrameTree, Reaction, Rect, SelectionMode, StyledText,
-    TreeEvent, TreePath, TreeRow, TreeRowEditState, TreeStyle, TreeView, UiEvent, WidgetId,
+    AppLogic, Backend, DrawsPrimitives, FrameTree, Icon, Reaction, Rect, RowAction, RowActionTree,
+    RowActionVisibility, SelectionMode, StyledText, TreeEvent, TreePath, TreeRow, TreeRowActions,
+    TreeRowEditState, TreeStyle, TreeView, UiEvent, WidgetId,
 };
 
 /// One node of the app's own tree model.
@@ -50,6 +51,10 @@ struct TreeApp {
     editing: Option<(TreePath, TreeRowEditState)>,
     events: Vec<TreeEvent>,
     renamed: Vec<(TreePath, String)>,
+    /// When set, the tree paints as a `RowActionTree` whose every row
+    /// carries one `"pin"` action with this visibility — `None` paints a
+    /// bare `TreeView`.
+    row_action: Option<RowActionVisibility>,
 }
 
 impl TreeApp {
@@ -71,6 +76,7 @@ impl TreeApp {
             editing: None,
             events: Vec::new(),
             renamed: Vec::new(),
+            row_action: None,
         }
     }
 
@@ -153,6 +159,26 @@ impl TreeApp {
         }
     }
 
+    /// `tree()` with one `"pin"` action per row, when `row_action` is set.
+    fn action_tree(&self) -> Option<RowActionTree> {
+        let visibility = self.row_action?;
+        let tree = self.tree();
+        let row_actions = tree
+            .rows
+            .iter()
+            .map(|row| TreeRowActions {
+                path: row.path.clone(),
+                actions: vec![RowAction {
+                    id: "pin".to_string(),
+                    icon: Icon::new("P", "PIN"),
+                    tooltip: None,
+                    visibility,
+                }],
+            })
+            .collect();
+        Some(RowActionTree { tree, row_actions })
+    }
+
     fn label_of(&self, path: &TreePath) -> Option<String> {
         self.flatten()
             .into_iter()
@@ -177,12 +203,18 @@ impl AppLogic for TreeApp {
     type AreaId = ();
 
     fn render(&self, backend: &mut dyn Backend, _area: ()) {
-        backend.draw_dyn(self.rect, &self.tree(), &());
+        match self.action_tree() {
+            Some(acting) => backend.draw_dyn(self.rect, &acting, &()),
+            None => backend.draw_dyn(self.rect, &self.tree(), &()),
+        };
     }
 
     fn frame_tree(&self, _area: ()) -> FrameTree {
         let mut tree = FrameTree::new();
-        tree.push(self.id, self.rect, Box::new(self.tree()));
+        match self.action_tree() {
+            Some(acting) => tree.push(self.id, self.rect, Box::new(acting)),
+            None => tree.push(self.id, self.rect, Box::new(self.tree())),
+        };
         tree
     }
 
@@ -573,6 +605,245 @@ mod tui {
             }
             other => panic!("expected SelectionSet, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_on_hover_action_is_hidden_on_a_plain_row() {
+        let mut driver = driver();
+        driver.app_mut().row_action = Some(quadraui::RowActionVisibility::OnHover);
+        driver.render();
+        assert!(
+            !driver.screen_contains("PIN"),
+            "no row is hovered or selected, so its action stays hidden"
+        );
+    }
+
+    #[test]
+    fn hovering_a_row_shows_its_on_hover_action() {
+        let mut driver = driver();
+        driver.app_mut().row_action = Some(quadraui::RowActionVisibility::OnHover);
+        driver.render();
+        let (_, beta_y) = driver.find("beta").expect("beta visible");
+
+        driver.mouse_move(5.0, beta_y);
+        assert!(
+            driver.screen_contains("PIN"),
+            "the hovered row's action now paints"
+        );
+        let (_, pin_y) = driver.find("PIN").expect("PIN visible once hovered");
+        assert_eq!(pin_y, beta_y, "the action paints on the hovered row");
+
+        driver.mouse_move(5.0, 7.0); // past the last row, in the empty area below it
+        assert!(
+            !driver.screen_contains("PIN"),
+            "moving off every row hides its action again"
+        );
+    }
+
+    #[test]
+    fn selecting_a_row_shows_its_on_hover_action_even_once_unhovered() {
+        let mut driver = driver();
+        driver.app_mut().row_action = Some(quadraui::RowActionVisibility::OnHover);
+        click_label(&mut driver, "beta");
+        assert!(
+            driver.screen_contains("PIN"),
+            "selecting the row also hovers it"
+        );
+
+        driver.mouse_move(5.0, 0.0); // away from every row
+        assert!(
+            driver.screen_contains("PIN"),
+            "the selected row keeps its action visible with the pointer elsewhere"
+        );
+    }
+
+    #[test]
+    fn an_always_action_shows_with_no_hover_or_selection() {
+        let mut driver = driver();
+        driver.app_mut().row_action = Some(quadraui::RowActionVisibility::Always);
+        driver.render();
+        assert!(
+            driver.screen_contains("PIN"),
+            "Always ignores hover/selection entirely"
+        );
+    }
+
+    /// A windowed tree lays out its band, not its loaded rows, so an
+    /// action keyed by path must land on that path's painted row.
+    #[test]
+    fn a_windowed_trees_action_reports_the_path_of_the_row_it_paints_on() {
+        struct Windowed {
+            events: Vec<TreeEvent>,
+        }
+        impl Windowed {
+            fn widget(&self) -> RowActionTree {
+                let rows = (10u16..20)
+                    .map(|i| TreeRow {
+                        path: vec![i],
+                        indent: 0,
+                        icon: None,
+                        text: StyledText::plain(format!("item{i}")),
+                        badge: None,
+                        is_expanded: None,
+                        decoration: Default::default(),
+                        edit: None,
+                    })
+                    .collect();
+                let tree = TreeView {
+                    id: WidgetId::new("tree:windowed"),
+                    rows,
+                    selection_mode: SelectionMode::Single,
+                    selected_path: None,
+                    scroll_offset: 12,
+                    items_window: Some(quadraui::ItemsWindow::new(10, 100)),
+                    scroll_px: None,
+                    style: TreeStyle::default(),
+                    has_focus: true,
+                };
+                RowActionTree::new(tree).with_row_actions(
+                    vec![14],
+                    vec![RowAction {
+                        id: "pin".to_string(),
+                        icon: Icon::new("P", "PIN"),
+                        tooltip: None,
+                        visibility: RowActionVisibility::Always,
+                    }],
+                )
+            }
+        }
+        impl AppLogic for Windowed {
+            type AreaId = ();
+            fn render(&self, backend: &mut dyn Backend, _area: ()) {
+                backend.draw_dyn(RECT, &self.widget(), &());
+            }
+            fn frame_tree(&self, _area: ()) -> FrameTree {
+                let mut tree = FrameTree::new();
+                tree.push(
+                    WidgetId::new("tree:windowed"),
+                    RECT,
+                    Box::new(self.widget()),
+                );
+                tree
+            }
+            fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+                if let UiEvent::Tree(_, ev) = event {
+                    self.events.push(ev);
+                }
+                Reaction::Redraw
+            }
+        }
+
+        let mut driver = TuiDriver::new(Windowed { events: Vec::new() }, 40, 10);
+        let (_, item_y) = driver.find("item14").expect("item14 in the viewport");
+        let (x, y) = driver.find("PIN").expect("item14's action paints");
+        assert_eq!(y, item_y, "the action paints on its own path's row");
+        driver.click(x, y);
+        assert_eq!(
+            driver.app().events.last(),
+            Some(&TreeEvent::RowAction {
+                path: vec![14],
+                action_id: "pin".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn double_clicking_an_action_is_not_a_row_double_click() {
+        let mut driver = driver();
+        driver.app_mut().row_action = Some(quadraui::RowActionVisibility::Always);
+        driver.render();
+        let (x, y) = driver.find("PIN").expect("PIN painted on every row");
+        driver.double_click(x, y);
+
+        assert!(
+            !driver
+                .app()
+                .events
+                .iter()
+                .any(|e| matches!(e, TreeEvent::RowDoubleClicked { .. })),
+            "a double-click on the action never opens the row: {:?}",
+            driver.app().events
+        );
+    }
+
+    #[test]
+    fn clicking_the_label_of_a_row_with_actions_still_selects_it() {
+        let mut driver = driver();
+        driver.app_mut().row_action = Some(quadraui::RowActionVisibility::Always);
+        click_label(&mut driver, "beta");
+
+        assert_eq!(driver.app().selected_label().as_deref(), Some("beta"));
+        assert!(
+            !driver
+                .app()
+                .events
+                .iter()
+                .any(|e| matches!(e, TreeEvent::RowAction { .. })),
+            "a click on the label is a row click, not an action"
+        );
+    }
+
+    #[test]
+    fn clicking_an_action_fires_row_action_and_leaves_the_row_untouched() {
+        let mut driver = driver();
+        driver.app_mut().row_action = Some(quadraui::RowActionVisibility::Always);
+        driver.render();
+        let (x, y) = driver.find("PIN").expect("PIN painted on every row");
+        driver.click(x, y);
+
+        assert_eq!(
+            driver.app().events.last(),
+            Some(&TreeEvent::RowAction {
+                path: vec![0],
+                action_id: "pin".to_string(),
+            })
+        );
+        assert_eq!(
+            driver.app().selected,
+            None,
+            "a click on the action does not select the row"
+        );
+        assert!(
+            !driver.app().events.iter().any(|e| matches!(
+                e,
+                TreeEvent::RowClicked { .. } | TreeEvent::RowToggleExpand { .. }
+            )),
+            "the action click reports only RowAction, not a row click or toggle"
+        );
+    }
+
+    #[test]
+    fn row_text_truncates_before_the_action_column() {
+        const LONG: [&str; 1] = ["this label is far too long for the narrow viewport"];
+        let narrow = Rect::new(0.0, 0.0, 16.0, 4.0);
+
+        let plain = TuiDriver::new(TreeApp::with_leaves(narrow, &LONG), 40, 10);
+        let (plain_row, _) = plain
+            .find("this")
+            .map(|(_, y)| (plain.styled_row(y as u16), y))
+            .expect("label visible");
+        let plain_text: String = plain_row.iter().map(|(c, _)| *c).collect();
+
+        let mut acting = TreeApp::with_leaves(narrow, &LONG);
+        acting.row_action = Some(quadraui::RowActionVisibility::Always);
+        let driver = TuiDriver::new(acting, 40, 10);
+        let (_, y) = driver.find("this").expect("label visible");
+        let acting_row: String = driver
+            .styled_row(y as u16)
+            .iter()
+            .map(|(c, _)| *c)
+            .collect();
+
+        let acting_without_action = acting_row.replace("PIN", " ");
+        assert!(
+            plain_text.trim_end().chars().count()
+                > acting_without_action.trim_end().chars().count(),
+            "the label truncates earlier once the action reserves its own columns: {plain_text:?} vs {acting_row:?}"
+        );
+        assert!(
+            acting_row.contains("PIN"),
+            "the action still paints at the row's right edge: {acting_row:?}"
+        );
     }
 }
 

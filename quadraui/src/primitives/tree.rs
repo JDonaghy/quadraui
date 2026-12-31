@@ -159,6 +159,76 @@ pub struct TreeRow {
     pub edit: Option<TreeRowEditState>,
 }
 
+/// One clickable action at a tree row's right edge (e.g. a sidebar's
+/// pin/unpin button), reported as [`TreeEvent::RowAction`] instead of
+/// activating, selecting, or expanding/collapsing the row.
+///
+/// A [`RowActionTree`](crate::compose::RowActionTree) attaches these to its tree's rows
+/// by path ([`TreeRowActions`]). Their columns are always reserved at the
+/// row's right edge, immediately left of [`TreeRow::badge`] — see
+/// [`RowActionVisibility`] for when the icon itself paints there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RowAction {
+    /// Stable identifier reported back in [`TreeEvent::RowAction`] —
+    /// an app distinguishes "pin" from "unpin" (or several actions on
+    /// the same row) by this, not by position.
+    pub id: String,
+    /// Painted through the same glyph/fallback resolution every other
+    /// `Icon` field uses — [`Icon::fallback`] is what a TUI cell grid
+    /// paints.
+    pub icon: Icon,
+    /// Shown as a hover tooltip on backends that paint one (TUI has
+    /// none to show it in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    #[serde(default)]
+    pub visibility: RowActionVisibility,
+}
+
+/// When a [`RowAction`]'s icon actually paints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum RowActionVisibility {
+    /// Painted only while the row is hovered (mouse) or selected
+    /// (keyboard) — e.g. Beekeeper Studio's pin button.
+    #[default]
+    OnHover,
+    /// Painted on every row regardless of hover/selection — e.g.
+    /// Beekeeper Studio's unpin button on its Pinned list.
+    Always,
+}
+
+/// The [`RowAction`]s of the tree row whose [`TreeRow::path`] is `path`,
+/// as a [`RowActionTree`](crate::compose::RowActionTree) carries them alongside its
+/// [`TreeView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TreeRowActions {
+    /// The row these actions sit on.
+    pub path: TreePath,
+    /// Its buttons, left to right.
+    pub actions: Vec<RowAction>,
+}
+
+/// The actions `entries` attach to the row at `path` — empty when none
+/// does.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub(crate) fn row_actions_for<'a>(
+    entries: &'a [TreeRowActions],
+    path: &TreePath,
+) -> &'a [RowAction] {
+    entries
+        .iter()
+        .find(|entry| &entry.path == path)
+        .map_or(&[], |entry| entry.actions.as_slice())
+}
+
 /// Inline editing state for a tree row. When present on a `TreeRow`,
 /// backends render a text input in place of the normal row label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2379,13 +2449,7 @@ impl TreeView {
         rect: Rect,
         scrollbar_override: Option<bool>,
     ) -> TreeViewPrimitiveLayout {
-        let live = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
-            let state = state.and_then(|s| s.downcast_ref::<TreeViewState>());
-            match self.live(state) {
-                std::borrow::Cow::Owned(live) => Some(live),
-                std::borrow::Cow::Borrowed(_) => None,
-            }
-        });
+        let live = self.stored_live();
         let live = live.as_ref().unwrap_or(self);
         // The paint state's `scroll_px` shifts the rows and the thumb
         // exactly as the painters shift them, and wins over the
@@ -2699,10 +2763,28 @@ impl crate::primitive::Primitive for TreeView {
         cells: &mut dyn crate::CellSurface,
         env: &crate::PaintEnv,
     ) {
+        self.paint_cells_with_actions(layout, cells, env, &[]);
+    }
+}
+
+#[cfg(feature = "tui")]
+impl TreeView {
+    /// [`crate::primitive::Primitive::paint_cells`] with `row_actions`'
+    /// buttons painted at their rows' right edges — the one cell painter
+    /// both a bare tree (no actions) and a
+    /// [`RowActionTree`](crate::compose::RowActionTree) paint through.
+    pub(crate) fn paint_cells_with_actions(
+        &self,
+        layout: &TreeViewPrimitiveLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+        row_actions: &[TreeRowActions],
+    ) {
         let theme = env.theme();
         let style = env.style();
         let live = self.live(env.widget_state_as::<TreeViewState>());
-        let (painted, _, scroll_px) = tree_paint_target(&live, layout, env);
+        let (painted, band_start, scroll_px) = tree_paint_target(&live, layout, env);
+        let pointer = TreePointer::from_env(painted, env, band_start);
         paint_cells::paint_tree_rows_with_scroll_px(
             cells,
             crate::tui::backend::q_rect_to_ratatui(layout.area),
@@ -2711,6 +2793,8 @@ impl crate::primitive::Primitive for TreeView {
             style,
             layout.nerd_fonts_enabled,
             scroll_px,
+            pointer.hovered_row,
+            row_actions,
         );
         if let (Some(sb), Some(sb_layout)) = (&layout.vscrollbar, &layout.vscrollbar_layout) {
             crate::primitive::Primitive::paint_cells(sb, sb_layout, cells, env);
@@ -2743,16 +2827,29 @@ fn tree_paint_target<'a>(
 /// reports nothing for it.
 #[cfg(any(
     feature = "gtk",
+    feature = "tui",
     feature = "win",
     all(feature = "macos", target_os = "macos")
 ))]
 struct TreePointer {
     hovered_row: Option<usize>,
+    // Read only by the pixel-surface `paint()` branch below — a
+    // `tui`-only build never reads it (TUI has no notion of a "pressed"
+    // row paint state of its own yet).
+    #[cfg_attr(
+        not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )),
+        allow(dead_code)
+    )]
     pressed_row: Option<usize>,
 }
 
 #[cfg(any(
     feature = "gtk",
+    feature = "tui",
     feature = "win",
     all(feature = "macos", target_os = "macos")
 ))]
@@ -2949,6 +3046,19 @@ impl TreeView {
             });
         }
         std::borrow::Cow::Owned(live)
+    }
+
+    /// [`Self::live`] against this tree's state in the runtime's store —
+    /// what [`crate::primitive::Primitive::layout`] lays out. `None` when
+    /// that resolves to `self` unchanged.
+    pub(crate) fn stored_live(&self) -> Option<TreeView> {
+        crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
+            let state = state.and_then(|s| s.downcast_ref::<TreeViewState>());
+            match self.live(state) {
+                std::borrow::Cow::Owned(live) => Some(live),
+                std::borrow::Cow::Borrowed(_) => None,
+            }
+        })
     }
 
     /// How many rows the real collection has: the window's total when
@@ -3405,13 +3515,7 @@ impl crate::interactive::Interactive for TreeView {
         // from (internal `TreeViewState` selection wins until the app's
         // own `selected_path` catches up — see `Self::live`'s doc), so the
         // ring tracks whichever row is actually highlighted.
-        let live = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
-            let state = state.and_then(|s| s.downcast_ref::<TreeViewState>());
-            match self.live(state) {
-                std::borrow::Cow::Owned(live) => Some(live),
-                std::borrow::Cow::Borrowed(_) => None,
-            }
-        });
+        let live = self.stored_live();
         let live = live.as_ref().unwrap_or(self);
         let (rows, selected_path) = match &layout.window {
             Some(w) => (&w.live.rows, w.live.selected_path.as_ref()),
@@ -4005,6 +4109,12 @@ pub enum TreeEvent {
         path: TreePath,
         position: crate::event::Point,
     },
+    /// A click landed on one of the row's [`RowAction`] buttons (a
+    /// [`RowActionTree`](crate::compose::RowActionTree)'s). `action_id` is that action's
+    /// [`RowAction::id`]. Reported instead
+    /// of `RowClicked`/`RowToggleExpand`/`SelectionChanged` — the row
+    /// itself is not activated, selected, or expanded/collapsed.
+    RowAction { path: TreePath, action_id: String },
 }
 
 impl TreeEvent {

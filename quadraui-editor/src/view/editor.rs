@@ -11,7 +11,9 @@ use quadraui_text::{Edit, Effect, Key, Modifiers, Pos, Selection, Selections, Te
 use super::{DocumentId, View, ViewId};
 use crate::document::marks::shift_pos_for_edit;
 use crate::document::{Document, UndoKind};
+use crate::ex::{execute_line_with_registers, ExState};
 use crate::host::EditorHost;
+use crate::keymap::mapping::{MapMode, MappingTable, Resolution, Rhs};
 use crate::keymap::Keymap;
 use crate::registers::{GlobalMarks, Registers};
 
@@ -46,6 +48,40 @@ pub struct Editor {
     /// was last called — see [`Self::take_last_edits_overflowed`]'s own
     /// doc for why a caller replaying [`Self::last_edits`] needs this.
     last_edits_overflowed: bool,
+    /// [`crate::ex::execute_line`]'s own cross-call state (`:s`'s last pattern,
+    /// `'<`/`'>`, the `:map` table, `:set`'s options, …) — one session-wide
+    /// instance, not one per [`View`]: vim's own mapping table and
+    /// substitution/search history aren't scoped to a single window
+    /// either. [`Self::run_command_line`] is the one entry point that
+    /// drives this, so an L2-only host (no widget layer of its own) gets
+    /// the same `:`/`:map`/`:s//` behaviour a full [`crate`]-based one
+    /// does, instead of having to reimplement the wiring itself.
+    ex_state: ExState,
+    /// The pattern and direction the last `/`/`?`/`*`/`#`/`gn` search
+    /// used, across every view this `Editor` owns — vim's own
+    /// `'hlsearch'` and `n`/`N` read this. [`Self::sync_search_state`]
+    /// keeps it (and [`ExState::last_pattern`], right alongside it) in
+    /// step with whatever the active view's keymap's own grammar
+    /// (`*`/`#`/`gn`, which moves the cursor and updates its own
+    /// internal pattern with no round trip through this `Editor` at all)
+    /// last searched for — the single state every one of those commands
+    /// and an empty `:s//`/`:g//` now shares, rather than a host keeping
+    /// a second copy of its own that drifts the moment either one
+    /// changes alone.
+    last_search: Option<(String, bool)>,
+    /// The pattern and direction [`Self::sync_search_state`] last read
+    /// off each view's own keymap, keyed by view — compared against on
+    /// the next call so a different view's search updating
+    /// [`Self::last_search`] doesn't itself look like *this* view's
+    /// keymap just changed its own pattern (it didn't: only the session
+    /// copy moved). Absent for a view whose keymap has never reported a
+    /// pattern of its own.
+    view_search_sync: HashMap<ViewId, (String, bool)>,
+    /// A chord of [`ExState::mappings`]-candidate keys buffered across
+    /// [`Self::dispatch_key`] calls, per view, while
+    /// [`Resolution::Pending`] keeps it open (a multi-key lhs like
+    /// `gcc`) — absent for a view with no chord in progress.
+    pending_mapping_keys: HashMap<ViewId, Vec<(Key, Modifiers)>>,
 }
 
 /// [`Editor::last_edits`]'s cap: once it holds this many un-drained
@@ -131,6 +167,20 @@ impl Editor {
         from_view: Option<ViewId>,
         f: impl FnOnce(&mut Document) -> R,
     ) -> Option<R> {
+        self.edit_document_reporting_top(document, from_view, f)
+            .map(|(result, _)| result)
+    }
+
+    /// [`Self::edit_document`], also returning the topmost document line
+    /// `f`'s edits touched (`None` when it changed nothing) — what
+    /// [`Self::run_command_line`] needs to tell the keymap where vim's
+    /// `u` lands for the step.
+    fn edit_document_reporting_top<R>(
+        &mut self,
+        document: DocumentId,
+        from_view: Option<ViewId>,
+        f: impl FnOnce(&mut Document) -> R,
+    ) -> Option<(R, Option<usize>)> {
         let cursors = from_view.and_then(|v| {
             self.views
                 .get(&v)
@@ -145,8 +195,8 @@ impl Editor {
         // it — see `Document::apply`/`Document::close_foreign_group`.
         doc.set_edit_owner(from_view.map(|v| v.0));
         let result = f(doc);
-        self.finish_edit(document, from_view);
-        Some(result)
+        let top = self.finish_edit(document, from_view);
+        Some((result, top))
     }
 
     /// The shared tail of every edit path: re-maps every view on
@@ -164,11 +214,21 @@ impl Editor {
     /// own edit closure needs the view's `selections`/`scroll_top`
     /// alongside the document, which `edit_document`'s `Document`-only
     /// closure has no room for.
-    fn finish_edit(&mut self, document: DocumentId, from_view: Option<ViewId>) {
-        let Some(doc) = self.documents.get_mut(&document) else {
-            return;
-        };
+    ///
+    /// Returns the topmost line any drained edit starts on, `None` when
+    /// there were none. An edit only shifts the lines below its own start,
+    /// so that minimum is also the top changed line of the final text.
+    fn finish_edit(&mut self, document: DocumentId, from_view: Option<ViewId>) -> Option<usize> {
+        let doc = self.documents.get_mut(&document)?;
         let edits = doc.take_pending_edits();
+        let top = edits
+            .iter()
+            .filter_map(|edit| match edit {
+                Edit::Insert { pos, .. } => Some(pos.line),
+                Edit::Delete { range } => Some(range.start.line),
+                _ => None,
+            })
+            .min();
         if !edits.is_empty() {
             for (id, view) in self.views.iter_mut() {
                 if view.document != document {
@@ -196,6 +256,7 @@ impl Editor {
             }
         }
         self.clamp_views_to_document(document);
+        top
     }
 
     /// Drains [`Self::last_edits`] — see that field's own doc.
@@ -242,6 +303,27 @@ impl Editor {
         self.views.get_mut(&id)
     }
 
+    /// [`View::toggle_fold`] for `view`, reached here rather than through
+    /// [`Self::view_mut`] because that method's own fold-range fallback
+    /// also needs `view`'s own document: `documents` and `views` are
+    /// separate fields on this type, so a caller split across
+    /// [`Self::view_mut`] and [`Self::document`] — each of which borrows
+    /// the whole `Editor` for its own call — can never hold both at once,
+    /// while this method, reading `self.views`/`self.documents` directly,
+    /// can. `false` if `view` isn't open.
+    pub fn toggle_fold(&mut self, view: ViewId, line: usize) -> bool {
+        let Some(document) = self.views.get(&view).map(View::document) else {
+            return false;
+        };
+        let Some(view) = self.views.get_mut(&view) else {
+            return false;
+        };
+        let Some(doc) = self.documents.get(&document) else {
+            return false;
+        };
+        view.toggle_fold(doc, line)
+    }
+
     /// Closes `view`. If its document has an undo group still open on
     /// `view`'s behalf (an Insert session this view never got to close),
     /// it is committed first — see [`Document::forget_owner`] — rather
@@ -253,6 +335,7 @@ impl Editor {
         if let Some(doc) = self.documents.get_mut(&v.document) {
             doc.forget_owner(view.0);
         }
+        self.view_search_sync.remove(&view);
         true
     }
 
@@ -270,6 +353,34 @@ impl Editor {
 
     pub fn global_marks_mut(&mut self) -> &mut GlobalMarks {
         &mut self.global_marks
+    }
+
+    /// The live `:map`/`:unmap`-maintained table of user key mappings
+    /// (see [`crate::keymap::mapping`]) — [`crate::ex::ExState::mappings`]'s
+    /// own copy, the one [`Self::run_command_line`] and
+    /// [`Self::dispatch_key`] both read and write. A host serving
+    /// [`crate::keymap::mapping::KEYMAPS_EDIT_COMMAND`]'s scratch buffer
+    /// reads this through [`Self::mappings_text`] instead, and writes it
+    /// back with [`Self::set_mappings`].
+    pub fn mappings(&self) -> &MappingTable {
+        &self.ex_state.mappings
+    }
+
+    /// Replaces the whole table [`Self::mappings`] reads — a host's
+    /// `:Keymaps` save handler, or a startup load of a persisted table,
+    /// neither of which goes through `:map`/`:unmap` one line at a time.
+    pub fn set_mappings(&mut self, mappings: MappingTable) {
+        self.ex_state.mappings = mappings;
+    }
+
+    /// [`Self::mappings`] serialised through
+    /// [`crate::keymap::mapping::MappingTable::to_text`] — what a host
+    /// seeds [`crate::keymap::mapping::KEYMAPS_EDIT_COMMAND`]'s scratch
+    /// buffer with, and what it persists across restarts; reload it with
+    /// [`crate::keymap::mapping::MappingTable::load_from_text`] and
+    /// [`Self::set_mappings`].
+    pub fn mappings_text(&self) -> String {
+        self.ex_state.mappings.to_text()
     }
 
     /// Persists `view`'s document through `host` — a host's own save
@@ -383,6 +494,25 @@ impl Editor {
         }
     }
 
+    /// Drains every key chord `view`'s active keymap declined since the
+    /// last call — [`Keymap::last_key_outcome`]'s own
+    /// [`quadraui_text::KeyOutcome::Unhandled`], recorded by
+    /// [`Self::drive_view_keymap`] for a typed key, a mapping's own
+    /// `Rhs::Keys` replay and each step of a macro/dot-repeat replay
+    /// alike. Each entry is one chord in the order it was reported —
+    /// usually one key (an unbound `K`), occasionally more (`ZZ`, `ZQ`).
+    /// A key [`Self::dispatch_key`]'s own mapping-table buffering is
+    /// still waiting on, or one a host-owned prompt
+    /// ([`Keymap::host_may_open_prompt`]) intercepted before it ever
+    /// reached the keymap, never appears here: only a key the keymap
+    /// itself actually saw and declined does.
+    pub fn take_unhandled_keys(&mut self, view: ViewId) -> Vec<Vec<(Key, Modifiers)>> {
+        self.views
+            .get_mut(&view)
+            .map(|v| std::mem::take(&mut v.unhandled_keys))
+            .unwrap_or_default()
+    }
+
     /// [`Self::handle_key_stepped`]/[`Self::step_replay`]'s shared body:
     /// syncs the viewport in, runs `f` against `view`'s keymap, copies the
     /// scroll position back, propagates the edits and applies default
@@ -435,6 +565,11 @@ impl Editor {
             doc.set_cursor_state(Some((view.0, v.selections.clone())));
             effects
         });
+        if let Some(v) = self.views.get_mut(&view) {
+            if let quadraui_text::KeyOutcome::Unhandled(chord) = v.keymap.last_key_outcome() {
+                v.unhandled_keys.push(chord);
+            }
+        }
         let restores_a_snapshot = effects
             .iter()
             .any(|e| matches!(e, Effect::Undo { .. } | Effect::Redo { .. }));
@@ -448,6 +583,7 @@ impl Editor {
         if !self.has_pending_replay(view) {
             self.close_replay_group(view);
         }
+        self.sync_search_state(view);
         unhandled
     }
 
@@ -467,6 +603,10 @@ impl Editor {
         view: ViewId,
         mut keymap: Box<dyn Keymap>,
     ) -> Vec<Effect> {
+        // Any chord `Self::dispatch_key` was buffering resolved against
+        // the outgoing keymap's own modes; replaying it through the new
+        // one would run keys it never saw pressed.
+        self.pending_mapping_keys.remove(&view);
         let Some(detach_effects) = self.views.get_mut(&view).map(|v| v.keymap.detach()) else {
             return Vec::new();
         };
@@ -771,10 +911,310 @@ impl Editor {
                 Effect::JumpLinewise { file, pos } => {
                     self.handle_jump(host, view_id, file, pos, true)
                 }
+                // A `:` line an engine's own key-by-key `:` collection
+                // submitted (vim's native prompt, run with no host
+                // interception at all — see `Keymap::host_may_open_prompt`'s
+                // own doc) or a macro/dot-repeat replay's own `:s/a/b/<CR>`
+                // (`Self::step_replay`, which runs through this same
+                // `apply_effects`) — [`Self::run_command_line`] is this
+                // crate's one ex layer, so an L2-only host gets `:`/`:map`/
+                // `:s//` support with no wiring of its own, the same as a
+                // host whose own prompt widget calls `run_command_line`
+                // directly for a line it collected itself.
+                Effect::ExCommand(line) => {
+                    unhandled.extend(self.run_command_line(host, view_id, &line))
+                }
                 other => unhandled.push(other),
             }
         }
         unhandled
+    }
+
+    /// Runs one `:` command line through [`execute_line_with_registers`]
+    /// against `view`'s document, reading and updating [`Self::ex_state`]
+    /// and the same register store every keymap reads (so `yy` then `:pu`,
+    /// or `:y a` then `"ap`, see one another's registers) — the
+    /// one ex layer every view this `Editor` owns shares, so a bare
+    /// L2-only host gets the same `:`/`:map`/`:s//` behaviour as one
+    /// with a prompt widget of its own.
+    ///
+    /// [`crate::ex::ExState::current_line`]/[`crate::ex::ExState::visual_range`]
+    /// are set from `view`'s own current selection first, so a caller
+    /// never has to track them itself. A jump the ex layer reports moves
+    /// `view`'s cursor directly and records it into the active keymap's
+    /// own jump history (vim's `` `` `` / `Ctrl-O` can return to it), an
+    /// error or status line reaches [`EditorHost::message`], and once
+    /// [`execute_line_with_registers`] returns, [`Keymap::apply_set_options`] copies
+    /// whatever a `:set` token changed onto `view`'s own keymap — so
+    /// `:set sw=2` changes what the very next `>>` does, not just the
+    /// copy [`Self::ex_state`] itself keeps — and
+    /// [`Keymap::sync_last_ex_command`] pushes `line` itself in, for a
+    /// later `@:` to replay. Everything else (`:w`/`:wq`/
+    /// a plugin command's own [`Effect::HostCommand`]) comes back
+    /// unhandled for the caller to interpret directly — distinct from
+    /// [`Self::apply_effects`]'s own `HostCommand` handling (which calls
+    /// [`EditorHost::unknown_command`] instead), the one way this
+    /// method's own effect handling differs from that one.
+    pub fn run_command_line(
+        &mut self,
+        host: &mut dyn EditorHost,
+        view: ViewId,
+        line: &str,
+    ) -> Vec<Effect> {
+        let Some(v) = self.views.get(&view) else {
+            return Vec::new();
+        };
+        let document = v.document;
+        let primary = *v.selections.primary();
+        self.ex_state.current_line = primary.head.line;
+        self.ex_state.visual_range = if primary.is_cursor() {
+            None
+        } else {
+            let (a, b) = (primary.anchor.line, primary.head.line);
+            Some((a.min(b), a.max(b)))
+        };
+        let mut ex_state = std::mem::take(&mut self.ex_state);
+        let mut registers = std::mem::take(&mut self.registers);
+        let (effects, top) = self
+            .edit_document_reporting_top(document, Some(view), |doc| {
+                execute_line_with_registers(line, doc, &mut ex_state, &mut registers)
+            })
+            .unwrap_or_default();
+        self.registers = registers;
+        self.ex_state = ex_state;
+        let undo_target = top.map(|top| {
+            if primary.head.line == top {
+                primary.head
+            } else {
+                let col = self
+                    .documents
+                    .get(&document)
+                    .and_then(|d| d.line(top))
+                    .map_or(0, |text| {
+                        text.chars().take_while(|c| *c == ' ' || *c == '\t').count()
+                    });
+                Pos::new(top, col)
+            }
+        });
+        if let Some(v) = self.views.get_mut(&view) {
+            v.keymap.apply_set_options(&self.ex_state.ctx);
+            v.keymap
+                .sync_last_ex_command(self.ex_state.last_command_line.as_deref());
+            if let Some(target) = undo_target {
+                v.keymap.note_host_undo_step(target);
+            }
+        }
+        self.apply_ex_effects(host, view, effects)
+    }
+
+    /// Applies the effects [`Self::run_command_line`] got from
+    /// [`execute_line_with_registers`] that name `view` directly, returning everything
+    /// else unhandled — see that method's own doc for how this differs
+    /// from [`Self::apply_effects`].
+    fn apply_ex_effects(
+        &mut self,
+        host: &mut dyn EditorHost,
+        view: ViewId,
+        effects: Vec<Effect>,
+    ) -> Vec<Effect> {
+        let mut unhandled = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Jump { file: None, pos } => {
+                    if let Some(v) = self.views.get_mut(&view) {
+                        let from = v.selections.primary().head;
+                        v.keymap.record_jump(from, pos);
+                        v.selections = Selections::cursor(pos);
+                    }
+                }
+                Effect::Message(text) => host.message(text),
+                other => unhandled.push(other),
+            }
+        }
+        unhandled
+    }
+
+    /// Submits a `/`/`?` search for `pattern` in direction `forward`,
+    /// for a host whose own prompt widget collected the typed line
+    /// itself instead of letting `view`'s keymap collect it key by key
+    /// (see [`Keymap::host_may_open_prompt`]/[`Keymap::submit_prompt`])
+    /// — the counterpart to [`Self::run_command_line`] for `:`. An empty
+    /// `pattern` reuses [`Self::last_search`]'s own one, vim's own
+    /// `/<CR>` convention (a no-op, returning no effects, if there isn't
+    /// one yet).
+    ///
+    /// Runs through `view`'s own keymap exactly as its native `/`/`?`
+    /// collection would, so a pending `d`/`y`/`c` operator a host-owned
+    /// prompt kept alive still applies to the match, any edit it makes
+    /// propagates to every other view the same as any other key, and the
+    /// keymap's own internal search state (what `*`/`#`/`gn` read and
+    /// write too) is what this call actually drives, with
+    /// [`Self::last_search`] and [`crate::ex::ExState::last_pattern`]
+    /// kept in step with it afterwards rather than a second copy of
+    /// their own.
+    pub fn submit_search(
+        &mut self,
+        host: &mut dyn EditorHost,
+        view: ViewId,
+        pattern: &str,
+        forward: bool,
+    ) -> Vec<Effect> {
+        let pattern = if pattern.is_empty() {
+            match &self.last_search {
+                Some((last, _)) => last.clone(),
+                None => return Vec::new(),
+            }
+        } else {
+            pattern.to_string()
+        };
+        let trigger = if forward { '/' } else { '?' };
+        let effects = self.drive_keymap(view, |v, doc, registers| {
+            v.keymap
+                .submit_prompt(trigger, &pattern, doc, &mut v.selections, registers)
+        });
+        self.finish_edit_for_view(view);
+        let unhandled = self.apply_effects(host, view, effects);
+        self.last_search = Some((pattern.clone(), forward));
+        self.ex_state.last_pattern = Some(pattern);
+        self.sync_search_state(view);
+        unhandled
+    }
+
+    /// The pattern and direction the last `/`/`?`/`*`/`#`/`gn` search
+    /// used, across every view this `Editor` owns — see
+    /// [`Self::last_search`] field's own doc. `None` before the first
+    /// one.
+    pub fn last_search(&self) -> Option<(&str, bool)> {
+        self.last_search.as_ref().map(|(p, f)| (p.as_str(), *f))
+    }
+
+    /// Copies `view`'s keymap's own last search pattern (if any, and
+    /// changed *for this view*) into [`Self::last_search`] and
+    /// [`crate::ex::ExState::last_pattern`] — see [`Self::last_search`]
+    /// field's own doc. Called after every key [`Self::drive_view_keymap`]
+    /// runs and after [`Self::submit_search`]; a no-op for a keymap with
+    /// no search grammar of its own (`VsCodeKeymap`'s default).
+    ///
+    /// Compares against [`Self::view_search_sync`]'s own record for
+    /// `view`, not against [`Self::last_search`] directly: a different
+    /// view's search can move the session-wide copy between two calls
+    /// for *this* view without `view`'s own keymap pattern having
+    /// changed at all, and syncing on that difference would stomp the
+    /// other view's more recent search back to this one's stale pattern
+    /// on the very next keystroke here, even a motion with no search
+    /// grammar of its own.
+    fn sync_search_state(&mut self, view: ViewId) {
+        let Some(v) = self.views.get(&view) else {
+            return;
+        };
+        let Some(pattern) = v.keymap.last_search_pattern() else {
+            return;
+        };
+        let forward = v.keymap.last_search_forward();
+        if self
+            .view_search_sync
+            .get(&view)
+            .is_some_and(|(p, f)| p == pattern && *f == forward)
+        {
+            return;
+        }
+        let pattern = pattern.to_string();
+        self.view_search_sync
+            .insert(view, (pattern.clone(), forward));
+        self.ex_state.last_pattern = Some(pattern.clone());
+        self.last_search = Some((pattern, forward));
+    }
+
+    /// Resolves `key` against [`crate::ex::ExState::mappings`] first (see
+    /// [`crate::keymap::mapping`]), buffering a growing chord across
+    /// calls in this `Editor`'s own per-view pending-keys state while
+    /// [`Resolution::Pending`] keeps it open (a multi-key lhs like
+    /// `gcc`). [`Resolution::None`] runs the whole buffered sequence
+    /// straight through [`Self::handle_key`] — the same keys the keymap
+    /// would have seen one at a time had no table ever been in the way —
+    /// so a key with no mapping at all still reaches it.
+    /// [`Resolution::Matched`] runs the mapping instead: an [`Rhs::Ex`]
+    /// line through [`Self::run_command_line`], exactly as if the user
+    /// had typed it at the `:` prompt, or an [`Rhs::Keys`] sequence
+    /// replayed through [`Self::handle_key`] one key at a time, bypassing
+    /// this resolution entirely — so a mapping's own `Keys` rhs can never
+    /// resolve into a second mapping (`crate::keymap::mapping`'s own
+    /// rule every mapping follows).
+    pub fn dispatch_key(
+        &mut self,
+        host: &mut dyn EditorHost,
+        view: ViewId,
+        key: Key,
+        mods: Modifiers,
+    ) -> Vec<Effect> {
+        let mode = self.active_map_mode(view);
+        let mut keys = self.pending_mapping_keys.remove(&view).unwrap_or_default();
+        keys.push((key, mods));
+        match self.ex_state.mappings.resolve(mode, &keys) {
+            Resolution::None => keys
+                .into_iter()
+                .flat_map(|(k, m)| self.handle_key(host, view, k, m))
+                .collect(),
+            Resolution::Pending => {
+                self.pending_mapping_keys.insert(view, keys);
+                Vec::new()
+            }
+            Resolution::Matched(rhs) => self.run_mapping_rhs(host, view, &rhs),
+        }
+    }
+
+    /// Drops any chord [`Self::dispatch_key`] is mid-way through
+    /// buffering for `view` without running it — for a host whose own
+    /// key routing (a mouse click, a different widget taking focus)
+    /// interrupts one before it resolves. A no-op when nothing is
+    /// pending; [`Self::set_keymap`] already does this on a keymap
+    /// switch.
+    pub fn drop_pending_mapping(&mut self, view: ViewId) {
+        self.pending_mapping_keys.remove(&view);
+    }
+
+    /// Carries out one [`Resolution::Matched`] mapping's rhs — see
+    /// [`Self::dispatch_key`]'s own doc.
+    fn run_mapping_rhs(
+        &mut self,
+        host: &mut dyn EditorHost,
+        view: ViewId,
+        rhs: &Rhs,
+    ) -> Vec<Effect> {
+        match rhs {
+            Rhs::Ex(line) => self.run_command_line(host, view, line),
+            Rhs::Keys(keys) => keys
+                .iter()
+                .flat_map(|(key, mods)| self.handle_key(host, view, key.clone(), *mods))
+                .collect(),
+        }
+    }
+
+    /// `view`'s active [`MapMode`] — only a vim-named keymap has the
+    /// Normal/Insert/Visual states `n`/`i`/`v` distinguish between; every
+    /// other keymap (and a `view` this `Editor` doesn't hold) resolves
+    /// against [`MapMode::Any`], the mode letter a non-modal mapping is
+    /// meant to use.
+    fn active_map_mode(&self, view: ViewId) -> MapMode {
+        let Some(v) = self.views.get(&view) else {
+            return MapMode::Any;
+        };
+        if v.keymap.name() != crate::keymap::VIM_KEYMAP_NAME {
+            return MapMode::Any;
+        }
+        if v.mode_label.is_empty() {
+            return MapMode::Normal;
+        }
+        match quadraui_text::ModeId::from_name(&v.mode_label) {
+            Some(quadraui_text::ModeId::Normal) => MapMode::Normal,
+            Some(quadraui_text::ModeId::Insert | quadraui_text::ModeId::Replace) => MapMode::Insert,
+            Some(
+                quadraui_text::ModeId::Visual
+                | quadraui_text::ModeId::VisualLine
+                | quadraui_text::ModeId::VisualBlock,
+            ) => MapMode::Visual,
+            _ => MapMode::Any,
+        }
     }
 
     /// Runs `f` against `view_id`'s document, first tagging it as this
@@ -876,10 +1316,7 @@ mod tests {
     impl EditorHost for NullHost {}
 
     fn ctrl() -> Modifiers {
-        Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        }
+        Modifiers::CTRL
     }
 
     /// `mA` set while a view shows document 1, then `` `A `` typed once
@@ -928,6 +1365,34 @@ mod tests {
             editor.view(view).unwrap().selections().primary().head,
             Pos::new(1, 0)
         );
+    }
+
+    /// `ZZ` (a dead end in vim's own grammar: `quadraui-vim` only binds
+    /// `ZZ`/`ZQ` for a host to interpret itself) reports as one two-key
+    /// chord through [`Editor::take_unhandled_keys`], not once per key —
+    /// `Z` alone is still [`quadraui_text::KeyOutcome::Pending`], so only
+    /// the second key's own call appends anything. A plain `x` right
+    /// after reports nothing at all.
+    #[test]
+    fn an_unhandled_chord_is_reported_once_through_take_unhandled_keys() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hi", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, view, Key::Char('Z'), Modifiers::default());
+        assert_eq!(editor.take_unhandled_keys(view), Vec::<Vec<_>>::new());
+        editor.handle_key(&mut host, view, Key::Char('Z'), Modifiers::default());
+        assert_eq!(
+            editor.take_unhandled_keys(view),
+            vec![vec![
+                (Key::Char('Z'), Modifiers::default()),
+                (Key::Char('Z'), Modifiers::default())
+            ]]
+        );
+        // Draining clears it, and a consumed key after adds nothing new.
+        editor.handle_key(&mut host, view, Key::Char('x'), Modifiers::default());
+        assert_eq!(editor.take_unhandled_keys(view), Vec::<Vec<_>>::new());
     }
 
     /// Same cross-document setup as the exact-mark test above, but with
@@ -1758,6 +2223,35 @@ mod tests {
         assert!(editor.view(b).unwrap().fold_at(5).is_none());
     }
 
+    /// [`Editor::toggle_fold`] forwards to [`View::toggle_fold`] with its
+    /// own document split out of the same struct — a caller reaching
+    /// [`Editor::view_mut`] and [`Editor::document`] separately could
+    /// never hold both at once, since each borrows the whole `Editor` for
+    /// its own call.
+    #[test]
+    fn toggle_fold_closes_and_reopens_an_indent_derived_range() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("fn f() {\n    a;\n    b;\n}\nafter", UndoKind::Linear);
+        let view = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+
+        assert!(editor.toggle_fold(view, 0));
+        assert_eq!(
+            editor.view(view).unwrap().fold_at(0),
+            Some(&crate::view::FoldRegion { start: 0, end: 2 })
+        );
+
+        assert!(editor.toggle_fold(view, 0));
+        assert!(editor.view(view).unwrap().fold_at(0).is_none());
+
+        assert!(
+            !editor.toggle_fold(ViewId(9999), 0),
+            "an unopened view has nothing to toggle"
+        );
+    }
+
     /// Property-style coverage of the whole bug class, run without a
     /// property-testing dependency: a small, self-contained PRNG drives a
     /// long run of edits from either view, an ex delete, and a host edit
@@ -2015,11 +2509,7 @@ mod tests {
         assert_eq!(editor.document(doc).unwrap().text(), "hello");
         assert_eq!(cursors(&editor, view), vec![Pos::new(0, 5)]);
 
-        let ctrl_shift = Modifiers {
-            ctrl: true,
-            shift: true,
-            ..Modifiers::default()
-        };
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
         editor.handle_key(&mut NullHost, view, Key::Char('Z'), ctrl_shift);
         assert_eq!(editor.document(doc).unwrap().text(), "hello world");
         assert_eq!(cursors(&editor, view), vec![Pos::new(0, 11)]);
@@ -2166,5 +2656,226 @@ mod tests {
         // Draining the flag resets it until the next overflow.
         assert!(!editor.take_last_edits_overflowed());
         assert_eq!(editor.take_last_edits().len(), MAX_LAST_EDITS);
+    }
+
+    /// An L2-only caller — no `quadraui::app::EditorWidget`, no prompt
+    /// widget of any kind — drives `:`, `/` and `:map` entirely through
+    /// `Editor`'s own API: [`Editor::run_command_line`] for `:`,
+    /// [`Editor::submit_search`] for `/`, and [`Editor::dispatch_key`]
+    /// resolving a `:map`-defined binding.
+    #[test]
+    fn an_l2_only_caller_drives_colon_slash_and_map_with_no_widget() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("one\ntwo\nthree", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        // `:2` — a bare range with no command — jumps to line 2.
+        editor.run_command_line(&mut host, view, "2");
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head,
+            Pos::new(1, 0)
+        );
+
+        // `/three<CR>` through the host's own search entry point, with no
+        // widget prompt to collect it.
+        editor.submit_search(&mut host, view, "three", true);
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head,
+            Pos::new(2, 0)
+        );
+        assert_eq!(editor.last_search(), Some(("three", true)));
+
+        // `:map n Q :1` defines a Normal-mode mapping with no widget
+        // owning the table at all — `ExState::mappings` lives on `Editor`
+        // itself. `dispatch_key` resolves the typed `Q` against it
+        // directly, running `:1` the same as if it had been typed at a
+        // `:` prompt.
+        editor.run_command_line(&mut host, view, "map n Q :1");
+        let effects = editor.dispatch_key(&mut host, view, Key::Char('Q'), Modifiers::default());
+        assert!(
+            effects.is_empty(),
+            "unexpected unhandled effects: {effects:?}"
+        );
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head,
+            Pos::new(0, 0)
+        );
+    }
+
+    #[test]
+    fn mappings_text_and_set_mappings_give_a_host_no_widget_access_to_the_table() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("one\ntwo", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.run_command_line(&mut host, view, "map n Q :1");
+        assert_eq!(
+            editor.mappings_text(),
+            "n Q :1\n",
+            "mappings_text serialises the same table :map just wrote"
+        );
+        assert!(editor.mappings().get(MapMode::Normal, "Q").is_some());
+
+        // A host's own `:Keymaps` save handler (or a startup reload from
+        // disk) replaces the whole table at once, with no `:map` line at
+        // all.
+        let mut replacement = MappingTable::new();
+        replacement.add(MapMode::Normal, "R", ":2").unwrap();
+        editor.set_mappings(replacement);
+        assert!(
+            editor.mappings().get(MapMode::Normal, "Q").is_none(),
+            "set_mappings replaces the table rather than merging into it"
+        );
+        assert!(editor.mappings().get(MapMode::Normal, "R").is_some());
+    }
+
+    /// `/foo<CR>`, then `*` on a *different* word moves the engine's own
+    /// last-search pattern — [`Editor::last_search`] (and, through
+    /// [`Editor::sync_search_state`], [`crate::ex::ExState::last_pattern`])
+    /// tracks whichever one actually ran most recently, so `n` right
+    /// after repeats the `*` search rather than the stale `/` one, and an
+    /// empty `:s//` reuses the same pattern `*` set.
+    #[test]
+    fn star_updates_the_shared_search_state_an_empty_substitution_then_reuses() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("foo\nbar\nbaz\nbar", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(2, 1)));
+
+        // `/foo<CR>` — the only "foo" in the document, wrapping around to
+        // line 0.
+        editor.submit_search(&mut host, view, "foo", true);
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head,
+            Pos::new(0, 0)
+        );
+
+        // `*` on the "bar" at line 1 — vim's own native grammar, reached
+        // through plain `handle_key` with no widget-level interception —
+        // searches forward and finds the *other* "bar", at line 3.
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(1, 0)));
+        editor.handle_key(&mut host, view, Key::Char('*'), Modifiers::default());
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head,
+            Pos::new(3, 0)
+        );
+        // `*` searches for the word under the cursor wrapped in vim's own
+        // `\<...\>` word-boundary markers, not the bare word.
+        assert_eq!(editor.last_search(), Some(("\\<bar\\>", true)));
+
+        // `n` must repeat *this* search (wrapping back to line 1's
+        // "bar"), not the earlier `/foo` one a host-level duplicate of
+        // this state would still be holding onto.
+        editor.handle_key(&mut host, view, Key::Char('n'), Modifiers::default());
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head,
+            Pos::new(1, 0)
+        );
+
+        // `:%s//Q/g` with no pattern reuses `*`'s own "bar", replacing
+        // both occurrences.
+        editor.run_command_line(&mut host, view, "%s//Q/g");
+        assert_eq!(editor.document(doc).unwrap().text(), "foo\nQ\nbaz\nQ");
+    }
+
+    /// Two views on their own documents, each driven by its own
+    /// [`VimKeymap`], share one [`Editor::last_search`] — but a plain
+    /// motion key in the view that *isn't* the one that just searched
+    /// must not stomp the other view's more recent pattern back to this
+    /// view's own stale one. View A runs `/foo`, then view B (whose own
+    /// last search is still `bar` from before) presses a bare `j`; after
+    /// that, view A's `:s//` must still reuse `foo`, not `bar`.
+    #[test]
+    fn a_plain_key_in_one_view_does_not_revert_another_views_shared_search() {
+        let mut editor = Editor::new();
+        let doc_a = editor.open_document("foo\nfoo", UndoKind::Linear);
+        let doc_b = editor.open_document("bar\nbar", UndoKind::Linear);
+        let view_a = editor.new_view(doc_a, Box::new(VimKeymap::new(VimHostContext::default())));
+        let view_b = editor.new_view(doc_b, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        // View B searches for "bar" first, so its own keymap's internal
+        // last-search pattern is "bar".
+        editor.submit_search(&mut host, view_b, "bar", true);
+        assert_eq!(editor.last_search(), Some(("bar", true)));
+
+        // View A then searches for "foo" — the session-wide copy moves
+        // to "foo", but view B's own keymap still privately remembers
+        // "bar"; nothing has told it otherwise.
+        editor.submit_search(&mut host, view_a, "foo", true);
+        assert_eq!(editor.last_search(), Some(("foo", true)));
+
+        // A plain motion in view B — no search grammar of its own —
+        // must not look like view B just re-searched "bar" and revert
+        // the session-wide copy back to it.
+        editor.handle_key(&mut host, view_b, Key::Char('j'), Modifiers::default());
+        assert_eq!(
+            editor.last_search(),
+            Some(("foo", true)),
+            "a plain key in view B must not revert the session's shared \
+             search state back to view B's own stale pattern"
+        );
+
+        // So an empty `:s//` run in view A still reuses "foo" — not
+        // "bar", which doesn't even appear in `doc_a` to replace.
+        editor.run_command_line(&mut host, view_a, "s//Q/g");
+        assert_eq!(editor.document(doc_a).unwrap().text(), "foo\nQ");
+    }
+
+    /// `:set sw=2 et` copies onto the active keymap through
+    /// [`crate::Keymap::apply_set_options`] (`Editor::run_command_line`'s
+    /// own last step), so `>>` run right after already uses the new
+    /// width — not the two-space-wide stale default [`crate::ex::ExState::ctx`]
+    /// itself started at before this ever reached the keymap's own copy.
+    #[test]
+    fn set_shiftwidth_reaches_the_keymap_before_the_next_indent() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("x", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.run_command_line(&mut host, view, "set sw=2 et");
+        editor.handle_key(&mut host, view, Key::Char('>'), Modifiers::default());
+        editor.handle_key(&mut host, view, Key::Char('>'), Modifiers::default());
+        assert_eq!(editor.document(doc).unwrap().text(), "  x");
+    }
+
+    /// `:y`/`:pu` read and write the same register store the view's
+    /// keymap does: a Normal-mode `yy` is there for `:pu`, and an ex
+    /// `:y a` is there for a Normal-mode `"ap`.
+    #[test]
+    fn ex_yank_and_put_share_registers_with_the_keymap() {
+        use quadraui_text::RegisterStore;
+
+        let mut editor = Editor::new();
+        let doc = editor.open_document("a\nb", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+        let mut keys = |editor: &mut Editor, text: &str| {
+            for c in text.chars() {
+                editor.handle_key(&mut host, view, Key::Char(c), Modifiers::default());
+            }
+        };
+
+        keys(&mut editor, "yy");
+        editor.run_command_line(&mut NullHost, view, "pu");
+        assert_eq!(editor.document(doc).unwrap().text(), "a\na\nb");
+
+        editor.run_command_line(&mut NullHost, view, "3y q");
+        keys(&mut editor, "gg\"qP");
+        assert_eq!(editor.document(doc).unwrap().text(), "b\na\na\nb");
+        assert_eq!(
+            editor.registers().get_register('q'),
+            Some(("b\n".to_string(), true))
+        );
     }
 }

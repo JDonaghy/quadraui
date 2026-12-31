@@ -19,7 +19,27 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
 
 ## [Unreleased]
 
+### Migrating from 0.1 to 0.2
+
+0.2.0 is the editor-layer crates' one breaking batch: `quadraui-text`,
+`quadraui-vim`, `quadraui-edit`, `quadraui-editor` and `quadraui-syntax`
+all move to 0.2.0 together and require each other at 0.2.0, so bump every
+one you depend on at once (#4048).
+
+- No `quadraui-syntax` item changed shape; 0.2.0 only moves this crate onto
+  `quadraui-text` 0.2 (whose `Modifiers` is now `#[non_exhaustive]`; see
+  that crate's migration note).
+
 ### Added
+
+- `Syntax::fold_range_at`: the foldable `(start_line, end_line)` range
+  headed by a given line, read from this `Syntax`'s own parse tree —
+  functions/blocks and multi-line comments for Rust, functions/classes
+  and multi-line strings for Python, objects/arrays for JSON, and
+  sections/fenced code blocks for Markdown. Reads the tree directly
+  rather than caching a separate fold-range list, so it stays correct
+  through `apply_edit`/`reparse_incremental`'s own incremental reparse
+  without any extra bookkeeping on every edit (#4104).
 
 - Published to crates.io: `readme`, `documentation`, `keywords`,
   `categories`, a declared `rust-version` floor (matching quadraui's
@@ -27,6 +47,10 @@ once across `quadraui-text`, `quadraui-edit`, `quadraui-vim`,
   shares its root `Cargo.lock`) and tarball `exclude` hygiene, plus the
   `LICENSE-MIT`/`LICENSE-APACHE` symlinks the packaged tarball needs
   (#3392).
+
+### Changed
+
+- Requires `quadraui-text` 0.2 (#4048).
 
 ### Fixed
 

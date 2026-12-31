@@ -187,7 +187,7 @@ how to build from a clone to follow unreleased work.
   current backend can do. Where a terminal cannot do something (a tray
   icon, a native dialog) the backend degrades and says so, rather than
   silently doing nothing.
-- **Heavily tested.** Around 9,500 tests, including headless
+- **Heavily tested.** Around 9,800 tests, including headless
   paint-then-click round trips on all four backends, an end-to-end
   `TuiDriver` that drives real example apps through the event loop, and
   benchmarks for 100k-row tables and trees and a 4k-line editor.
@@ -215,7 +215,7 @@ TypeScript, by people comfortable with a pre-1.0 API.
 
 ## Status
 
-`0.26.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
+`0.27.x` — pre-1.0, published on crates.io, with `quadraui` on PyPI and
 `@quadraui/node` on npm at the same minor version. The docs site tracks
 `develop`. Breaking changes are grouped
 into scheduled minor releases and recorded in `CHANGELOG.md`. What a `0.x`
@@ -261,7 +261,7 @@ tracker.
 
 ```toml
 [dependencies]
-quadraui = { version = "0.26", features = ["tui", "gtk"] }
+quadraui = { version = "0.27", features = ["tui", "gtk"] }
 ```
 
 **Python and Node.js** — `pip install quadraui` and
@@ -435,7 +435,7 @@ Pick the backends you ship; `terminal` is independent of them.
 
 ## What's in the box
 
-**60 primitive modules**, one each under `quadraui/src/primitives/`.
+**61 primitive modules**, one each under `quadraui/src/primitives/`.
 Each is a widget: a declarative description that implements `Primitive`
 and `Interactive`, painted on every backend by that one implementation.
 The exceptions are the two shared-math modules `layout_metrics` and
@@ -451,7 +451,8 @@ widget of their own. Among them:
   `PaintSurface` seam).
 - Chrome: `TabBar`, `StatusBar`, `MenuBar`, `ActivityBar`, `Toolbar`,
   `CommandCenter`, `Scrollbar`.
-- Containers: `Split`, `SplitTree`, `SidebarPanel`, `MultiSectionView`.
+- Containers: `Split`, `SplitTree`, `SidebarPanel`, `MultiSectionView`,
+  `Container` (arbitrary children behind a Row/Column/Grid flow).
 - Overlays: `Dialog`, `Palette`, `ContextMenu`, `Tooltip`, `Float`
   (anchored overlay above the main layout, stacked via `ModalStack`
   with focus vs. non-focus floats), `Completions`, `FindReplace`,
@@ -474,6 +475,7 @@ widget's own input handling lives in its `Interactive` impl, not here:
 | `ContextMenuController` | One call for a context menu, native or painted per platform. |
 | `Sidebar` | Multi-section sidebar widget: per-section scroll and selection, Tab cycling, scrollbar drag. |
 | `SidebarPanelBody` | The standard layers of a sidebar panel body, composed. |
+| `RowActionTree` | A `TreeView` with per-row action buttons (pin/unpin, inline Git actions), shown on hover or always; a click reports `TreeEvent::RowAction`. |
 | `TreeTableController` | A `TreeTable` driven from a hierarchical node model: expand/collapse, sibling-scoped column sort, and lazy child loading. |
 | `FormDialog` | A modal dialog hosting a multi-field form (laid out as a `ScrolledForm`): field editing plus Tab from the fields onto the dialog's buttons. |
 | `DualModePalette` | A command palette that switches between modes. |

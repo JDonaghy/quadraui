@@ -46,6 +46,10 @@ use tab_icons_demo::TabIconsDemo;
 mod toolbar_app;
 use toolbar_app::ToolbarApp;
 
+#[path = "../examples/common/toolbar_overflow_demo.rs"]
+mod toolbar_overflow_demo;
+use toolbar_overflow_demo::ToolbarOverflowDemo;
+
 #[path = "../examples/common/form_groups.rs"]
 mod form_groups;
 use form_groups::FormGroupsApp;
@@ -1684,5 +1688,96 @@ fn canvas_v2_rect_op_honours_per_op_alpha_on_macos() {
         ),
         "the translucent top rect should blend with the base, not paint its own RGB \
          opaquely (ignoring `a`): got {center:?}"
+    );
+}
+
+// ─── ToolbarOverflowDemo: Clip / Menu on the real MacBackend painter ───────
+
+/// Half this driver's own width — same `(viewport.width * 0.5).max(24.0)`
+/// rect `ToolbarOverflowDemo::toolbar_rect` resolves — is nowhere near the
+/// five buttons' combined pill width at any real CoreText metric, so every
+/// mode below has something to overflow without depending on exact glyph
+/// widths.
+const OVERFLOW_DEMO_W: u32 = 300;
+const OVERFLOW_DEMO_H: u32 = 220;
+
+/// `Toolbar::paint`'s pixel path (shared verbatim by GTK, macOS and Win-GUI
+/// — see `toolbar/contract.rs`'s own doc) paints the default `Clip` mode's
+/// leading buttons and never the `»` overflow affordance, on the real
+/// `MacBackend` rasteriser.
+#[test]
+fn macos_toolbar_overflow_clip_shows_only_the_leading_buttons() {
+    let driver = MacDriver::new(ToolbarOverflowDemo::new(), OVERFLOW_DEMO_W, OVERFLOW_DEMO_H);
+    let screen = driver.painted_texts();
+    assert!(
+        driver.screen_contains("New File"),
+        "leading button must paint: {screen:?}"
+    );
+    assert!(
+        !driver.screen_contains("»"),
+        "Clip never shows the overflow affordance: {screen:?}"
+    );
+}
+
+/// `m` twice (Clip → Wrap → Menu) drops the lowest-priority buttons and
+/// paints a trailing `[ » ]` affordance in their place; clicking it
+/// hit-tests to `ToolbarHit::Overflow` (via `Toolbar::layout`'s shared
+/// `ToolbarLayout::hit_test`) and the demo reports what was dropped — the
+/// macOS leg of the same claim `tui_example_driver.rs`'s
+/// `toolbar_overflow_menu_hit_tests_overflow_and_lists_dropped_items`
+/// already makes for the cell-grid rasteriser.
+#[test]
+fn macos_toolbar_overflow_menu_hit_tests_overflow_and_lists_dropped_items() {
+    let mut driver = MacDriver::new(ToolbarOverflowDemo::new(), OVERFLOW_DEMO_W, OVERFLOW_DEMO_H);
+    driver.type_char('m');
+    driver.type_char('m');
+    assert!(
+        driver.screen_contains("Mode: Menu"),
+        "status line should confirm Menu: {:?}",
+        driver.painted_texts()
+    );
+
+    let screen = driver.painted_texts();
+    assert!(
+        driver.screen_contains("»"),
+        "Menu mode should paint the overflow affordance once something is dropped: {screen:?}"
+    );
+    // "Build Project" is this demo's lowest-priority button — it should
+    // have been dropped, not painted.
+    assert!(
+        !driver.screen_contains("Build Project"),
+        "lowest-priority button should be dropped, not painted: {screen:?}"
+    );
+    // "Save" is this demo's highest-priority button among the ones that
+    // don't fit — it survives.
+    assert!(driver.screen_contains("Save"), "{screen:?}");
+    assert!(
+        !driver.screen_contains("New File"),
+        "New File is dropped at this width, not painted: {screen:?}"
+    );
+
+    let (ox, oy) = driver
+        .find("»")
+        .unwrap_or_else(|| panic!("overflow affordance must be visible: {screen:?}"));
+    // The demo dispatches on `MouseUp`, same as every other
+    // `ToolbarOverflowDemo` driver leg — press and release explicitly
+    // rather than `MacDriver::click`'s bare press.
+    driver.mouse_down(ox, oy);
+    driver.mouse_up(ox, oy);
+
+    assert!(
+        driver.screen_contains("Overflowed:"),
+        "clicking the affordance should report the dropped items: {:?}",
+        driver.painted_texts()
+    );
+    // The report lists dropped items in original bar order, and the
+    // status line elides at this driver's width, so the trailing
+    // "Build Project" can be cut off. "New File" is the bar's first
+    // button and is dropped at this width (only Save/Deploy/» paint
+    // above), so it leads the report and always survives the elision.
+    assert!(
+        driver.screen_contains("Overflowed: New File"),
+        "the dropped items' labels should appear in the report: {:?}",
+        driver.painted_texts()
     );
 }

@@ -1255,6 +1255,19 @@ pub trait Primitive: A11yPrimitive {
         None
     }
 
+    /// This primitive's immediate descendant widgets, each paired with
+    /// the rect [`Self::layout`] resolved for it — see [`PlacedChild`].
+    /// Default: empty, correct for a leaf with no widget children of its
+    /// own. [`crate::Container`] overrides this to return each of its
+    /// own children, so a caller can walk a nested tree of containers to
+    /// any depth by recursing through this method, with no second
+    /// layout pass: every rect it hands back is the one `layout` already
+    /// baked in.
+    fn children<'s>(&'s self, layout: &'s Self::Layout) -> Vec<PlacedChild<'s>> {
+        let _ = layout;
+        Vec::new()
+    }
+
     /// Present the primitive through the platform itself, without
     /// painting it, when `backend` presents it natively — the macOS menu
     /// bar installed as the system one. Returns whether it did; on
@@ -1323,6 +1336,24 @@ pub trait Primitive: A11yPrimitive {
     }
 }
 
+/// One of a widget's own children, as [`Primitive::children`]/
+/// [`DynWidget::children`] hand it back: the child widget itself, the
+/// rect its parent's [`Primitive::layout`] already resolved for it, and
+/// that child's own resolved layout — so a caller walks a nested tree
+/// (e.g. [`crate::Container`] holding another [`crate::Container`]) by
+/// calling [`DynWidget::children`] again on `widget` with `layout`,
+/// never re-deriving geometry [`Primitive::layout`] already settled.
+pub struct PlacedChild<'a> {
+    /// This child's rect, in the same coordinate frame its parent's
+    /// [`Primitive::layout`] rect was given in.
+    pub rect: Rect,
+    /// The child widget itself.
+    pub widget: &'a dyn DynWidget,
+    /// The child's own resolved layout, as its own [`Primitive::layout`]
+    /// (via [`DynWidget::layout`]) produced it for [`Self::rect`].
+    pub layout: &'a dyn PrimitiveLayout,
+}
+
 /// Type-erased view of any [`Interactive`] widget — the one shape
 /// [`crate::frame::Surface::Widget`] and
 /// [`crate::backend::DrawsPrimitives::draw_dyn`] paint, hit-test and
@@ -1377,6 +1408,20 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
     /// [`Primitive::text_region`]. `None` when `layout` isn't this
     /// widget's own layout type.
     fn text_region(&self, layout: &dyn PrimitiveLayout) -> Option<crate::dispatch::TextRegion>;
+
+    /// This widget's own children for `layout` — see
+    /// [`Primitive::children`]. Empty when `layout` isn't this widget's
+    /// own layout type.
+    ///
+    /// Defaulted (unlike this trait's other erased accessors) so adding
+    /// it is not a breaking change for this non-breaking-additions-only
+    /// trait, per `docs/PRIMITIVE_RULES.md` rule 8: every real answer
+    /// comes from the blanket `impl<W: Interactive> DynWidget for W`
+    /// below, which always overrides this default.
+    fn children<'s>(&'s self, layout: &'s dyn PrimitiveLayout) -> Vec<PlacedChild<'s>> {
+        let _ = layout;
+        Vec::new()
+    }
 
     /// Present this widget through the platform, without painting it —
     /// see [`Primitive::native_presentation`].
@@ -1467,6 +1512,21 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
         None
     }
 
+    /// The rect a popup describing sub-part `sub` anchors against, given
+    /// its `region` — see [`Interactive::sub_region_anchor`]. `region`
+    /// when `layout` isn't this widget's own layout type. Defaulted for
+    /// the same reason as [`Self::caret_rect`]; the blanket impl always
+    /// overrides it.
+    fn sub_region_anchor(
+        &self,
+        layout: &dyn PrimitiveLayout,
+        sub: crate::interactive::SubTarget,
+        region: Rect,
+    ) -> Rect {
+        let _ = (layout, sub);
+        region
+    }
+
     /// The item id ([`Self::sub_region_id`]) of the first of this
     /// widget's [`Self::sub_regions`] containing widget-local `local` —
     /// the same most-specific-first order [`painted_hit`] reads — or
@@ -1484,9 +1544,10 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
     }
 
     /// The [`Self::sub_region_tooltip`] of the sub-part
-    /// [`Self::sub_region_id`] names `part`, with that sub-part's
-    /// widget-local rect to anchor it against. `None` when no sub-part is
-    /// `part` or it has no tooltip.
+    /// [`Self::sub_region_id`] names `part`, with the widget-local rect
+    /// to anchor it against ([`Self::sub_region_anchor`] of the
+    /// sub-part's rect). `None` when no sub-part is `part` or it has no
+    /// tooltip.
     fn sub_region_tooltip_for(
         &self,
         layout: &dyn PrimitiveLayout,
@@ -1496,7 +1557,8 @@ pub trait DynWidget: A11yPrimitive + std::any::Any {
             .sub_regions(layout)
             .into_iter()
             .find(|(_, sub)| self.sub_region_id(layout, *sub).as_ref() == Some(part))?;
-        Some((self.sub_region_tooltip(layout, sub)?, rect))
+        let text = self.sub_region_tooltip(layout, sub)?;
+        Some((text, self.sub_region_anchor(layout, sub, rect)))
     }
 
     /// A fresh, default-valued interaction state for this widget — the
@@ -1652,6 +1714,13 @@ where
         Primitive::text_region(self, layout)
     }
 
+    fn children<'s>(&'s self, layout: &'s dyn PrimitiveLayout) -> Vec<PlacedChild<'s>> {
+        match layout.downcast_ref::<W::Layout>() {
+            Some(layout) => Primitive::children(self, layout),
+            None => Vec::new(),
+        }
+    }
+
     fn native_presentation(&self, backend: &mut dyn crate::Backend, rect: Rect) -> bool {
         Primitive::native_presentation(self, backend, rect)
     }
@@ -1718,6 +1787,18 @@ where
         sub: crate::interactive::SubTarget,
     ) -> Option<String> {
         Interactive::sub_region_tooltip(self, layout.downcast_ref::<W::Layout>()?, sub)
+    }
+
+    fn sub_region_anchor(
+        &self,
+        layout: &dyn PrimitiveLayout,
+        sub: crate::interactive::SubTarget,
+        region: Rect,
+    ) -> Rect {
+        match layout.downcast_ref::<W::Layout>() {
+            Some(layout) => Interactive::sub_region_anchor(self, layout, sub, region),
+            None => region,
+        }
     }
 
     fn hover_on_sub_regions_only(&self) -> bool {
@@ -1893,9 +1974,9 @@ macro_rules! forward_a11y_to_widget {
 }
 
 /// The [`Primitive`] methods a wrapper over a `widget: W` field forwards
-/// unchanged: identity, capture, bleed, zone, text region, native
-/// presentation and both paints. Each wrapper writes the methods it
-/// changes (`layout`, and `font_role`/`measure` for [`WithFontRole`])
+/// unchanged: identity, capture, bleed, zone, text region, children,
+/// native presentation and both paints. Each wrapper writes the methods
+/// it changes (`layout`, and `font_role`/`measure` for [`WithFontRole`])
 /// itself.
 macro_rules! forward_primitive_to_widget {
     () => {
@@ -1917,6 +1998,10 @@ macro_rules! forward_primitive_to_widget {
 
         fn text_region(&self, layout: &W::Layout) -> Option<crate::dispatch::TextRegion> {
             self.widget.text_region(layout)
+        }
+
+        fn children<'s>(&'s self, layout: &'s W::Layout) -> Vec<PlacedChild<'s>> {
+            self.widget.children(layout)
         }
 
         fn native_presentation(&self, backend: &mut dyn crate::Backend, rect: Rect) -> bool {
@@ -1991,6 +2076,15 @@ macro_rules! forward_interactive_to_widget {
             sub: crate::interactive::SubTarget,
         ) -> Option<String> {
             self.widget.sub_region_tooltip(layout, sub)
+        }
+
+        fn sub_region_anchor(
+            &self,
+            layout: &W::Layout,
+            sub: crate::interactive::SubTarget,
+            region: Rect,
+        ) -> Rect {
+            self.widget.sub_region_anchor(layout, sub, region)
         }
 
         fn popups(&self, state: &W::State, layout: &W::Layout) -> Vec<crate::popup::Popup> {

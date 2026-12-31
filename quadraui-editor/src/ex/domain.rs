@@ -15,9 +15,10 @@
 //! run here: `:s` (over every address [`ExDomain::addresses`] lists for
 //! the range), `:g`/`:v` (matching each row's [`AddressSpace::row_text`]),
 //! `:d` (whole rows), `:noh`, `:set`, and a bare range (jump). The
-//! text-buffer verbs `:m`, `:t`/`:co`, `:norm`, `:earlier`/`:later` and
-//! `:map`/`:unmap`/`:Keymaps` have no domain-neutral meaning, so they
-//! surface to the host as
+//! text-buffer verbs `:m`, `:t`/`:co`, `:norm`, `:earlier`/`:later`,
+//! `:map`/`:unmap`/`:Keymaps` and `:ma[rk]` have no domain-neutral
+//! meaning (`:mark`'s own target, `crate::document::MarkSet`, belongs to
+//! the line instance alone), so they surface to the host as
 //! [`Effect::HostCommand`] — as does every verb the host owns itself
 //! (`:sort`, `:fmt`, `:w`). Before any `HostCommand`, the resolved range
 //! is handed to [`ExDomain::host_range`] so the host knows what `:sort`
@@ -213,7 +214,20 @@ fn execute_inner<D: ExDomain>(
     if rest.is_empty() {
         return goto(&range, domain, state);
     }
-    let (name, bang, args) = command::split_command(rest);
+    // `:k{x}` packs its mark name against the command letter the same way
+    // the line instance's own `try_mark_k` has to special-case (see
+    // `split_k_mark`'s own doc) — without this, `split_command` below
+    // would take the whole `"kx"` run as the name, so this surfaces as
+    // `HostCommand("kx", [])` rather than the `HostCommand("k", ["x"])`
+    // shape `:mark x` already gets.
+    let mark_k_name;
+    let (name, bang, args): (&str, bool, &str) = match command::split_k_mark(rest) {
+        Some(c) => {
+            mark_k_name = c.to_string();
+            ("k", false, mark_k_name.as_str())
+        }
+        None => command::split_command(rest),
+    };
     match command::enabled_verb(name, state.builtins) {
         Some(Verb::Substitute) => substitute(&range, args, domain, state),
         Some(Verb::Global { vglobal }) => global(&range, args, bang || vglobal, domain, state),
@@ -228,7 +242,14 @@ fn execute_inner<D: ExDomain>(
             | Verb::Later
             | Verb::Map
             | Verb::Unmap
-            | Verb::Keymaps,
+            | Verb::Keymaps
+            | Verb::Join
+            | Verb::Sort
+            | Verb::Yank
+            | Verb::Put
+            | Verb::Mark
+            | Verb::Undo
+            | Verb::Redo,
         )
         | None => {
             let resolved = match range {

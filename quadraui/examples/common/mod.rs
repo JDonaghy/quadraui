@@ -152,6 +152,13 @@ pub mod data_table_app;
     feature = "win",
     all(feature = "macos", target_os = "macos")
 ))]
+pub mod data_table_editing_demo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub mod data_table_text_transform_demo;
 #[cfg(any(
     feature = "gtk",
@@ -271,8 +278,18 @@ pub mod toast_actions_app;
 pub mod toast_app;
 pub mod toolbar_app;
 pub mod toolbar_button_size_demo;
+pub mod toolbar_combo_demo;
 pub mod toolbar_overflow_demo;
+pub mod toolbar_split_demo;
+pub mod toolbar_stack_demo;
 pub mod tooltip_demo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub mod tree_row_actions_demo;
 #[cfg(any(
     feature = "gtk",
     feature = "tui",
@@ -320,6 +337,13 @@ pub use controls::ControlsApp;
     all(feature = "macos", target_os = "macos")
 ))]
 pub use data_table_app::DataTableApp;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub use data_table_editing_demo::DataTableEditingApp;
 pub use demo::AppState;
 pub use dialog_table_demo::DialogTableDemo;
 pub use diff_view_demo::DiffViewApp;
@@ -424,7 +448,10 @@ pub use toast_actions_app::ToastActionsApp;
 pub use toast_app::ToastApp;
 pub use toolbar_app::ToolbarApp;
 pub use toolbar_button_size_demo::ToolbarButtonSizeDemo;
+pub use toolbar_combo_demo::ToolbarComboDemo;
 pub use toolbar_overflow_demo::ToolbarOverflowDemo;
+pub use toolbar_split_demo::ToolbarSplitDemo;
+pub use toolbar_stack_demo::ToolbarStackDemo;
 pub use tooltip_demo::TooltipDemo;
 pub use wide_tab_bar_demo::WideTabBarDemo;
 pub use window_control_demo::WindowControlDemo;

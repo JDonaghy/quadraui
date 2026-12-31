@@ -193,7 +193,7 @@ pub(crate) fn enter<B: TextBuffer + ?Sized>(
             engine.curswant = None;
         }
     }
-    vec![Effect::ModeChanged(engine.mode.to_string())]
+    vec![Effect::mode_changed(engine.mode.id())]
 }
 
 /// Leaves Visual mode back to Normal: records `` `< ``/`` `> `` and the
@@ -208,7 +208,7 @@ pub(crate) fn leave<B: TextBuffer + ?Sized>(engine: &mut VimEngine, buf: &B) -> 
     let head = clamp_to_buffer(buf, engine.selections.primary().head);
     engine.mode = Mode::Normal;
     engine.set_primary_cursor(head);
-    vec![Effect::ModeChanged(engine.mode.to_string())]
+    vec![Effect::mode_changed(engine.mode.id())]
 }
 
 /// Sets mode to Normal, recording `gv`'s marks and kind first — what every
@@ -263,7 +263,7 @@ pub(crate) fn reselect<B: TextBuffer + ?Sized>(engine: &mut VimEngine, buf: &B) 
     // doing in Normal mode before `gv` has no bearing on this reselected
     // span.
     engine.curswant = None;
-    vec![Effect::ModeChanged(engine.mode.to_string())]
+    vec![Effect::mode_changed(engine.mode.id())]
 }
 
 /// The active selection's size as `:h visual-repeat` reapplies it —
@@ -318,7 +318,7 @@ pub(crate) fn select_extent<B: TextBuffer + ?Sized>(
     engine.selections = Selections::single(Selection::new(start, Pos::new(end_line, end_col)));
     engine.mode = Mode::Visual(extent.kind);
     engine.curswant = extent.to_eol.then_some(CURSWANT_EOL);
-    vec![Effect::ModeChanged(engine.mode.to_string())]
+    vec![Effect::mode_changed(engine.mode.id())]
 }
 
 // ---------------------------------------------------------------------
@@ -522,17 +522,17 @@ pub(crate) fn handle_visual_key<B: TextBuffer, R: RegisterStore>(
         }
     }
     if engine.mode != before {
-        let name = engine.mode.to_string();
+        let id = engine.mode.id();
         let reported = effects
             .iter()
             .rev()
             .find_map(|e| match e {
-                Effect::ModeChanged(m) => Some(m == &name),
+                Effect::ModeChanged(_) => Some(e.mode_id() == Some(id)),
                 _ => None,
             })
             .unwrap_or(false);
         if !reported {
-            effects.push(Effect::ModeChanged(name));
+            effects.push(Effect::mode_changed(id));
         }
     }
     effects
@@ -929,6 +929,14 @@ fn handle_g_key<B: TextBuffer, R: RegisterStore>(
         // `gv` pressed while *already* in Visual mode (`v$vgvd`-style) just
         // reselects the last-recorded span again, same as from Normal.
         Key::Char('v') => return reselect(engine, buf),
+        // `:h v_gq`/`:h v_gw`: reflow every line the selection touches,
+        // whatever its kind.
+        Key::Char(c @ ('q' | 'w')) => {
+            let op = Op::Format {
+                keep_cursor: c == 'w',
+            };
+            return apply_forced_linewise(engine, buf, ctx, reg, op, None);
+        }
         // Unrecognised (`gq`, `gf`, …) — see `crate::engine`'s own
         // `handle_g_key`.
         Key::Char(c) if crate::engine::is_argument_shaped_key(c) => {
@@ -1731,7 +1739,9 @@ pub(crate) fn block_operator<B: TextBuffer, R: RegisterStore>(
         // never produces `Op::Discard` — an unrecognised Visual `g` command
         // swallows one key through `Pending::Swallow` directly, not through
         // this crate's operator grammar.
-        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Discard => unreachable!(),
+        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Format { .. } | Op::Discard => {
+            unreachable!()
+        }
     }
     effects.push(Effect::UndoGroupEnd);
     effects
@@ -1816,13 +1826,7 @@ mod tests {
     }
 
     fn ctrl(c: char) -> (Key, Modifiers) {
-        (
-            Key::Char(c),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        )
+        (Key::Char(c), Modifiers::CTRL)
     }
 
     fn esc() -> (Key, Modifiers) {
@@ -2290,15 +2294,7 @@ mod tests {
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('V'), Modifiers::default());
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('j'), Modifiers::default());
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('j'), Modifiers::default());
-        engine.handle_key_mod(
-            &mut buf,
-            &ctx,
-            Key::Char('a'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        );
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('a'), Modifiers::CTRL);
 
         assert_eq!(buf.text(), "2\n2\n2");
         assert_eq!(engine.primary_pos(), Pos::new(0, 0));
@@ -2321,15 +2317,7 @@ mod tests {
 
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('j'), Modifiers::default());
-        engine.handle_key_mod(
-            &mut buf,
-            &ctx,
-            Key::Char('d'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        );
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('d'), Modifiers::CTRL);
 
         assert_eq!(buf.text(), before, "Ctrl-D must never delete the selection");
         assert!(
@@ -2349,15 +2337,7 @@ mod tests {
         let ctx = HostContext::default();
 
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
-        engine.handle_key_mod(
-            &mut buf,
-            &ctx,
-            Key::Char('c'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        );
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('c'), Modifiers::CTRL);
 
         assert_eq!(buf.text(), "abc");
         assert_eq!(engine.mode(), Mode::Normal);
@@ -2376,15 +2356,7 @@ mod tests {
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('v'), Modifiers::default());
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('l'), Modifiers::default());
         engine.handle_key_mod(&mut buf, &ctx, Key::Char('r'), Modifiers::default());
-        engine.handle_key_mod(
-            &mut buf,
-            &ctx,
-            Key::Char('d'),
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-        );
+        engine.handle_key_mod(&mut buf, &ctx, Key::Char('d'), Modifiers::CTRL);
 
         assert_eq!(buf.text(), "abc");
         assert!(matches!(engine.mode(), Mode::Visual(_)));
@@ -2396,17 +2368,7 @@ mod tests {
     /// still moves by paragraph — rather than being swallowed.
     #[test]
     fn alt_composed_punctuation_still_moves_by_paragraph_in_visual_mode() {
-        for mods in [
-            Modifiers {
-                alt: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                ctrl: true,
-                alt: true,
-                ..Modifiers::default()
-            },
-        ] {
+        for mods in [Modifiers::ALT, Modifiers::CTRL | Modifiers::ALT] {
             let mut buf = VecBuffer::from_text("a\n\nb\n\nc");
             let ctx = HostContext::default();
             let mut engine = VimEngine::new();
@@ -2430,20 +2392,7 @@ mod tests {
         const CTRL_BOUND: &[char] = &['v', 'a', 'x', 'd', 'u', 'f', 'b', 'e', 'y', 'c', '['];
         let printable: Vec<char> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
 
-        for &mods in &[
-            Modifiers {
-                ctrl: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                alt: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                cmd: true,
-                ..Modifiers::default()
-            },
-        ] {
+        for &mods in &[Modifiers::CTRL, Modifiers::ALT, Modifiers::CMD] {
             for &c in &printable {
                 if mods.ctrl && CTRL_BOUND.contains(&c) {
                     continue;

@@ -259,6 +259,8 @@ pub struct TuiBackend {
     /// cell's `underline_color` back to `Reset` each frame, instead of
     /// leaving behind the colour ConPTY misparses as blink/faint.
     underline_color_supported: bool,
+    /// See [`Self::set_fill_theme_background`].
+    fill_theme_background: bool,
     /// Whether this session's terminal has confirmed Kitty-protocol
     /// graphics-with-Unicode-placeholders support — the boolean half of
     /// [`Self::kitty_graphics`]'s state, paired with the
@@ -293,12 +295,8 @@ pub struct TuiBackend {
     /// anything from).
     #[cfg(feature = "tui-images")]
     image_graphics: super::cell_surface::ImageGraphicsState,
-    /// Single owner of keyboard focus — see [`crate::focus`]'s module
-    /// doc. Mutated by [`Self::set_focus`] (whole-widget focus changes)
-    /// and by the shared Tab/Shift+Tab intercept in
-    /// [`crate::runtime::preprocess_event`] via
-    /// [`crate::runtime::PreprocessBackend::focus_tree_mut`]; read
-    /// elsewhere via [`Backend::focus_tree`].
+    /// Single owner of keyboard focus ([`crate::focus`]'s module doc) —
+    /// mutated by [`Self::set_focus`]/[`Self::set_focus_visible`] and the Tab/Shift+Tab intercept in [`crate::runtime::preprocess_event`]; read via [`Backend::focus_tree`].
     focus_tree: crate::focus::FocusTree,
     /// Thread-safe inbox for [`crate::UiEvent::User`] payloads (issue
     /// #831) — see [`crate::runtime::UserEventQueue`]'s doc. [`Self::waker`]
@@ -443,6 +441,7 @@ impl TuiBackend {
             sgr_pixel_mouse: super::caps::detect_sgr_pixel_mouse(),
             cell_pixel_size: TerminalCellSize::new(1.0, 1.0),
             underline_color_supported: super::caps::detect_underline_color_support(),
+            fill_theme_background: true,
             kitty_graphics_supported: super::caps::detect_kitty_graphics(),
             kitty_graphics_cell_px: None,
             #[cfg(feature = "tui-images")]
@@ -726,6 +725,28 @@ impl TuiBackend {
         }
         for cell in &mut buf.content {
             cell.underline_color = ratatui::style::Color::Reset;
+        }
+    }
+
+    /// Whether every unpainted or `bg: None`/`fg: None` cell resolves to
+    /// the theme's background/foreground (default `true`) or stays at the
+    /// terminal's own default colours. Set via `RunConfig` on a live host.
+    pub fn set_fill_theme_background(&mut self, enabled: bool) {
+        self.fill_theme_background = enabled;
+    }
+
+    /// Resolve every `Reset` fg/bg cell in `buf` to the theme's colours,
+    /// unless [`Self::set_fill_theme_background`] turned that off.
+    pub(crate) fn resolve_reset_cells_to_theme(&self, buf: &mut ratatui::buffer::Buffer) {
+        if !self.fill_theme_background {
+            return;
+        }
+        let fg = super::ratatui_color(self.current_theme.foreground);
+        let bg = super::ratatui_color(self.current_theme.background);
+        let reset = ratatui::style::Color::Reset;
+        for cell in &mut buf.content {
+            cell.fg = if cell.fg == reset { fg } else { cell.fg };
+            cell.bg = if cell.bg == reset { bg } else { cell.bg };
         }
     }
 
@@ -2597,6 +2618,10 @@ impl Backend for TuiBackend {
         self.focus_tree.set_focus(id.map(|id| (id, None)))
     }
 
+    fn set_focus_visible(&mut self, visible: bool) {
+        self.focus_tree.set_focus_visible(visible);
+    }
+
     fn draw_focus_ring(&mut self, rect: QRect) {
         let theme = self.current_theme;
         let Some(frame) = self.current_frame_mut() else {
@@ -2994,6 +3019,9 @@ mod tests {
         fn set_focus(&mut self, id: Option<WidgetId>) -> bool {
             self.focus_tree.set_focus(id.map(|id| (id, None)))
         }
+        fn set_focus_visible(&mut self, visible: bool) {
+            self.focus_tree.set_focus_visible(visible);
+        }
         fn draw_focus_ring(&mut self, _r: QRect) {}
         fn services(&self) -> &dyn PlatformServices {
             &self.services
@@ -3142,11 +3170,13 @@ mod tests {
             id: WidgetId::new("test:data-table-primitive-pilot"),
             columns: vec![
                 crate::Column {
+                    detail: None,
                     title: "Name".to_string(),
                     width: crate::ColumnWidth::Flex(2.0),
                     align: crate::ColumnAlign::Left,
                 },
                 crate::Column {
+                    detail: None,
                     title: "Age".to_string(),
                     width: crate::ColumnWidth::FixedCells(5.0),
                     align: crate::ColumnAlign::Right,
@@ -3177,6 +3207,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -3540,6 +3571,7 @@ mod tests {
             columns: ["a", "b", "c", "d"]
                 .iter()
                 .map(|t| crate::Column {
+                    detail: None,
                     title: (*t).into(),
                     width: crate::ColumnWidth::FixedCells(30.0),
                     align: crate::ColumnAlign::Left,
@@ -3570,6 +3602,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -4682,6 +4715,7 @@ mod tests {
             selected_indices: Vec::new(),
             id: WidgetId::new("table"),
             columns: vec![crate::primitives::data_table::Column {
+                detail: None,
                 title: "Name".into(),
                 width: crate::primitives::data_table::ColumnWidth::Flex(1.0),
                 align: crate::primitives::data_table::ColumnAlign::Left,
@@ -4703,6 +4737,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let table_glyphs =
             crate::primitives::data_table::DataTableGlyphs::new().with_sort_ascending_glyph("^");

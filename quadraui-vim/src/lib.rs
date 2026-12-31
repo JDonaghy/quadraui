@@ -99,6 +99,7 @@ pub mod motion;
 mod operator;
 mod operator_case;
 mod operator_change;
+mod operator_format;
 mod operator_shift_join;
 mod operator_textobj;
 mod register;
@@ -109,8 +110,7 @@ pub mod textobj;
 pub mod vim_regex;
 mod visual;
 
-#[allow(deprecated)] // re-exports `FoldQuery` itself; see its own `#[deprecated]` note.
-pub use engine::FoldQuery;
 pub use engine::{
     default_autoindent, default_display_width, HostContext, HostHooks, Mode, VimEngine, VisualKind,
 };
+pub use operator_shift_join::shift_lines_buffer;

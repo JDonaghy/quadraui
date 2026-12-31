@@ -72,6 +72,17 @@ use toolbar_app::ToolbarApp;
 mod toolbar_button_size_demo;
 use toolbar_button_size_demo::ToolbarButtonSizeDemo;
 
+#[path = "../examples/common/toolbar_combo_demo.rs"]
+mod toolbar_combo_demo;
+use toolbar_combo_demo::ToolbarComboDemo;
+
+#[path = "../examples/common/toolbar_split_demo.rs"]
+mod toolbar_split_demo;
+use toolbar_split_demo::ToolbarSplitDemo;
+#[path = "../examples/common/toolbar_stack_demo.rs"]
+mod toolbar_stack_demo;
+use toolbar_stack_demo::ToolbarStackDemo;
+
 #[path = "../examples/common/toolbar_overflow_demo.rs"]
 mod toolbar_overflow_demo;
 use toolbar_overflow_demo::ToolbarOverflowDemo;
@@ -120,6 +131,9 @@ mod context_menu_style_demo;
 mod controls;
 #[path = "../examples/common/data_table_app.rs"]
 mod data_table_app;
+#[path = "../examples/common/data_table_editing_demo.rs"]
+mod data_table_editing_demo;
+use data_table_editing_demo::DataTableEditingApp;
 #[path = "../examples/common/data_table_text_transform_demo.rs"]
 mod data_table_text_transform_demo;
 #[path = "../examples/common/db_client_app.rs"]
@@ -130,6 +144,11 @@ mod demo;
 mod dialog_table_demo;
 #[path = "../examples/common/diff_view_demo.rs"]
 mod diff_view_demo;
+#[path = "../examples/common/editor_decorations.rs"]
+mod editor_decorations_ex;
+#[path = "../examples/common/editor_embed_demo.rs"]
+mod editor_embed_demo;
+use editor_embed_demo::EditorEmbedApp;
 #[path = "../examples/common/editor_widget.rs"]
 mod editor_widget_ex;
 #[path = "../examples/common/file_dialog_demo.rs"]
@@ -264,6 +283,8 @@ mod toast_actions_app;
 mod toast_app;
 #[path = "../examples/common/tooltip_demo.rs"]
 mod tooltip_demo;
+#[path = "../examples/common/tree_row_actions_demo.rs"]
+mod tree_row_actions_demo;
 #[path = "../examples/common/tree_table_text_transform_demo.rs"]
 mod tree_table_text_transform_demo;
 #[path = "../examples/common/tree_text_transform_demo.rs"]
@@ -365,6 +386,7 @@ use text_transform_demo::TextTransformDemo;
 use toast_actions_app::ToastActionsApp;
 use toast_app::ToastApp;
 use tooltip_demo::TooltipDemo;
+use tree_row_actions_demo::TreeRowActionsDemo;
 use tree_table_text_transform_demo::TreeTableTextTransformDemo;
 use tree_text_transform_demo::TreeTextTransformDemo;
 use wide_tab_bar_demo::WideTabBarDemo;
@@ -3501,6 +3523,49 @@ fn toolbar_button_size_click_large_group_child_fires_from_either_row() {
     }
 }
 
+/// "New"'s `spec.indicator` (a red swatch) tints its icon glyph's own
+/// cell background — the TUI degrade for a colour-button bar a real
+/// row has no spare line to paint under the icon — at both
+/// [`ButtonSize::Normal`] (the initial state) and, after `l` toggles
+/// it, [`ButtonSize::Large`]. "Open", with no `indicator`, keeps the
+/// item's own resting background on its icon cell throughout.
+#[test]
+fn toolbar_button_size_indicator_tints_the_icon_cell_at_both_sizes() {
+    let mut driver = TuiDriver::new(ToolbarButtonSizeDemo::new(), 40, 10);
+    let expect_tinted = |driver: &TuiDriver<ToolbarButtonSizeDemo>| {
+        let (nx, ny) = driver
+            .find("+")
+            .unwrap_or_else(|| panic!("New icon must be visible:\n{}", driver.screen()));
+        let new_bg = driver
+            .style_at(nx as u16, ny as u16)
+            .expect("New icon cell must be on screen")
+            .bg;
+        assert_eq!(
+            new_bg,
+            quadraui::tui::testing::Color::Rgb(220, 20, 20),
+            "New's icon cell must tint with its spec's indicator colour:\n{}",
+            driver.screen()
+        );
+        let (ox, oy) = driver
+            .find("o")
+            .unwrap_or_else(|| panic!("Open icon must be visible:\n{}", driver.screen()));
+        let open_bg = driver
+            .style_at(ox as u16, oy as u16)
+            .expect("Open icon cell must be on screen")
+            .bg;
+        assert_ne!(
+            open_bg,
+            new_bg,
+            "Open carries no indicator, so its icon cell must not share New's tint:\n{}",
+            driver.screen()
+        );
+    };
+
+    expect_tinted(&driver); // ButtonSize::Normal, the initial state.
+    driver.type_char('l');
+    expect_tinted(&driver); // ButtonSize::Large, after the toggle.
+}
+
 // ─── ToolbarOverflowDemo: Clip / Wrap / Menu ────────────────────────────────
 
 /// A 50-column driver makes the demo's (viewport-width/2, floored at 24)
@@ -4753,6 +4818,50 @@ fn data_table_initial_screen_shows_footer_totals() {
     );
 }
 
+/// `Status`' column header carries a muted `detail` ("enum"), painted
+/// after the title with a space between, in a different (dimmer)
+/// foreground and never bold — the TUI half of `Column::detail`'s
+/// contract (`native_surface_paint::paint_header` is the pixel-backend
+/// half).
+#[test]
+fn data_table_header_detail_paints_muted_after_the_title() {
+    use quadraui::tui::testing::Modifier;
+
+    let driver = TuiDriver::new(DataTableApp::new(), 100, 20);
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("Status enum"),
+        "header should show the title and its detail, space-separated:\n{screen}"
+    );
+
+    let (title_x, title_y) = driver
+        .find("Status")
+        .unwrap_or_else(|| panic!("'Status' header should paint:\n{screen}"));
+    let (detail_x, detail_y) = driver
+        .find("enum")
+        .unwrap_or_else(|| panic!("'enum' detail should paint:\n{screen}"));
+
+    let title_style = driver
+        .style_at(title_x as u16, title_y as u16)
+        .expect("title cell should be on screen");
+    let detail_style = driver
+        .style_at(detail_x as u16, detail_y as u16)
+        .expect("detail cell should be on screen");
+
+    assert!(
+        title_style.modifiers.contains(Modifier::BOLD),
+        "the header title paints bold, as before"
+    );
+    assert!(
+        !detail_style.modifiers.contains(Modifier::BOLD),
+        "the muted detail must not paint bold like the title"
+    );
+    assert_ne!(
+        title_style.fg, detail_style.fg,
+        "the detail's muted foreground must differ from the title's"
+    );
+}
+
 #[test]
 fn data_table_small_plugin_panel_paints_header_above_body_rows() {
     // Mirrors a consumer embedding `DataTable` in a short results/plugin
@@ -5234,6 +5343,66 @@ fn data_table_h_scrolled_body_click_selects_the_row_under_the_cursor() {
         after.contains(&format!("row {expected_row} / 20")),
         "a body click while h-scrolled should select the row it landed on \
          (expected row {expected_row}):\n{after}"
+    );
+}
+
+// ─── DataTableEditingApp: keyboard-triggered inline cell edit ──────────────
+//
+// `DataTableEditingApp` seeds `DataTable::editing` itself in answer to
+// `CellEditRequested`, the same `CellGrid::editing` request/seed handshake:
+// F2 at the keyboard cursor requests an edit, typing edits the buffer,
+// Enter/Tab commit it into the table's own rows, Escape cancels.
+
+#[test]
+fn data_table_editing_f2_edits_and_enter_commits_the_cell() {
+    let mut driver = TuiDriver::new(DataTableEditingApp::new(), 40, 8);
+    let (x, y) = driver
+        .find("Ada")
+        .unwrap_or_else(|| panic!("Ada Lovelace row not painted:\n{}", driver.screen()));
+    driver.click(x, y);
+
+    driver.press_named(NamedKey::F(2));
+    assert!(
+        driver.screen_contains("editing"),
+        "the status bar should say an edit is in progress once F2 seeds it:\n{}",
+        driver.screen()
+    );
+
+    driver.type_char('!');
+    driver.press_named(NamedKey::Enter);
+
+    let after = driver.screen();
+    assert!(
+        after.contains("!Ada Lovelace"),
+        "Enter should commit the edited text (typed at the seeded caret, \
+         byte offset 0) into the cell:\n{after}"
+    );
+    assert!(
+        after.contains("committed"),
+        "the status bar should confirm the commit:\n{after}"
+    );
+}
+
+#[test]
+fn data_table_editing_escape_cancels_leaving_the_cell_unchanged() {
+    let mut driver = TuiDriver::new(DataTableEditingApp::new(), 40, 8);
+    let (x, y) = driver
+        .find("Ada")
+        .unwrap_or_else(|| panic!("Ada Lovelace row not painted:\n{}", driver.screen()));
+    driver.click(x, y);
+    driver.press_named(NamedKey::F(2));
+    driver.type_char('!');
+
+    driver.press_named(NamedKey::Escape);
+
+    let after = driver.screen();
+    assert!(
+        after.contains("Ada Lovelace") && !after.contains("!Ada"),
+        "Escape should cancel the edit, leaving the cell's text untouched:\n{after}"
+    );
+    assert!(
+        after.contains("cancelled"),
+        "the status bar should confirm the cancel:\n{after}"
     );
 }
 
@@ -7965,95 +8134,82 @@ fn controls_n_switches_the_icon_to_its_nerd_font_glyph() {
     );
 }
 
-// ─── MarkdownDemo: headings + fenced code render correctly ────────────────
+// ─── MarkdownDemo: heading, nested list, table, link, wrap, scroll ────────
 //
-// `MarkdownDemo::render` pushes a fixed markdown document through
-// `render_markdown_to_styled` into a `RichTextPopup`. The adapter strips
-// heading `#` markers down to plain text, renders the fenced code block's
-// opening fence as a dim `lang` header (the ` ``` ` markers themselves are
-// never shown), and prefixes code content lines with the `┃` rail glyph
-// (see `compose::markdown`'s doc table). This test pins that contract at
-// the whole-example level: a regression in the adapter or a dropped
-// `render_markdown_to_styled` call in `MarkdownDemo::render` would surface
-// here even though the primitive-level adapter tests still pass.
+// `MarkdownDemo::render` paints a `Markdown` widget over the full
+// viewport. This test pins that contract at the whole-example level: a
+// regression in the widget or a dropped widget registration in
+// `MarkdownDemo::frame_tree` would surface here even though the
+// primitive-level widget-contract tests still pass.
 
 #[test]
-fn markdown_demo_renders_headings_and_fenced_code_block() {
+fn markdown_demo_renders_heading_list_table_and_link() {
     let driver = TuiDriver::new(MarkdownDemo::new(), 100, 30);
     let screen = driver.screen();
 
-    // Headings: '#' markers stripped, text kept.
     assert!(
-        screen.contains("Markdown adapter demo"),
-        "H1 text should render:\n{screen}"
+        screen.contains("Markdown widget demo"),
+        "the heading's text should render:\n{screen}"
     );
     assert!(
-        screen.contains("Headings scale up"),
-        "H2 text should render:\n{screen}"
+        screen.contains('\u{2022}') && screen.contains('\u{25E6}') && screen.contains('\u{25AA}'),
+        "all three nested-list marker glyphs should render:\n{screen}"
     );
     assert!(
-        screen.contains("And down again"),
-        "H3 text should render:\n{screen}"
-    );
-
-    // Fenced code block: language header + code-rail-prefixed content,
-    // fence markers themselves never shown.
-    assert!(
-        screen.contains("rust"),
-        "opening fence's language tag should render as a header:\n{screen}"
+        screen.contains("alpha") && screen.contains("beta"),
+        "the table's body cells should render:\n{screen}"
     );
     assert!(
-        screen.contains('┃'),
-        "code content lines should carry the code-rail glyph:\n{screen}"
+        screen.contains('\u{2502}') && screen.contains('\u{251c}'),
+        "the table should paint box-drawing borders, not raw |---| syntax:\n{screen}"
     );
     assert!(
-        screen.contains("fn main"),
-        "code block content should render verbatim:\n{screen}"
+        !screen.lines().any(|l| l.contains("---")),
+        "the raw markdown table separator must never paint:\n{screen}"
     );
     assert!(
-        !screen.contains("```"),
-        "fence delimiters themselves must never appear in the rendered output:\n{screen}"
+        screen.contains("the quadraui repo"),
+        "the link's text should render:\n{screen}"
     );
 }
 
-// `f` toggles `MarkdownDemo::font_role` between the chrome
-// font (plain `draw_rich_text_popup`) and the editor font
-// (`draw_rich_text_popup_with_font_role`). TUI has one font per cell and
-// ignores the role (see `Backend::draw_rich_text_popup_with_font_role`'s
-// default body), so this only proves the key is wired and the popup still
-// renders its content after toggling — it is not a visual font assertion,
-// which belongs to the per-backend pixel tests in `gtk`/`macos`/`win`.
 #[test]
-fn markdown_demo_f_toggles_font_role_without_losing_content() {
+fn markdown_demo_click_on_the_link_reports_its_url() {
     let mut driver = TuiDriver::new(MarkdownDemo::new(), 100, 30);
-
-    let reaction = driver.dispatch(UiEvent::KeyPressed {
-        key: Key::Char('f'),
-        modifiers: Modifiers::default(),
-        repeat: false,
-    });
-    assert_eq!(
-        reaction,
-        Reaction::Redraw,
-        "toggling the font role should request a redraw"
-    );
-
-    let after = driver.screen();
+    let (x, y) = driver
+        .find("the quadraui repo")
+        .expect("the link's text is painted somewhere on screen");
+    driver.click(x, y);
     assert!(
-        after.contains("Markdown adapter demo"),
-        "content should still render after toggling to the editor font role:\n{after}"
+        driver
+            .app()
+            .clicked_links
+            .iter()
+            .any(|url| url == "https://example.com/quadraui"),
+        "a click on the link should report its URL: {:?}",
+        driver.app().clicked_links
     );
+}
 
-    // Toggle back — must still render (round-trips cleanly).
-    driver.dispatch(UiEvent::KeyPressed {
-        key: Key::Char('f'),
-        modifiers: Modifiers::default(),
-        repeat: false,
-    });
-    let back = driver.screen();
+#[test]
+fn markdown_demo_wheel_scrolls_to_the_documents_last_line() {
+    let mut driver = TuiDriver::new(MarkdownDemo::new(), 40, 8);
     assert!(
-        back.contains("Markdown adapter demo"),
-        "content should still render after toggling back to the chrome font role:\n{back}"
+        !driver.screen_contains("END-OF-DOCUMENT"),
+        "the last line should not be visible before scrolling:\n{}",
+        driver.screen()
+    );
+    for _ in 0..200 {
+        driver.dispatch(UiEvent::Scroll {
+            widget: None,
+            position: Point::new(2.0, 2.0),
+            delta: quadraui::ScrollDelta { x: 0.0, y: -1.0 },
+        });
+    }
+    assert!(
+        driver.screen_contains("END-OF-DOCUMENT"),
+        "scrolling all the way down should reach the document's last line:\n{}",
+        driver.screen()
     );
 }
 
@@ -11815,6 +11971,21 @@ mod three_widget_focus_demo {
         fn paint(&self, layout: &Rect, surface: &mut dyn PaintSurface, _env: &quadraui::PaintEnv) {
             surface.surface_draw_text_run(*layout, self.label, Color::rgb(255, 255, 255));
         }
+
+        fn paint_cells(
+            &self,
+            layout: &Rect,
+            cells: &mut dyn quadraui::CellSurface,
+            _env: &quadraui::PaintEnv,
+        ) {
+            cells.put_str_clipped(
+                layout.x as u16,
+                layout.y as u16,
+                self.label,
+                layout.width as u16,
+                quadraui::CellSurfaceStyle::default(),
+            );
+        }
     }
 
     impl Interactive for LabelWidget {
@@ -12000,9 +12171,92 @@ mod three_widget_focus_demo {
             }
         }
     }
+
+    /// Two [`LabelWidget`]s, both tab stops and both named in
+    /// [`AppLogic::frame_tree`] (so a `MouseDown` reaches the generic
+    /// click-to-focus the same way [`SingleWidgetFocusDemo`] does) — the
+    /// fixture `runtime::focused_stop_rect`'s painted-ring driver test
+    /// needs a real focus *move* for: with only one stop, landing on the
+    /// stop it already occupies isn't a change `FocusTree::focus_next`
+    /// reports, so nothing re-renders between the click and the `Tab` and
+    /// the test couldn't observe the ring either way.
+    pub struct TwoWidgetClickFocusDemo;
+
+    impl TwoWidgetClickFocusDemo {
+        pub fn new() -> Self {
+            Self
+        }
+
+        fn stops() -> [(WidgetId, Rect, &'static str); 2] {
+            [
+                (
+                    WidgetId::new("widget-a"),
+                    Rect::new(0.0, 0.0, 15.0, 1.0),
+                    "widget-a",
+                ),
+                (
+                    WidgetId::new("widget-b"),
+                    Rect::new(0.0, 1.0, 15.0, 1.0),
+                    "widget-b",
+                ),
+            ]
+        }
+
+        /// [`Self::stops`]'s widgets as a [`ScreenLayout`] — shared by
+        /// [`AppLogic::render`] and [`AppLogic::frame_tree`] so the two
+        /// stay the same layout by construction, not by two hand-kept
+        /// copies.
+        fn layout() -> ScreenLayout {
+            let mut frame = ScreenLayout::new();
+            for (id, rect, label) in Self::stops() {
+                frame.push(Surface::Widget {
+                    rect,
+                    widget: Box::new(LabelWidget { id, label }),
+                });
+            }
+            frame
+        }
+    }
+
+    impl AppLogic for TwoWidgetClickFocusDemo {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            Self::layout().draw(backend);
+        }
+
+        fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+            Self::stops()
+                .into_iter()
+                .map(|(id, rect, _)| (id, rect))
+                .collect()
+        }
+
+        fn frame_tree(&self, _area: ()) -> quadraui::FrameTree {
+            Self::layout().into_frame_tree()
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            match event {
+                UiEvent::KeyPressed {
+                    key: Key::Char('q'),
+                    ..
+                } => Reaction::Exit,
+                // Redraw on every `FocusChanged`, matching
+                // `examples/common/focus_demo.rs`'s own `AppLogic::handle` —
+                // the TUI driver's `dispatch` only repaints on a
+                // `Reaction::Redraw` outcome, and a `Tab` that moves focus
+                // must repaint so its test can observe the ring.
+                UiEvent::FocusChanged(_) => Reaction::Redraw,
+                _ => Reaction::Continue,
+            }
+        }
+    }
 }
 
-use three_widget_focus_demo::{SingleWidgetFocusDemo, ThreeWidgetFocusDemo};
+use three_widget_focus_demo::{
+    SingleWidgetFocusDemo, ThreeWidgetFocusDemo, TwoWidgetClickFocusDemo,
+};
 
 fn three_widget_focus_driver() -> TuiDriver<ThreeWidgetFocusDemo> {
     TuiDriver::new(ThreeWidgetFocusDemo::new(), 20, 4)
@@ -12010,6 +12264,10 @@ fn three_widget_focus_driver() -> TuiDriver<ThreeWidgetFocusDemo> {
 
 fn single_widget_focus_driver() -> TuiDriver<SingleWidgetFocusDemo> {
     TuiDriver::new(SingleWidgetFocusDemo::new(), 20, 4)
+}
+
+fn two_widget_click_focus_driver() -> TuiDriver<TwoWidgetClickFocusDemo> {
+    TuiDriver::new(TwoWidgetClickFocusDemo::new(), 20, 4)
 }
 
 /// Tab order across three `Surface::Widget`s, the middle one declaring
@@ -12094,6 +12352,56 @@ fn tab_shows_the_focus_ring_and_a_click_on_the_focused_widget_hides_it() {
     assert!(
         !driver.backend().focus_tree().is_focus_visible(),
         "a mouse click hides the ring even though focus didn't move:\n{}",
+        driver.screen()
+    );
+}
+
+/// The painted counterpart of the `is_focus_visible` state assertions
+/// above: a mouse click on a focusable widget must not actually paint the
+/// focus ring, and a subsequent keyboard `Tab` must. Each widget's rect is
+/// exactly one row tall, so `draw_focus_ring`'s `h == 1` case rasterises
+/// the TUI ring as an underline across the row rather than a box —
+/// `style_at` reads that modifier directly, the same way
+/// `tab_mnemonics_demo_strips_the_ampersand_and_underlines_the_mnemonic`
+/// reads a mnemonic underline.
+#[test]
+fn click_focuses_without_painting_the_ring_but_tab_does() {
+    use quadraui::tui::testing::Modifier;
+
+    let mut driver = two_widget_click_focus_driver();
+
+    driver.click(1.0, 0.0);
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&quadraui::WidgetId::new("widget-a")),
+        "the click must focus widget-a:\n{}",
+        driver.screen()
+    );
+    let after_click = driver
+        .style_at(1, 0)
+        .expect("widget-a's cell is inside the screen");
+    assert!(
+        !after_click.modifiers.contains(Modifier::UNDERLINED),
+        "a mouse click must not paint the focus ring:\n{}",
+        driver.screen()
+    );
+
+    // Tab moves focus on to widget-b — a real change, so this frame
+    // actually repaints, unlike the single-stop case where Tab lands back
+    // on the same stop and nothing re-renders.
+    driver.press_named(NamedKey::Tab);
+    assert_eq!(
+        driver.backend().focus_tree().focused_id(),
+        Some(&quadraui::WidgetId::new("widget-b")),
+        "Tab must move focus to widget-b:\n{}",
+        driver.screen()
+    );
+    let after_tab = driver
+        .style_at(1, 1)
+        .expect("widget-b's cell is inside the screen");
+    assert!(
+        after_tab.modifiers.contains(Modifier::UNDERLINED),
+        "a keyboard Tab must paint the focus ring:\n{}",
         driver.screen()
     );
 }
@@ -15081,6 +15389,293 @@ fn editor_widget_vscode_whole_line_copy_pastes_as_a_line_through_the_runtime() {
     assert_eq!(rows, 2, "{}", driver.screen());
 }
 
+// ─── EditorEmbedApp: EditorWidget in a plain AppLogic host (no View) ───────
+
+/// Clicking a top-level menu label opens its dropdown — the painted File
+/// menu reaching `AppMenu::handle_ui_event`, independent of the editor
+/// below it.
+#[test]
+fn editor_embed_file_menu_opens_its_dropdown() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    let (x, y) = driver
+        .find("File")
+        .unwrap_or_else(|| panic!("File menu label should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+    assert!(
+        driver.screen_contains("Open"),
+        "clicking File should open its dropdown:\n{}",
+        driver.screen()
+    );
+}
+
+/// File/Open swaps in the second sample buffer through
+/// `EditorWidget::set_text`, the host's own job — the editor itself
+/// never touches storage.
+#[test]
+fn editor_embed_open_swaps_the_sample_buffer() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    assert!(driver.screen_contains("greeting"), "{}", driver.screen());
+
+    let (x, y) = driver.find("File").expect("File menu label painted");
+    driver.click(x, y);
+    let (x, y) = driver.find("Open").expect("Open item painted");
+    driver.click(x, y);
+
+    assert!(
+        driver.screen_contains("helper"),
+        "File/Open should swap in the second sample buffer:\n{}",
+        driver.screen()
+    );
+    assert!(!driver.screen_contains("greeting"), "{}", driver.screen());
+}
+
+/// File/Save reads `EditorWidget::text` and reports its length — this
+/// host's own "save", with no file I/O inside the widget.
+#[test]
+fn editor_embed_save_reports_the_document_length() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    let len = driver.app().editor.text().len();
+
+    let (x, y) = driver.find("File").expect("File menu label painted");
+    driver.click(x, y);
+    let (x, y) = driver.find("Save").expect("Save item painted");
+    driver.click(x, y);
+
+    assert!(
+        driver.screen_contains(&format!("saved {len} chars")),
+        "{}",
+        driver.screen()
+    );
+}
+
+/// Edit/Find drives `EditorWidget::find` by id, independent of the
+/// active (vim) keymap, and selects the match it lands on.
+#[test]
+fn editor_embed_find_selects_a_match_and_reports_its_position() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+
+    let (x, y) = driver.find("Edit").expect("Edit menu label painted");
+    driver.click(x, y);
+    let (x, y) = driver.find("Find").expect("Find item painted");
+    driver.click(x, y);
+
+    assert!(
+        driver.screen_contains("found at"),
+        "Edit/Find should report where it landed:\n{}",
+        driver.screen()
+    );
+}
+
+/// View/Toggle runs the `"keymap.toggle"` command by id
+/// (`EditorWidget::run_command`), switching from vim to VS Code keys.
+#[test]
+fn editor_embed_view_toggle_switches_the_keymap() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    assert_eq!(driver.app().editor.keymap_name(), "vim");
+
+    let (x, y) = driver.find("View").expect("View menu label painted");
+    driver.click(x, y);
+    let (x, y) = driver.find("Toggle").expect("Toggle item painted");
+    driver.click(x, y);
+
+    assert_eq!(driver.app().editor.keymap_name(), "vscode");
+    assert!(
+        driver.screen_contains("keymap: vscode"),
+        "{}",
+        driver.screen()
+    );
+}
+
+/// A key the menu doesn't consume reaches the editor through
+/// `EditorWidget::handle_ui_event` — this host's one call for routing
+/// an event with no `View`/`FrameTree` of its own.
+#[test]
+fn editor_embed_keys_reach_the_editor_through_handle_ui_event() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    driver.type_char('i');
+    driver.type_char('x');
+    assert!(
+        driver.app().editor.text().starts_with("xfn main"),
+        "typing after 'i' should insert through handle_ui_event: {:?}",
+        driver.app().editor.text()
+    );
+}
+
+/// `Ctrl-Q` quits, same convention as every other `EditorWidget` demo.
+#[test]
+fn editor_embed_ctrl_q_exits() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    driver.ctrl_char('q');
+    assert!(driver.exited(), "Ctrl-Q should exit the embed demo");
+}
+
+/// A click inside the editor's own rect reaches `EditorWidget` through
+/// `handle_ui_event`'s pointer translation (no `View`/`FrameTree` of its
+/// own resolves it first) and places the cursor where it landed.
+#[test]
+fn editor_embed_click_inside_the_editor_moves_the_cursor() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    let (x, y) = driver
+        .find("greeting")
+        .unwrap_or_else(|| panic!("\"greeting\" should be painted:\n{}", driver.screen()));
+    driver.click(x, y);
+    let head = driver
+        .app()
+        .editor
+        .selections()
+        .expect("a session view")
+        .primary()
+        .head;
+    assert_eq!(
+        (head.line, head.col),
+        (1, 8),
+        "clicking \"greeting\" should place the cursor on its first \
+         character:\n{}",
+        driver.screen()
+    );
+}
+
+/// A wheel gesture over the editor's own rect scrolls it, through the
+/// same pointer translation — `Editor::handle`'s own wheel arm carries no
+/// bounds check of its own, so `handle_ui_event_at` applies one before
+/// routing it there.
+#[test]
+fn editor_embed_wheel_scroll_moves_the_viewport() {
+    let mut driver = TuiDriver::new(EditorEmbedApp::new(), 80, 20);
+    let lines: Vec<String> = (0..40).map(|n| format!("line{n}")).collect();
+    driver.app_mut().editor.set_text(&lines.join("\n"));
+    driver.render();
+    assert!(driver.screen_contains("line0"), "{}", driver.screen());
+
+    // Inside the editor's own rect (below the menu bar's row 0, above
+    // the status bar's last row) — a position the demo's own
+    // `editor_rect` would place a real pointer at.
+    for _ in 0..15 {
+        driver.dispatch(UiEvent::Scroll {
+            widget: None,
+            delta: quadraui::ScrollDelta { x: 0.0, y: -1.0 },
+            position: Point::new(5.0, 5.0),
+        });
+    }
+
+    assert!(
+        !driver.screen_contains("line0"),
+        "scrolling down should move \"line0\" off the top of the viewport:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("line39"),
+        "scrolling down far enough should reach the document's last line:\n{}",
+        driver.screen()
+    );
+}
+
+// ─── EditorDecorationsDemo: quadraui_editor::decorations through EditorWidget ──
+
+fn editor_decorations_driver(
+) -> TuiDriver<quadraui::app::Run<editor_decorations_ex::EditorDecorationsDemo>> {
+    TuiDriver::new(
+        quadraui::app::Run::new(editor_decorations_ex::EditorDecorationsDemo::new()),
+        40,
+        8,
+    )
+}
+
+#[test]
+fn editor_decorations_paint_and_shift_with_an_edit_above_them() {
+    let mut driver = editor_decorations_driver();
+    // The two `click()`s below land a row apart but inside the double-click
+    // detector's 1.5-cell radius — without this they'd fold into a
+    // double-click (word-select) instead of two plain single clicks.
+    driver.set_double_click_folding(false);
+    let theme = quadraui::Theme::default();
+    let find =
+        |driver: &TuiDriver<quadraui::app::Run<editor_decorations_ex::EditorDecorationsDemo>>,
+         needle: &str| {
+            let (x, y) = driver
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} painted"));
+            (x as u16, y as u16)
+        };
+
+    // Clicking the open brace both focuses the editor and places the
+    // cursor on it — `Editor::bracket_match_positions` needs it there,
+    // and `EditorDecorationsDemo::new`'s own seeded cursor doesn't
+    // survive a later click moving it anyway.
+    let (brace_x, brace_row) = find(&driver, "{");
+    driver.click(brace_x as f32, brace_row as f32);
+
+    assert!(driver.screen_contains("●"), "{}", driver.screen());
+    let (_, bad_row) = find(&driver, "bad");
+    let (_, ok_row) = find(&driver, "ok");
+    let (close_x, close_row) = find(&driver, "}");
+
+    assert_eq!(
+        driver.style_at(0, bad_row).expect("gutter cell").fg,
+        quadraui::tui::ratatui_color(theme.diagnostic_error),
+        "the diagnostic's own gutter glyph before the edit"
+    );
+    assert_eq!(
+        driver.style_at(0, ok_row).expect("gutter cell").fg,
+        quadraui::tui::ratatui_color(theme.git_modified),
+        "the gutter sign's own line-number tint before the edit"
+    );
+    // The open brace itself is under the block cursor, which paints its
+    // own `theme.cursor` background over whatever's there — the close
+    // brace is the one cell that shows the bracket-match tint unmasked.
+    assert_eq!(
+        driver.style_at(close_x, close_row).expect("brace cell").bg,
+        quadraui::tui::ratatui_color(theme.bracket_match_bg),
+        "the bracket-match highlight on the close brace before the edit"
+    );
+
+    // vim `O` opens a new, empty line above the cursor's own line (the
+    // cursor starts parked on the opening brace) — every line below,
+    // and every decoration anchored to one, shifts down by one.
+    driver.type_char('O');
+    driver.press_named(NamedKey::Escape);
+
+    let (_, bad_row_after) = find(&driver, "bad");
+    let (_, ok_row_after) = find(&driver, "ok");
+    assert_eq!(
+        bad_row_after,
+        bad_row + 1,
+        "the diagnostic's own line moved down by one"
+    );
+    assert_eq!(
+        ok_row_after,
+        ok_row + 1,
+        "the gutter sign's own line moved down by one"
+    );
+    assert_eq!(
+        driver.style_at(0, bad_row_after).expect("gutter cell").fg,
+        quadraui::tui::ratatui_color(theme.diagnostic_error),
+        "the diagnostic followed the text it's anchored to"
+    );
+    assert_eq!(
+        driver.style_at(0, ok_row_after).expect("gutter cell").fg,
+        quadraui::tui::ratatui_color(theme.git_modified),
+        "the gutter sign followed the text it's anchored to"
+    );
+
+    // Bracket match is a pure function of the cursor position, not an
+    // anchored layer — clicking back onto the (now-shifted) open brace
+    // re-finds the same pair one row lower than before.
+    let (brace_x_after, brace_row_after) = find(&driver, "{");
+    let (close_x_after, close_row_after) = find(&driver, "}");
+    assert_eq!(brace_row_after, brace_row + 1);
+    assert_eq!(close_row_after, close_row + 1);
+    driver.click(brace_x_after as f32, brace_row_after as f32);
+    assert_eq!(
+        driver
+            .style_at(close_x_after, close_row_after)
+            .expect("brace cell")
+            .bg,
+        quadraui::tui::ratatui_color(theme.bracket_match_bg),
+        "its match followed the close brace to its own new line"
+    );
+}
+
 // ─── DbClientApp: Beekeeper-Studio-shaped SQL client showcase ──────────────
 //
 // One end-to-end pass over the shape the showcase exists to prove: the
@@ -16281,6 +16876,39 @@ fn editor_widget_searches_with_incremental_highlight_and_n_repeats() {
     assert_eq!(sel.head, quadraui_text::Pos::new(1, 8), "{sel:?}");
 }
 
+#[test]
+fn editor_widget_shows_the_search_prompt_while_typed_in_visual_mode() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('v');
+    assert!(
+        driver.screen_contains("-- Visual --"),
+        "{}",
+        driver.screen()
+    );
+    driver.type_char('/');
+    // The same built-in prompt line Normal mode shows must paint here
+    // too, live, while the pattern is typed.
+    assert!(driver.screen_contains("/"), "{}", driver.screen());
+    for c in "greeting".chars() {
+        driver.type_char(c);
+    }
+    assert!(driver.screen_contains("/greeting"), "{}", driver.screen());
+
+    driver.press_named(NamedKey::Enter);
+    assert!(!driver.screen_contains("/greeting"), "prompt should close");
+    // Submitting from Visual mode stays in Visual, extending the
+    // selection to the match rather than leaving it the way `:` does.
+    assert!(
+        driver.screen_contains("-- Visual --"),
+        "{}",
+        driver.screen()
+    );
+    let sel = *driver.app().editor.selections().expect("view").primary();
+    assert_eq!(sel.anchor, quadraui_text::Pos::new(0, 0));
+    assert_eq!(sel.head, quadraui_text::Pos::new(1, 8), "{sel:?}");
+}
+
 // ─── SyntaxDemo: `EditorWidget::with_language` over quadraui-syntax ────────
 
 #[cfg(feature = "syntax")]
@@ -17333,31 +17961,50 @@ fn db_client_app_er_diagram_card_keeps_a_crisp_border_when_partly_scrolled_out_o
     driver.press_named(NamedKey::Enter);
 
     // Zoom in anchored near the top of the canvas, repeatedly — this
-    // reliably pans a card's header above the canvas's own top edge
-    // while leaving its body partly visible, the scenario that used to
-    // drop the border entirely.
-    let center = Point::new(65.0, 22.0);
+    // pans cards' headers above the canvas's own top edge while their
+    // bodies stay partly visible, the scenario that used to drop the
+    // border entirely. Exactly which step leaves a card straddling the
+    // edge depends on the canvas's height (the fit-to-view zoom it
+    // starts from), so the border is checked after every step for as
+    // long as a pk marker is still on screen, rather than once after a
+    // fixed step count. The anchor is placed relative to the canvas's
+    // own hint row, so it lands on the same canvas point whatever
+    // height the shell chrome above it takes.
+    let (_, hint_y) = driver.find("Drag to pan").unwrap_or_else(|| {
+        panic!(
+            "the ER diagram's hint row should be painted:\n{}",
+            driver.screen()
+        )
+    });
+    let center = Point::new(65.0, hint_y + 18.0);
+    let mut zoomed_steps_with_pk = 0;
     for _ in 0..10 {
         driver.dispatch(UiEvent::Scroll {
             widget: None,
             delta: quadraui::ScrollDelta { x: 0.0, y: 1.0 },
             position: center,
         });
+        if driver.find("🔑").is_none() {
+            break;
+        }
+        zoomed_steps_with_pk += 1;
+        let screen = driver.screen();
+        assert!(
+            screen.contains('┌')
+                || screen.contains('└')
+                || screen.contains('┐')
+                || screen.contains('┘'),
+            "a table card's border should still paint as real box-drawing \
+             glyphs after {zoomed_steps_with_pk} zoom step(s), with cards \
+             only partly visible, not vanish entirely:\n{screen}"
+        );
     }
-
-    let screen = driver.screen();
     assert!(
-        driver.find("🔑").is_some(),
-        "a pk marker should still be on screen after zooming in:\n{screen}"
-    );
-    assert!(
-        screen.contains('┌')
-            || screen.contains('└')
-            || screen.contains('┐')
-            || screen.contains('┘'),
-        "a table card's border should still paint as real box-drawing \
-         glyphs after zooming such that it is only partly visible, not \
-         vanish entirely:\n{screen}"
+        zoomed_steps_with_pk >= 5,
+        "a pk marker should stay on screen through several zoom steps, \
+         or the scenario never reaches a partly-visible card (lasted \
+         {zoomed_steps_with_pk} step(s)):\n{}",
+        driver.screen()
     );
 }
 
@@ -17836,4 +18483,441 @@ fn cascade_titlebar_demo_click_close_button_toggles_the_status_message() {
     driver.click(x, y);
 
     assert!(driver.screen_contains("closed"), "{}", driver.screen());
+}
+
+// ─── ToolbarSplitDemo: split buttons and a grouped pull-down ────────────────
+
+fn toolbar_split_driver() -> TuiDriver<ToolbarSplitDemo> {
+    let mut driver = TuiDriver::new(ToolbarSplitDemo::new(), 80, 8);
+    driver.set_double_click_folding(false);
+    driver
+}
+
+/// The Large Paste stacks its icon over `Paste ▾`; the grouped splits
+/// paint their `│▾` chevron, and the grouped pull-down its label and `▾`.
+#[test]
+fn toolbar_split_paints_every_split_with_a_chevron() {
+    let driver = toolbar_split_driver();
+    let screen = driver.screen();
+    assert!(driver.screen_contains("Paste ▾"), "{screen}");
+    assert!(driver.screen_contains("S Sum │▾"), "{screen}");
+    assert!(driver.screen_contains("^ Sort │▾"), "{screen}");
+    assert!(driver.screen_contains("Find ▾"), "{screen}");
+}
+
+/// A split's body runs its action; its chevron requests its menu — the
+/// same split, two routed events.
+#[test]
+fn toolbar_split_body_and_chevron_route_different_events() {
+    let mut driver = toolbar_split_driver();
+    let sum = driver.find_bounds("S Sum │▾").expect("Sum paints");
+    driver.click(sum.x + 2.0, sum.y);
+    assert_eq!(
+        driver.app().last_message,
+        "ran demo:sum",
+        "{}",
+        driver.screen()
+    );
+    driver.click(sum.x + sum.width - 1.0, sum.y);
+    assert_eq!(
+        driver.app().last_message,
+        "menu for demo:sum (3 items)",
+        "{}",
+        driver.screen()
+    );
+}
+
+/// A Large split's icon row runs Paste; its `Paste ▾` row opens the menu.
+#[test]
+fn toolbar_split_large_paste_splits_on_its_rows() {
+    let mut driver = toolbar_split_driver();
+    let label = driver.find_bounds("Paste ▾").expect("Paste paints");
+    driver.click(label.x, label.y - 1.0);
+    assert_eq!(
+        driver.app().last_message,
+        "ran demo:paste",
+        "{}",
+        driver.screen()
+    );
+    driver.click(label.x, label.y);
+    assert_eq!(
+        driver.app().last_message,
+        "menu for demo:paste (2 items)",
+        "{}",
+        driver.screen()
+    );
+}
+
+/// The pull-down inside the Editing group opens its menu.
+#[test]
+fn toolbar_split_grouped_menu_button_requests_its_menu() {
+    let mut driver = toolbar_split_driver();
+    let (x, y) = driver.find("Find").expect("Find paints");
+    driver.click(x, y);
+    assert_eq!(
+        driver.app().last_message,
+        "menu for demo:find (3 items)",
+        "{}",
+        driver.screen()
+    );
+}
+
+// ─── ToolbarComboDemo: Font / Size / Number-format dropdown combos ──────────
+
+fn toolbar_combo_driver() -> TuiDriver<ToolbarComboDemo> {
+    let mut driver = TuiDriver::new(ToolbarComboDemo::new(), 80, 16);
+    driver.set_double_click_folding(false);
+    driver
+}
+
+/// Every combo paints as a bracketed `[value ▾]` cell.
+#[test]
+fn toolbar_combo_paints_bracketed_value_cells() {
+    let driver = toolbar_combo_driver();
+    let screen = driver.screen();
+    assert!(driver.screen_contains("[Calibri"), "{screen}");
+    assert!(driver.screen_contains("[11"), "{screen}");
+    assert!(driver.screen_contains("[General"), "{screen}");
+    assert!(driver.screen_contains(" ▾]"), "{screen}");
+}
+
+/// Clicking the Font combo opens its popup list (every font, not only
+/// the current one); clicking a row commits it under the combo's id.
+#[test]
+fn toolbar_combo_pick_from_popup_commits_under_the_item_id() {
+    let mut driver = toolbar_combo_driver();
+    let (x, y) = driver.find("[Calibri").expect("Font combo paints");
+    driver.click(x + 1.0, y);
+    assert_eq!(driver.app().last_message, "opened demo:font");
+    assert!(driver.screen_contains("Courier New"), "{}", driver.screen());
+    assert!(driver.screen_contains("Verdana"), "{}", driver.screen());
+
+    let (gx, gy) = driver.find("Georgia").expect("list row paints");
+    driver.click(gx, gy);
+    assert_eq!(
+        driver.app().last_message,
+        "demo:font = Georgia",
+        "{}",
+        driver.screen()
+    );
+    assert_eq!(driver.app().value("demo:font"), "Georgia");
+    assert!(driver.screen_contains("[Georgia"), "{}", driver.screen());
+    assert!(!driver.screen_contains("Verdana"), "{}", driver.screen());
+}
+
+/// Typing into the editable Size combo reports each edit and Enter
+/// commits the typed value — one not in the list.
+#[test]
+fn toolbar_combo_typed_size_commits_under_the_item_id() {
+    let mut driver = toolbar_combo_driver();
+    let (x, y) = driver.find("[11").expect("Size combo paints");
+    driver.click(x + 1.0, y);
+    assert_eq!(driver.app().last_message, "opened demo:size");
+    driver.press_named(NamedKey::Backspace);
+    driver.press_named(NamedKey::Backspace);
+    driver.type_char('1');
+    assert_eq!(driver.app().last_message, "typing demo:size = 1");
+    driver.type_char('3');
+    assert_eq!(driver.app().last_message, "typing demo:size = 13");
+    assert!(driver.screen_contains("[13"), "{}", driver.screen());
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(driver.app().last_message, "demo:size = 13");
+    assert_eq!(driver.app().value("demo:size"), "13");
+}
+
+/// The keyboard walks an open list: Down moves the highlight, Enter
+/// commits the highlighted row, and Escape cancels a reopened list.
+#[test]
+fn toolbar_combo_keyboard_highlight_and_cancel() {
+    let mut driver = toolbar_combo_driver();
+    let (x, y) = driver.find("[General").expect("Format combo paints");
+    driver.click(x + 1.0, y);
+    driver.press_named(NamedKey::Down);
+    assert_eq!(driver.app().last_message, "highlight demo:format row 1");
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(driver.app().last_message, "demo:format = Number");
+
+    let (x, y) = driver.find("[Number").expect("Format combo repaints");
+    driver.click(x + 1.0, y);
+    assert_eq!(driver.app().last_message, "opened demo:format");
+    driver.press_named(NamedKey::Escape);
+    assert_eq!(driver.app().last_message, "closed demo:format");
+    assert_eq!(driver.app().value("demo:format"), "Number");
+    assert!(!driver.screen_contains("Currency"), "{}", driver.screen());
+}
+
+// ─── ToolbarStackDemo: stacked small-button columns in a ribbon Group ───────
+
+/// The demo's toolbar layout, resolved by the driver's own backend at the
+/// rect the demo paints it into — the same layout its click handler
+/// hit-tests against.
+fn toolbar_stack_layout(
+    driver: &TuiDriver<ToolbarStackDemo>,
+) -> (quadraui::Rect, quadraui::primitives::toolbar::ToolbarLayout) {
+    use quadraui::DrawsPrimitives;
+    let backend = driver.backend();
+    let rect = ToolbarStackDemo::toolbar_rect(backend);
+    let layout = backend.layout_primitive(rect, &driver.app().toolbar());
+    (rect, layout.layout)
+}
+
+/// The absolute bounds of the group child whose action id is `id`.
+fn toolbar_stack_child(driver: &TuiDriver<ToolbarStackDemo>, id: &str) -> quadraui::Rect {
+    let (rect, layout) = toolbar_stack_layout(driver);
+    let child = layout
+        .visible_items
+        .iter()
+        .flat_map(|vis| vis.group_children.iter())
+        .find(|c| c.action_id.as_ref().map(|a| a.as_str()) == Some(id))
+        .unwrap_or_else(|| panic!("{id} has a group-child entry:\n{}", driver.screen()));
+    quadraui::Rect::new(
+        rect.x + child.bounds.x,
+        rect.y + child.bounds.y,
+        child.bounds.width,
+        child.bounds.height,
+    )
+}
+
+fn toolbar_stack_status(driver: &TuiDriver<ToolbarStackDemo>) -> String {
+    driver
+        .screen()
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Cut / Copy / Painter stack in one column beside the `Large` Paste,
+/// one row each, and the three rows together are exactly the Paste
+/// button's height — top edge to bottom edge.
+#[test]
+fn toolbar_stack_three_small_buttons_match_the_large_paste_height() {
+    let driver = TuiDriver::new(ToolbarStackDemo::new(), 80, 10);
+    let paste = toolbar_stack_child(&driver, "demo:paste");
+    let cut = toolbar_stack_child(&driver, "demo:cut");
+    let copy = toolbar_stack_child(&driver, "demo:copy");
+    let painter = toolbar_stack_child(&driver, "demo:painter");
+    let screen = driver.screen();
+
+    assert!(cut.x > paste.x, "the stack sits right of Paste:\n{screen}");
+    assert_eq!(cut.x, copy.x, "one column:\n{screen}");
+    assert_eq!(copy.x, painter.x, "one column:\n{screen}");
+    assert_eq!(cut.y, paste.y, "the stack starts on Paste's top row");
+    assert_eq!(copy.y, cut.y + cut.height, "Copy sits right under Cut");
+    assert_eq!(painter.y, copy.y + copy.height, "Painter right under Copy");
+    assert_eq!(
+        cut.height + copy.height + painter.height,
+        paste.height,
+        "three stacked rows span the Large button's height:\n{screen}"
+    );
+    assert_eq!(paste.height, 3.0, "one row per stacked button");
+
+    // And the painted labels land on those three distinct rows.
+    let row = |label: &str| {
+        driver
+            .find_bounds(label)
+            .unwrap_or_else(|| panic!("{label} painted:\n{screen}"))
+            .y
+    };
+    assert_eq!(row("Cut"), cut.y);
+    assert_eq!(row("Copy"), copy.y);
+    assert_eq!(row("Painter"), painter.y);
+    assert!(
+        row("Clipboard") >= paste.y + paste.height,
+        "the caption paints below the stack:\n{screen}"
+    );
+}
+
+/// Every inner button — Paste, each stacked clipboard button, each
+/// button of the two-row Font block — hit-tests to its own id.
+#[test]
+fn toolbar_stack_each_inner_button_fires_by_its_own_id() {
+    for id in [
+        "demo:paste",
+        "demo:cut",
+        "demo:copy",
+        "demo:painter",
+        "demo:bold",
+        "demo:italic",
+        "demo:underline",
+        "demo:strike",
+    ] {
+        let mut driver = TuiDriver::new(ToolbarStackDemo::new(), 80, 10);
+        let b = toolbar_stack_child(&driver, id);
+        driver.click(b.x + b.width / 2.0, b.y + b.height / 2.0);
+        let status = toolbar_stack_status(&driver);
+        assert!(
+            status.contains(&format!("fired {id} ")),
+            "a click inside {id}'s own row fires it: {status:?}\n{}",
+            driver.screen()
+        );
+    }
+}
+
+/// A two-row Stack of four fills column-major: Bold over Italic, then
+/// Underline over Strike in the next column.
+#[test]
+fn toolbar_stack_two_row_block_fills_column_major() {
+    let driver = TuiDriver::new(ToolbarStackDemo::new(), 80, 10);
+    let bold = toolbar_stack_child(&driver, "demo:bold");
+    let italic = toolbar_stack_child(&driver, "demo:italic");
+    let underline = toolbar_stack_child(&driver, "demo:underline");
+    let strike = toolbar_stack_child(&driver, "demo:strike");
+    let screen = driver.screen();
+    assert_eq!(bold.x, italic.x, "first column:\n{screen}");
+    assert_eq!(underline.x, strike.x, "second column:\n{screen}");
+    assert!(underline.x > bold.x, "second column right of the first");
+    assert_eq!(bold.y, underline.y, "top row:\n{screen}");
+    assert_eq!(italic.y, strike.y, "bottom row:\n{screen}");
+    assert_eq!(italic.y, bold.y + bold.height, "Italic right under Bold");
+}
+
+/// Right walks keyboard focus through the group children column-major —
+/// Paste, then Cut, Copy, Painter down the stack, then the Font block's
+/// first column before its second — and paints the focused stacked
+/// button's own row, not its neighbours'; Enter fires it.
+#[test]
+fn toolbar_stack_focus_order_is_column_major_and_enter_fires() {
+    let mut driver = TuiDriver::new(ToolbarStackDemo::new(), 80, 10);
+    let cut_bg = {
+        let (x, y) = driver.find("Cut").expect("Cut painted");
+        driver.style_at(x as u16, y as u16).expect("cell").bg
+    };
+    for id in [
+        "demo:paste",
+        "demo:cut",
+        "demo:copy",
+        "demo:painter",
+        "demo:bold",
+        "demo:italic",
+        "demo:underline",
+        "demo:strike",
+    ] {
+        driver.press_named(NamedKey::Right);
+        let status = toolbar_stack_status(&driver);
+        assert!(
+            status.contains(&format!("focus {id} ")),
+            "next stop is {id}: {status:?}"
+        );
+        if id == "demo:copy" {
+            let (x, y) = driver.find("Copy").expect("Copy painted");
+            let copy_bg = driver.style_at(x as u16, y as u16).expect("cell").bg;
+            let (cx, cy) = driver.find("Cut").expect("Cut painted");
+            let cut_now = driver.style_at(cx as u16, cy as u16).expect("cell").bg;
+            assert_ne!(copy_bg, cut_bg, "the focused Copy row paints focused");
+            assert_eq!(cut_now, cut_bg, "Cut above it keeps its resting fill");
+        }
+    }
+    driver.press_named(NamedKey::Left);
+    driver.press_named(NamedKey::Enter);
+    let status = toolbar_stack_status(&driver);
+    assert!(
+        status.contains("fired demo:underline "),
+        "Enter fires the focused child: {status:?}"
+    );
+}
+
+/// Narrower than the full ribbon, the groups walk the degrade ladder:
+/// icon-only first (labels drop, the stack keeps its three rows), then
+/// flat — the stacked buttons splice into the bar as one row of plain
+/// buttons, each as tall as the bar.
+#[test]
+fn toolbar_stack_degrades_icon_only_then_flat() {
+    let driver = TuiDriver::new(ToolbarStackDemo::new(), 30, 10);
+    let screen = driver.screen();
+    assert!(
+        !driver.screen_contains("Cut"),
+        "icon-only drops labels:\n{screen}"
+    );
+    let cut = toolbar_stack_child(&driver, "demo:cut");
+    let copy = toolbar_stack_child(&driver, "demo:copy");
+    assert_eq!(
+        cut.x, copy.x,
+        "icon-only keeps the stack's column:\n{screen}"
+    );
+    assert!(copy.y > cut.y, "and its rows:\n{screen}");
+
+    let driver = TuiDriver::new(ToolbarStackDemo::new(), 20, 10);
+    let screen = driver.screen();
+    let (rect, layout) = toolbar_stack_layout(&driver);
+    let flat_cut = layout
+        .visible_items
+        .iter()
+        .find(|v| v.action_id.as_ref().map(|a| a.as_str()) == Some("demo:cut"))
+        .unwrap_or_else(|| panic!("flat tier makes Cut a top-level item:\n{screen}"));
+    assert_eq!(
+        flat_cut.bounds.height, rect.height,
+        "full bar height when flat"
+    );
+    assert_eq!(
+        driver.find_bounds("Cut").map(|b| b.y),
+        driver.find_bounds("#").map(|b| b.y),
+        "flat Cut paints on the bar's first row, beside Paste:\n{screen}"
+    );
+}
+
+// ── `RowActionTree` per-row buttons (`tui_tree_row_actions`) ──────────────
+
+/// On startup (default `OnHover` visibility, no hover or selection yet)
+/// no row's pin action paints. Hovering a row reveals its own pin
+/// button and no other row's; clicking it fires `RowAction`, flips that
+/// row's pinned state and leaves selection untouched.
+#[test]
+fn tree_row_actions_demo_shows_a_row_s_action_only_once_hovered() {
+    let mut driver = TuiDriver::new(TreeRowActionsDemo::new(), 40, 10);
+    let screen = driver.screen();
+    assert!(
+        !screen.contains("PIN"),
+        "no row is hovered or selected yet, so no pin button paints:\n{screen}"
+    );
+
+    let (_, main_y) = driver.find("main.rs").expect("main.rs visible");
+    driver.mouse_move(5.0, main_y);
+    assert!(
+        driver.screen_contains("PIN"),
+        "hovering main.rs reveals its pin button"
+    );
+    let (_, lib_y) = driver.find("lib.rs").expect("lib.rs visible");
+    assert!(
+        !driver
+            .styled_row(lib_y as u16)
+            .iter()
+            .map(|(c, _)| *c)
+            .collect::<String>()
+            .contains("PIN"),
+        "lib.rs is not hovered, so its pin button stays hidden"
+    );
+
+    let (pin_x, pin_y) = driver.find("PIN").expect("main.rs's pin button painted");
+    assert_eq!(pin_y, main_y, "the pin button paints on main.rs's row");
+    driver.click(pin_x, pin_y);
+
+    assert!(
+        driver.app().is_pinned(0),
+        "clicking the pin button pins main.rs"
+    );
+    assert!(!driver.app().is_pinned(1), "no other row was touched");
+}
+
+/// `v` switches every row's action to `Always`-shown, painting every
+/// row's pin button with no hover or selection needed.
+#[test]
+fn tree_row_actions_demo_v_shows_every_row_s_action() {
+    let mut driver = TuiDriver::new(TreeRowActionsDemo::new(), 40, 10);
+    driver.type_char('v');
+    assert!(driver.app().always_shown());
+    for label in ["main.rs", "lib.rs", "types.rs", "Cargo.toml", "README.md"] {
+        let (_, y) = driver
+            .find(label)
+            .unwrap_or_else(|| panic!("{label} visible"));
+        assert!(
+            driver
+                .styled_row(y as u16)
+                .iter()
+                .map(|(c, _)| *c)
+                .collect::<String>()
+                .contains("PIN"),
+            "{label}'s row shows its pin button with Always visibility"
+        );
+    }
 }

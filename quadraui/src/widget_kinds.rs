@@ -441,6 +441,13 @@ widget_kinds! {
         feature = "win",
         all(feature = "macos", target_os = "macos")
     ))]
+    "row_action_tree" => crate::RowActionTree,
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     "tree_table" => crate::TreeTable,
     #[cfg(any(
         feature = "gtk",
@@ -747,6 +754,7 @@ mod tests {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             };
             let payload = serde_json::to_value(table).expect("data_table serializes");
             let widget = decode_widget("data_table", payload).expect("data_table decodes");
@@ -1348,6 +1356,7 @@ mod tests {
                 selected_indices: Vec::new(),
                 id: WidgetId::new("files"),
                 columns: vec![Column {
+                    detail: None,
                     title: "Name".to_string(),
                     width: ColumnWidth::Flex(1.0),
                     align: ColumnAlign::Left,
@@ -1372,6 +1381,7 @@ mod tests {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             };
             TreeTable::new(table, vec![TreeTableNode::new(vec![0], 0)])
         }

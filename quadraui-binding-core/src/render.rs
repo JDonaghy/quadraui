@@ -60,6 +60,26 @@ impl<'de> Deserialize<'de> for RenderFrame {
     }
 }
 
+/// A `"tabs"` layout node's strip height on `backend`: the same
+/// [`quadraui::Workspace::strip_height`] every in-tree tab strip
+/// ([`quadraui::compose::TabGroup`]) sizes against, so paint
+/// ([`paint_layout`]'s `LayoutNode::Tabs` arm) and click routing
+/// (`crate::host::resolve_layout_node`'s own `LayoutNode::Tabs` arm) can't
+/// drift apart. One row on a cell grid; [`Style::tab_height`] (or the
+/// chrome line height, when taller) on a pixel backend, following a
+/// `set_style` override.
+pub(crate) fn tabs_strip_height(backend: &dyn Backend) -> f32 {
+    let style = backend.style();
+    let ctx = DynLayoutCtx::new(
+        backend.line_height(),
+        backend.char_width(),
+        backend.nerd_fonts_enabled(),
+    )
+    .with_chrome_line_height(backend.chrome_line_height())
+    .with_style(&style);
+    quadraui::Workspace::strip_height(&ctx)
+}
+
 /// Paints a [`LayoutNode::Tabs`]'s strip into `rect` through the widget
 /// contract and records it as a [`PaintedHit::Widget`], so a click or key
 /// on it routes through [`TabBar`]'s own [`quadraui::Interactive`] impl.
@@ -136,7 +156,7 @@ fn next_band(
 /// How many text lines tall [`draw_bands`] makes `kind`'s band: the row
 /// collections get four, every other kind three.
 fn flat_band_lines(kind: &str) -> f32 {
-    if matches!(kind, "list" | "tree" | "data_table") {
+    if matches!(kind, "list" | "tree" | "row_action_tree" | "data_table") {
         4.0
     } else {
         3.0
@@ -314,7 +334,7 @@ pub fn paint_layout(
             let char_width = backend.char_width();
             let line_height = backend.line_height();
             let area = tabs.spacing.inset(area, char_width, line_height);
-            let strip_height = (3.0 * backend.line_height()).min(area.height);
+            let strip_height = tabs_strip_height(backend).min(area.height);
             let strip_rect = Rect::new(area.x, area.y, area.width, strip_height);
             let bar = TabBar {
                 chrome: tabs.tab_bar.chrome.with_focused_index(tabs.focused_index),
@@ -510,7 +530,8 @@ fn paint_scroll(
     let inner = scroll_node
         .spacing
         .inset(area, metrics.char_width, metrics.line_height);
-    let (viewport, track) = scroll_viewport_and_track(inner, scroll_node.axis, metrics.line_height);
+    let gutter = scroll_node.scrollbar_gutter(metrics.line_height);
+    let (viewport, track) = scroll_viewport_and_track(inner, scroll_node.axis, gutter);
     let content_len = natural_main_length(backend, &scroll_node.content, scroll_node.axis, metrics);
     let mut scroll_view = scroll_view_at(
         WidgetId::new(scroll_node.id.as_str()),
@@ -530,7 +551,10 @@ fn paint_scroll(
     // see that function's own doc) agree on the same offset.
     scroll_view.clamp_offset();
     let offset = scroll_view.scroll_offset;
-    let scrollbar = scroll_view.scrollbar(track, metrics.line_height);
+    let shown = scroll_node.show_scrollbar != Some(false);
+    let scrollbar = shown
+        .then(|| scroll_view.scrollbar(track, metrics.line_height))
+        .flatten();
 
     let slots = scroll_content_slots(
         backend,
@@ -574,6 +598,7 @@ fn paint_scroll(
         offset,
         scrollbar: scrollbar.clone(),
         children,
+        tab_stop: scroll_node.show_scrollbar == Some(true),
     });
 
     backend.push_clip(viewport);
@@ -703,22 +728,21 @@ pub(crate) fn scroll_view_at(
 }
 
 /// Splits a [`LayoutNode::Scroll`]'s own inset area into the content
-/// viewport and the scrollbar gutter: a fixed `line_height`-wide strip
-/// along the scrolling axis's trailing edge, same convention
-/// a standalone `"scroll_view"` leaf already paints its own track into. Reserved unconditionally (not only when
-/// [`quadraui::ScrollView::scrollbar`] actually returns `Some`) so the
-/// viewport a frame paints into never changes shape between a frame with
-/// nothing to scroll and one with something to — [`ScrollView::scrollbar`]
-/// itself still returns `None` for the former, so nothing paints into the
-/// reserved strip either way.
+/// viewport and the scrollbar gutter: a fixed `gutter`-wide strip along
+/// the scrolling axis's trailing edge. Reserved
+/// whether or not [`quadraui::ScrollView::scrollbar`] actually returns
+/// `Some`, so the viewport a frame paints into never changes shape
+/// between a frame with nothing to scroll and one with something to —
+/// [`ScrollView::scrollbar`] itself still returns `None` for the former,
+/// so nothing paints into the reserved strip either way.
 pub(crate) fn scroll_viewport_and_track(
     inner: Rect,
     axis: ScrollAxis,
-    line_height: f32,
+    gutter: f32,
 ) -> (Rect, Rect) {
     match axis {
         ScrollAxis::Vertical => {
-            let track_width = line_height.max(0.0).min(inner.width);
+            let track_width = gutter.max(0.0).min(inner.width);
             let track = Rect::new(
                 inner.x + inner.width - track_width,
                 inner.y,
@@ -729,7 +753,7 @@ pub(crate) fn scroll_viewport_and_track(
             (viewport, track)
         }
         ScrollAxis::Horizontal => {
-            let track_height = line_height.max(0.0).min(inner.height);
+            let track_height = gutter.max(0.0).min(inner.height);
             let track = Rect::new(
                 inner.x,
                 inner.y + inner.height - track_height,
@@ -771,10 +795,14 @@ pub(crate) struct ScrollMetrics {
 /// `SectionSize` is still a relative share with no intrinsic length of its
 /// own, so it keeps falling through to [`natural_size`]. For a `Row`/
 /// `Column` on the cross axis, the max over its children's own natural
-/// length along `axis`. For anything else (`Split`/`Tabs`/
-/// `SidebarPanel`/`SplitTree`, or a nested `Scroll`), the same one-unit
-/// fallback a `Leaf` with no intrinsic size gets — deeper measurement of
-/// those node kinds as `Scroll` content is unimplemented today. `node` is
+/// length along `axis`. For anything else (`Split`/`SidebarPanel`/
+/// `SplitTree`, or a nested `Scroll`), the same one-unit fallback a `Leaf`
+/// with no intrinsic size gets — deeper measurement of those node kinds as
+/// `Scroll` content is unimplemented today. `Tabs` is the one exception: its
+/// own [`natural_size`] arm reports a real height (strip plus selected
+/// content), so a `Tabs` measured along the vertical axis gets that instead
+/// of the one-unit fallback; its width still falls back, same as the rest.
+/// `node` is
 /// matched via [`LayoutNode::unstyled`] first -- a `"style"` key is purely
 /// cosmetic, so a `Styled(Row|Column)` content node measures exactly like
 /// an unstyled one, rather than falling through to the one-unit fallback
@@ -1103,7 +1131,11 @@ fn clip_main_axis(
 /// `Primitive::measure`, and a `Row`/`Column` as [`NaturalSize::stacked`]
 /// over its children plus its padding and margin
 /// ([`quadraui::Spacing::outset`]), as the Rust app layer measures a stack.
-/// Other kinds (`Split`/`Tabs`/`SidebarPanel`/`SplitTree`) report [`None`].
+/// A `Tabs` reports its strip height ([`tabs_strip_height`]) plus the
+/// selected entry's own content height, outset by its `padding`/`margin`
+/// the same way a `Row`/`Column` is — its width stays [`None`], since the
+/// strip itself has no intrinsic width. `Split`/`SidebarPanel`/`SplitTree`
+/// report [`None`] on both axes.
 ///
 /// `avail` is the space the caller already knows this node will get — the
 /// container's own inset area in [`layout_container_rects`], or
@@ -1138,6 +1170,30 @@ fn natural_size(
         size.width = size.width.map(|width| width + extent);
         return size;
     }
+    // A `Tabs` node's own natural height is its strip ([`tabs_strip_height`],
+    // the same height `paint_layout`'s `LayoutNode::Tabs` arm paints) plus
+    // the selected tab's own content height, so a `Content`-sized `Tabs` (a
+    // `Column` child with `size: "content"`) measures to the strip plus its
+    // visible tab rather than collapsing to the generic `NONE` fallback
+    // every other non-`Row`/`Column` node kind still gets. Width is left
+    // unmeasured (`None`): the strip has no intrinsic width of its own, and
+    // tab content generally expects to stretch to whatever width its
+    // container gives it.
+    if let LayoutNode::Tabs(tabs) = node {
+        let char_width = backend.char_width();
+        let strip_height = tabs_strip_height(backend);
+        let content_avail = DynSize::new(avail.width, (avail.height - strip_height).max(0.0));
+        let content = tabs
+            .entries
+            .get(tabs.selected)
+            .map(|entry| natural_size(backend, &entry.content, line_height, content_avail))
+            .unwrap_or(NaturalSize::NONE);
+        let size = NaturalSize::new(
+            content.width,
+            Some(strip_height + content.height.unwrap_or(0.0)),
+        );
+        return tabs.spacing.outset(size, char_width, line_height);
+    }
     let (container, horizontal) = match node {
         LayoutNode::Leaf(_) => (None, false),
         LayoutNode::Row(container) => (Some(container), true),
@@ -1169,6 +1225,11 @@ fn natural_size(
         backend.char_width(),
         backend.nerd_fonts_enabled(),
     );
+    let style_override = quadraui::style_override::ambient_style_override();
+    let ctx = match style_override.as_ref() {
+        Some(over) => ctx.with_style_override(over),
+        None => ctx,
+    };
     let natural = widget.measure(&ctx, avail);
     NaturalSize {
         width: natural.width,
@@ -2158,10 +2219,12 @@ mod tests {
         let inset = spacing.inset(area, TUI_CHAR_WIDTH, TUI_LINE_HEIGHT);
         assert_eq!(inset, Rect::new(2.0, 1.0, 80.0 - 4.0, 24.0 - 2.0));
 
-        // Mirrors `paint_layout`'s `LayoutNode::Tabs` arm: a 3-line-high
-        // strip reserved from the (already inset) area, clamped to its
-        // height.
-        let strip_height = (3.0 * TUI_LINE_HEIGHT).min(inset.height);
+        // Mirrors `paint_layout`'s `LayoutNode::Tabs` arm: the shared
+        // `tabs_strip_height` reserved from the (already inset) area,
+        // clamped to its height — one row on a cell grid.
+        let backend = TuiBackend::new();
+        let strip_height = tabs_strip_height(&backend).min(inset.height);
+        assert_eq!(strip_height, 1.0, "a cell grid's strip is one row tall");
         let content_height = (inset.height - strip_height).max(0.0);
         assert!(strip_height > 0.0, "tab strip must not clip to zero height");
         assert!(
@@ -2183,6 +2246,113 @@ mod tests {
         };
         let inset = spacing.inset(area, PIXEL_CHAR_WIDTH, PIXEL_LINE_HEIGHT);
         assert_eq!(inset, Rect::new(8.0, 8.0, 200.0 - 16.0, 100.0 - 16.0));
+    }
+
+    /// On a pixel backend, `tabs_strip_height` resolves to
+    /// [`Style::tab_height`] (35 by default) — not the chrome line
+    /// height — and follows a `set_style` override, mirroring
+    /// `compose::TabGroup`'s own
+    /// `strip_height_uses_style_tab_height_not_chrome_line_height` test.
+    #[test]
+    fn tabs_strip_height_uses_style_tab_height_on_a_pixel_backend() {
+        let mut backend = quadraui::testing::RecordingBackend {
+            line_height: PIXEL_LINE_HEIGHT,
+            char_width: PIXEL_CHAR_WIDTH,
+            chrome_line_height: Some(18.0),
+            ..Default::default()
+        };
+        assert_eq!(tabs_strip_height(&backend), 35.0);
+
+        backend.set_style(Style::default().with_tab_height(48.0));
+        assert_eq!(tabs_strip_height(&backend), 48.0);
+    }
+
+    /// Builds a `Tabs` node holding one tab, whose content is a single
+    /// `button` leaf -- enough to give `natural_size` a real content
+    /// height to add to the strip.
+    fn tabs_node_with_one_tab() -> LayoutNode {
+        let tab_bar = TabBar {
+            id: WidgetId::new("tabs"),
+            tabs: vec![quadraui::TabItem {
+                label: "one".to_string(),
+                is_active: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let entries = vec![crate::layout::LayoutTabEntry {
+            id: "content-0".to_string(),
+            content: Box::new(LayoutNode::Leaf(LayoutLeaf {
+                id: "content-0-btn".to_string(),
+                descriptor: LeafDescriptor::Widget {
+                    kind: "button",
+                    widget: Rc::new(Button::new(WidgetId::new("content-0-btn"), "body")),
+                },
+            })),
+        }];
+        LayoutNode::Tabs(crate::layout::LayoutTabs {
+            tab_bar,
+            entries,
+            selected: 0,
+            spacing: Spacing::default(),
+            focused_index: None,
+        })
+    }
+
+    /// A `Tabs` node's own [`natural_size`] is the strip height plus the
+    /// selected tab's content height -- not [`NaturalSize::NONE`] -- so a
+    /// `Content`-sized `Tabs` doesn't collapse to zero.
+    #[test]
+    fn tabs_natural_size_is_strip_plus_selected_content_height() {
+        let node = tabs_node_with_one_tab();
+        let LayoutNode::Tabs(tabs) = &node else {
+            unreachable!()
+        };
+        let mut backend = tui();
+        let line_height = backend.line_height();
+        let avail = DynSize::new(80.0, 24.0);
+        let strip_height = tabs_strip_height(&backend);
+        let content_height =
+            natural_size(&mut backend, &tabs.entries[0].content, line_height, avail)
+                .height
+                .unwrap_or(0.0);
+        assert!(
+            content_height > 0.0,
+            "a button leaf must report a natural height for this test to be meaningful"
+        );
+
+        let size = natural_size(&mut backend, &node, line_height, avail);
+        assert_eq!(size.height, Some(strip_height + content_height));
+    }
+
+    /// The real-world shape the bug report hit: a `Column` whose `Tabs`
+    /// child declares `SectionSize::Content`. Before the `Tabs` arm in
+    /// [`natural_size`], this child's natural height was `NaturalSize::NONE`
+    /// and `stack_rects` defaulted an unmeasured `Content` child to `0.0`
+    /// (see [`quadraui::layout::stack::stack_rects`]), so the tab strip
+    /// painted at zero rows.
+    #[test]
+    fn content_sized_tabs_in_a_column_does_not_collapse_to_zero_height() {
+        let child = LayoutChild {
+            node: tabs_node_with_one_tab(),
+            size: SectionSize::Content,
+            min: None,
+            max: None,
+        };
+        let column = LayoutContainer {
+            children: vec![child],
+            spacing: Spacing::default(),
+            justify: Justify::Start,
+            align: Align::Stretch,
+            wrap: false,
+            id: None,
+        };
+        let area = Rect::new(0.0, 0.0, 40.0, 8.0);
+        let rects = layout_container_rects(&mut tui(), area, &column, false);
+        assert!(
+            rects[0].height > 0.0,
+            "a Content-sized Tabs must not collapse to zero height, got {rects:?}"
+        );
     }
 
     // ── `layout_container_rects`: per-child size/min/max/justify/align ──
@@ -2965,6 +3135,7 @@ mod tests {
                 offset: Some(self.offset),
                 content: Box::new(button_column(self.button_count)),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             let mut hits = Vec::new();
             paint_layout(backend, area, &node, &mut hits);
@@ -3117,6 +3288,7 @@ mod tests {
                 offset: Some(self.offset),
                 content: Box::new(text_display_column(self.child_count)),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             let mut hits = Vec::new();
             paint_layout(backend, area, &node, &mut hits);
@@ -3196,6 +3368,7 @@ mod tests {
                     },
                 })),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             let mut hits = Vec::new();
             paint_layout(backend, area, &node, &mut hits);
@@ -3251,6 +3424,7 @@ mod tests {
                     },
                 })),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             let mut hits = Vec::new();
             paint_layout(backend, area, &node, &mut hits);
@@ -3306,6 +3480,7 @@ mod tests {
                     },
                 })),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             let mut hits = Vec::new();
             paint_layout(backend, area, &node, &mut hits);
@@ -3334,6 +3509,7 @@ mod tests {
                 selected_indices: Vec::new(),
                 id: WidgetId::new("table"),
                 columns: vec![Column {
+                    detail: None,
                     title: "col".to_string(),
                     width: ColumnWidth::FixedCells(10.0),
                     align: Default::default(),
@@ -3360,6 +3536,7 @@ mod tests {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             };
             let node = LayoutNode::Scroll(LayoutScroll {
                 id: "scroll".to_string(),
@@ -3373,6 +3550,7 @@ mod tests {
                     },
                 })),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             let mut hits = Vec::new();
             paint_layout(backend, area, &node, &mut hits);

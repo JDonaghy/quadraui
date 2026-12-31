@@ -308,11 +308,17 @@ fn tab_stops_from_hits(hits: &[PaintedHit]) -> Vec<(WidgetId, Rect)> {
     hits.iter()
         .filter_map(|hit| match hit {
             PaintedHit::Split { .. } | PaintedHit::SplitTree { .. } => None,
-            // A `Scroll` is chrome around its own content, like
-            // `Split` above -- its content's own
-            // leaves are the tab stops, reached via their own
-            // `PaintedHit` arms once scrolled into view.
-            PaintedHit::Scroll { .. } => None,
+            // A `Scroll` is chrome around its own content, like `Split`
+            // above -- its content's own leaves are the tab stops,
+            // reached via their own `PaintedHit` arms once scrolled into
+            // view -- unless `show_scrollbar: true` makes the pane itself
+            // a stop, ahead of its content's.
+            PaintedHit::Scroll {
+                id,
+                viewport,
+                tab_stop,
+                ..
+            } => tab_stop.then_some((*id, *viewport)),
             // A clickable container is pointer-only, never a focus stop.
             PaintedHit::Container { .. } => None,
             // Through `DynWidget`'s own focus contract: a widget that
@@ -397,6 +403,11 @@ fn tab_past_child_stops(
     let next = next_stop_after(hits, extra_stops, focused, forward)?;
     let mut reaction = quadraui::Reaction::Redraw;
     if backend.set_focus(Some(next)) {
+        // A keyboard move, not a click: `Backend::set_focus` always hides
+        // the ring (the click convention), so show it again the same way
+        // `runtime::step_widget_child_focus` does for the in-crate
+        // equivalent of this move.
+        backend.set_focus_visible(true);
         reaction = reaction.merge(sink.dispatch(&UiEvent::FocusChanged(Some(next)), None));
     }
     Some((next, reaction))
@@ -1764,12 +1775,26 @@ impl InteractionEngine {
         at: Point,
         backend: &mut dyn Backend,
     ) {
+        let anchor = Rect::new(at.x, at.y, 0.0, 0.0);
+        self.open_context_menu_at(items, anchor, ContextMenuPlacement::AnchorPoint, backend);
+    }
+
+    /// [`Self::open_context_menu`] anchored to a trigger rect (e.g. a toolbar
+    /// button): `placement` `Below`/`Above` opens flush against that edge,
+    /// flipping when there's no room ([`ContextMenuController::open_at`]).
+    pub fn open_context_menu_at(
+        &mut self,
+        items: Vec<ContextMenuItem>,
+        anchor: Rect,
+        placement: ContextMenuPlacement,
+        backend: &mut dyn Backend,
+    ) {
         let mut menu = ContextMenu {
             id: WidgetId::new("qui-context-menu"),
             items,
             selected_idx: 0,
             bg: None,
-            placement: ContextMenuPlacement::AnchorPoint,
+            placement,
             glyphs: Default::default(),
         };
         menu.selected_idx = menu.first_selectable();
@@ -1778,11 +1803,11 @@ impl InteractionEngine {
             .iter_mut()
             .find(|o| matches!(o, Overlay::ContextMenu(_)))
         {
-            controller.open(menu, at, backend);
+            controller.open_at(menu, anchor, backend);
             return;
         }
         let mut controller = ContextMenuController::new();
-        controller.open(menu, at, backend);
+        controller.open_at(menu, anchor, backend);
         self.push_overlay(Overlay::ContextMenu(controller));
     }
 
@@ -2198,7 +2223,7 @@ impl InteractionEngine {
     /// selection and scroll) alive — the app owns the data, the widget's
     /// own state owns the edits. Returns whether one was open (`false`
     /// for a plain float or no float at all).
-    pub fn set_popover_content(&mut self, content: LayoutNode) -> bool {
+    pub fn set_popover_content(&self, content: LayoutNode) -> bool {
         let open = self.layout_popover();
         if let Some(embedded) = open {
             *embedded.node.borrow_mut() = content;
@@ -2798,7 +2823,10 @@ impl InteractionEngine {
             let inside = position.map(|p| layout.bounds.contains(p));
             if matches!(event, UiEvent::MouseDown { .. }) && inside == Some(false) {
                 self.dismiss_float(backend);
-                return Some(Reaction::Redraw);
+                return Some(
+                    Reaction::Redraw
+                        .merge(sink.dispatch(&UiEvent::PopoverDismissed(float.id), None)),
+                );
             }
             let traps_without_position = position.is_none()
                 && matches!(
@@ -2831,21 +2859,33 @@ impl InteractionEngine {
 
         // A host-painted float claims no clicks (they reach its content
         // through the hit map below), and only a focusable one claims
-        // Escape ([`quadraui::ModalStack::top_focusable`]).
-        let float_claims_escape = self
-            .overlays
-            .iter()
-            .any(|o| matches!(o, Overlay::Float(f, _, _) if f.focusable))
-            && matches!(
-                event,
-                UiEvent::KeyPressed {
-                    key: Key::Named(NamedKey::Escape),
-                    ..
-                }
-            );
-        if float_claims_escape {
+        // Escape ([`quadraui::ModalStack::top_focusable`]). `has_content`
+        // tells whether that float is a "popover" (content routed above
+        // already had first claim on this same Escape and passed) rather
+        // than a plain chrome-only float, so [`UiEvent::PopoverDismissed`]
+        // fires only for the former.
+        let escape_claiming_float = matches!(
+            event,
+            UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::Escape),
+                ..
+            }
+        )
+        .then(|| {
+            self.overlays.iter().find_map(|o| match o {
+                Overlay::Float(f, _, content) if f.focusable => Some((f.id, content.is_some())),
+                _ => None,
+            })
+        })
+        .flatten();
+        if let Some((id, has_content)) = escape_claiming_float {
             self.dismiss_float(backend);
-            return Some(Reaction::Redraw);
+            let reaction = Reaction::Redraw;
+            return Some(if has_content {
+                reaction.merge(sink.dispatch(&UiEvent::PopoverDismissed(id), None))
+            } else {
+                reaction
+            });
         }
 
         None
@@ -3919,9 +3959,11 @@ impl InteractionEngine {
         // focused leaf is a direct child of, through that `Scroll`'s own
         // `ScrollView::handle_key` — the keyboard counterpart of the wheel
         // handling below — and returns straight away with a
-        // `ScrollOffsetChanged`. With no enclosing `Scroll`, or one whose
-        // content already fits or is already at that bound, the key falls
-        // through unchanged.
+        // `ScrollOffsetChanged`. A focused `Scroll` pane itself (a
+        // `show_scrollbar: true` tab stop) takes the arrow keys along its
+        // axis too. With no such `Scroll`, or one whose content already
+        // fits or is already at that bound, the key falls through
+        // unchanged.
         if let UiEvent::KeyPressed { key, modifiers, .. } = &event {
             let paging = matches!(
                 key,
@@ -3930,25 +3972,27 @@ impl InteractionEngine {
                     | Key::Named(NamedKey::Home)
                     | Key::Named(NamedKey::End)
             );
-            if let Some(focused) = backend
-                .focus_tree()
-                .focused_id()
-                .copied()
-                .filter(|_| paging)
-            {
-                let scrolled = enclosing_scroll_child(&self.hit_map.borrow(), focused).and_then(
-                    |(scroll_id, ..)| {
-                        let mut view = scroll_view_at(&self.hit_map.borrow(), scroll_id)?;
-                        view.focused = true;
-                        let step = match view.axis {
-                            ScrollAxis::Vertical => backend.line_height(),
-                            ScrollAxis::Horizontal => backend.char_width(),
-                        };
-                        let ScrollViewEvent::Scrolled { offset: new_offset } =
-                            view.handle_key(key, modifiers, step)?;
-                        Some((scroll_id, new_offset))
-                    },
-                );
+            let focused = backend.focus_tree().focused_id().copied();
+            let focused_scroll = focused.filter(|id| {
+                let pane = |h: &_| matches!(h, PaintedHit::Scroll { id: s, tab_stop: true, .. } if s == id);
+                self.hit_map.borrow().iter().any(pane)
+            });
+            if let Some(focused) = focused.filter(|_| paging || focused_scroll.is_some()) {
+                let scroll_id = focused_scroll.or_else(|| {
+                    enclosing_scroll_child(&self.hit_map.borrow(), focused)
+                        .map(|(scroll_id, ..)| scroll_id)
+                });
+                let scrolled = scroll_id.and_then(|scroll_id| {
+                    let mut view = scroll_view_at(&self.hit_map.borrow(), scroll_id)?;
+                    view.focused = true;
+                    let step = match view.axis {
+                        ScrollAxis::Vertical => backend.line_height(),
+                        ScrollAxis::Horizontal => backend.char_width(),
+                    };
+                    let ScrollViewEvent::Scrolled { offset: new_offset } =
+                        view.handle_key(key, modifiers, step)?;
+                    Some((scroll_id, new_offset))
+                });
                 if let Some((scroll_id, new_offset)) = scrolled {
                     apply_scroll_offset(&self.widget_state, scroll_id, new_offset);
                     event = UiEvent::ScrollOffsetChanged {
@@ -5773,6 +5817,54 @@ mod tests {
                 .any(|(ev, _)| matches!(ev, UiEvent::FocusChanged(Some(id)) if *id == WidgetId::new("go"))),
             "leaving the form must dispatch FocusChanged(\"go\"): {:?}",
             app.sink.borrow().dispatched
+        );
+    }
+
+    /// `tab_past_child_stops`'s `backend.set_focus_visible(true)` call:
+    /// Tab out of a `FocusSpec::Children` leaf's last field moves focus
+    /// with [`quadraui::Backend::set_focus`], which always hides the ring
+    /// (the click convention) — unless the caller shows it again right
+    /// after, the way this test's sibling
+    /// (`tab_at_the_last_field_leaves_the_main_tree_form_for_the_next_app_level_stop`)
+    /// doesn't check. `runtime::focused_stop_rect` resolves a rect only
+    /// while `FocusTree::is_focus_visible` is `true`, so this is the ring
+    /// the Node/Python hosts actually paint.
+    #[test]
+    fn tab_out_of_the_last_field_leaves_the_ring_visible_on_the_next_stop() {
+        let logic = FormAndButtonLogic {
+            form: uncontrolled_text_form("settings", &["a", "b"]),
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 40, 20);
+        driver.render();
+        {
+            let (backend, _app) = driver.parts_mut();
+            backend.set_focus(Some(WidgetId::new("settings")));
+        }
+        driver.render();
+
+        // Two Tabs walk into the last field, "b"; the third leaves onto
+        // the "go" button.
+        for _ in 0..3 {
+            driver.dispatch(UiEvent::KeyPressed {
+                key: Key::Named(NamedKey::Tab),
+                modifiers: Modifiers::default(),
+                repeat: false,
+            });
+            driver.render();
+        }
+
+        let (backend, _app) = driver.parts_mut();
+        assert_eq!(
+            backend.focus_tree().focused_id().copied(),
+            Some(WidgetId::new("go")),
+        );
+        assert!(
+            backend.focus_tree().is_focus_visible(),
+            "Tab out of the form's last field is a keyboard move, so the \
+             ring must still show on \"go\", the stop it landed on"
         );
     }
 
@@ -8259,6 +8351,19 @@ mod tests {
             modifiers: Modifiers::default(),
         });
 
+        {
+            let dispatched = &driver.app().sink.borrow().dispatched;
+            assert!(
+                dispatched.iter().any(|(ev, _)| matches!(
+                    ev,
+                    UiEvent::PopoverDismissed(id) if *id == WidgetId::new("popover:layout")
+                )),
+                "an outside click dismissing a popover should report \
+                 PopoverDismissed: {:?}",
+                dispatched
+            );
+        }
+
         let (backend, app) = driver.parts_mut();
         assert!(
             backend.modal_stack_handle().borrow().top().is_none(),
@@ -8269,6 +8374,118 @@ mod tests {
             !app.engine.tab_stops().is_empty(),
             "once the popover is gone, `tab_stops` should report the main \
              tree's own stops again"
+        );
+    }
+
+    /// An Escape that nothing in a popover's own content subtree claims
+    /// falls through to [`InteractionEngine::dispatch_overlays`]'s
+    /// focusable-float trap, which dismisses it and reports
+    /// [`UiEvent::PopoverDismissed`] — the one path a binding's app layer
+    /// can hear a popover close on its own, since dismissal itself never
+    /// routes through the content subtree's own events.
+    #[test]
+    fn escape_unclaimed_by_a_popovers_content_dismisses_it_and_reports_popover_dismissed() {
+        use quadraui::{Anchor, Float, FloatMeasure, Key, NamedKey, Side};
+
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "label".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "button",
+                widget: Rc::new(Button::new(WidgetId::new("label"), "Hi")),
+            },
+        });
+
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 60, 24);
+        driver.render();
+
+        let float = Float::new(
+            WidgetId::new("popover:escape"),
+            Anchor::new(Rect::new(2.0, 2.0, 1.0, 1.0), Side::Bottom),
+        );
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine
+                .show_popover_layout(float, FloatMeasure::new(20.0, 4.0), content, backend);
+        }
+        driver.render();
+
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Escape),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+
+        {
+            let dispatched = &driver.app().sink.borrow().dispatched;
+            assert!(
+                dispatched.iter().any(|(ev, _)| matches!(
+                    ev,
+                    UiEvent::PopoverDismissed(id) if *id == WidgetId::new("popover:escape")
+                )),
+                "Escape dismissing a popover should report PopoverDismissed: {:?}",
+                dispatched
+            );
+        }
+        let (backend, _) = driver.parts_mut();
+        assert!(
+            backend.modal_stack_handle().borrow().top().is_none(),
+            "Escape must have popped the popover's own ModalStack entry"
+        );
+    }
+
+    /// The same Escape trap, but for a plain chrome-only float (no
+    /// content subtree — [`InteractionEngine::show_float`]): it still
+    /// dismisses, but must not report [`UiEvent::PopoverDismissed`], since
+    /// its content is host-painted, not this engine's, and the host
+    /// already learns of the dismissal through its own normal event flow.
+    #[test]
+    fn escape_on_a_plain_chrome_only_float_dismisses_without_reporting_popover_dismissed() {
+        use quadraui::{Anchor, Float, FloatMeasure, Key, NamedKey, Side};
+
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 60, 24);
+        driver.render();
+
+        let float = Float::new(
+            WidgetId::new("float:chrome-only"),
+            Anchor::new(Rect::new(2.0, 2.0, 1.0, 1.0), Side::Bottom),
+        );
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine
+                .show_float(float, FloatMeasure::new(20.0, 4.0), backend);
+        }
+        driver.render();
+
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Escape),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+
+        let (backend, app) = driver.parts_mut();
+        assert!(
+            backend.modal_stack_handle().borrow().top().is_none(),
+            "Escape must still dismiss a plain float, popping its ModalStack entry"
+        );
+        assert!(
+            !app.sink
+                .borrow()
+                .dispatched
+                .iter()
+                .any(|(ev, _)| matches!(ev, UiEvent::PopoverDismissed(_))),
+            "a plain chrome-only float's Escape dismissal must not report \
+             PopoverDismissed: {:?}",
+            app.sink.borrow().dispatched
         );
     }
 
@@ -10336,11 +10553,13 @@ mod tests {
             id: WidgetId::new("table"),
             columns: vec![
                 Column {
+                    detail: None,
                     title: "Name".to_string(),
                     width: ColumnWidth::FixedCells(8.0),
                     align: Default::default(),
                 },
                 Column {
+                    detail: None,
                     title: "Age".to_string(),
                     width: ColumnWidth::FixedCells(8.0),
                     align: Default::default(),
@@ -10376,6 +10595,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let logic = DataTableLogic {
             data_table,
@@ -10491,6 +10711,122 @@ mod tests {
             "no selection means no row to activate: {:?}",
             dispatched
         );
+    }
+
+    /// The `UiEvent::DataTable` a binding's sink receives for the inline
+    /// cell-edit lifecycle serializes to the same `{"DataTable": [id,
+    /// {<variant>: {...}}]}` wire shape
+    /// [`icon_grid_events_reach_the_sink_in_their_wire_shape`] pins for
+    /// `IconGrid` — the shape the Python and Node event sinks decode F2 ->
+    /// type -> Enter through, with no reinterpretation by either
+    /// binding's own glue. Mirrors [`cell_grid_typed_edit_commits_on_enter`]'s
+    /// own F2/type/Enter sequence for `DataTable`'s request/seed split
+    /// (see [`DataTableEvent::CellEditRequested`]'s own doc): the host
+    /// answers `CellEditRequested` by seeding [`DataTableLogic::data_table`]'s
+    /// `editing` directly, the way a real host does.
+    #[test]
+    fn data_table_edit_events_reach_the_sink_in_their_wire_shape() {
+        use quadraui::primitives::cell_grid::CellEditState;
+        use quadraui::{DataTableEvent, NamedKey};
+
+        let mut driver = data_table_driver(None);
+        driver.render();
+        {
+            let (backend, _app) = driver.parts_mut();
+            assert!(
+                backend.set_focus(Some(WidgetId::new("table"))),
+                "the data table is a tab stop and must accept focus"
+            );
+        }
+        // Row 0, column 0 — selects the row and moves the keyboard column
+        // cursor there, the precondition F2 needs to resolve a `(row, col)`.
+        driver.click(2.0, 1.0);
+
+        driver.press_named(NamedKey::F(2));
+        {
+            let sink = driver.app().sink.borrow();
+            let event = sink
+                .dispatched
+                .iter()
+                .map(|(event, _)| event)
+                .find(|event| {
+                    matches!(
+                        event,
+                        UiEvent::DataTable(_, DataTableEvent::CellEditRequested { .. })
+                    )
+                })
+                .expect("F2 at the keyboard cursor reports CellEditRequested");
+            assert_eq!(
+                serde_json::to_value(event).expect("UiEvent serializes"),
+                serde_json::json!({"DataTable": ["table", {"CellEditRequested": {"row": 0, "col": 0}}]})
+            );
+        }
+
+        driver.app_mut().data_table.editing = Some(Box::new(CellEditState {
+            text: "Alice".to_string(),
+            cursor: 0,
+            selection_anchor: None,
+            placeholder: None,
+        }));
+        driver.render();
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        driver.type_char('X');
+        {
+            let sink = driver.app().sink.borrow();
+            let event = sink
+                .dispatched
+                .iter()
+                .map(|(event, _)| event)
+                .find(|event| {
+                    matches!(
+                        event,
+                        UiEvent::DataTable(_, DataTableEvent::CellEditChanged { .. })
+                    )
+                })
+                .expect("typing while editing reports CellEditChanged");
+            assert_eq!(
+                serde_json::to_value(event).expect("UiEvent serializes"),
+                serde_json::json!({"DataTable": ["table", {"CellEditChanged": {
+                    "row": 0,
+                    "col": 0,
+                    "edit": {"text": "XAlice", "cursor": 1, "selection_anchor": null, "placeholder": null},
+                }}]})
+            );
+        }
+
+        driver.app_mut().data_table.editing = Some(Box::new(CellEditState {
+            text: "XAlice".to_string(),
+            cursor: 1,
+            selection_anchor: None,
+            placeholder: None,
+        }));
+        driver.render();
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        driver.press_named(NamedKey::Enter);
+        {
+            let sink = driver.app().sink.borrow();
+            let event = sink
+                .dispatched
+                .iter()
+                .map(|(event, _)| event)
+                .find(|event| {
+                    matches!(
+                        event,
+                        UiEvent::DataTable(_, DataTableEvent::CellEditCommitted { .. })
+                    )
+                })
+                .expect("Enter while editing reports CellEditCommitted");
+            assert_eq!(
+                serde_json::to_value(event).expect("UiEvent serializes"),
+                serde_json::json!({"DataTable": ["table", {"CellEditCommitted": {
+                    "row": 0,
+                    "col": 0,
+                    "text": "XAlice",
+                }}]})
+            );
+        }
     }
 
     /// A minimal [`AppLogic`] painting a single `IconGrid` as an
@@ -12967,6 +13303,7 @@ mod tests {
                 offset: self.offset,
                 content: Box::new(content),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             resolve_layout_node(&self.engine, backend, area, &mut node);
             let mut hits = Vec::new();
@@ -13096,6 +13433,7 @@ mod tests {
                 offset: None,
                 content: Box::new((self.content_builder)()),
                 spacing: Spacing::default(),
+                show_scrollbar: None,
             });
             resolve_layout_node(&self.engine, backend, area, &mut node);
             let mut hits = Vec::new();
@@ -14396,6 +14734,51 @@ mod tests {
     /// coordinates.
     fn data_table_driver(selected_idx: Option<usize>) -> TuiDriver<DataTableLogic> {
         bordered_data_table_driver(selected_idx, false)
+    }
+
+    /// A `"data_table"` leaf decoded straight from its wire dict, with a
+    /// `"detail"` key on one column — confirms `Column::detail` round-trips
+    /// through `quadraui::decode_widget` (the same seam both quadraui-node
+    /// and quadraui-py decode every widget through, with no binding-side
+    /// copy of `Column`'s field list) and paints alongside its title.
+    #[test]
+    fn data_table_column_detail_decodes_from_wire_and_paints() {
+        let widget = quadraui::decode_widget(
+            "data_table",
+            serde_json::json!({
+                "id": "table:wire-detail",
+                "columns": [
+                    {"title": "id", "detail": "INTEGER", "width": {"Flex": 1.0}},
+                    {"title": "name", "width": {"Flex": 1.0}},
+                ],
+                "rows": [
+                    {"cells": [{"spans": [{"text": "1"}]}, {"spans": [{"text": "Alice"}]}]},
+                ],
+            }),
+        )
+        .expect("data_table decodes with a column 'detail' key");
+        let data_table = widget
+            .as_any()
+            .downcast_ref::<DataTable>()
+            .expect("data_table decodes to quadraui::DataTable")
+            .clone();
+        assert_eq!(
+            data_table.columns[0].detail.as_deref(),
+            Some("INTEGER"),
+            "the wire 'detail' key must decode onto Column::detail"
+        );
+
+        let logic = DataTableLogic {
+            data_table,
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let driver = TuiDriver::new(logic, 40, 6);
+        assert!(
+            driver.screen_contains("id INTEGER"),
+            "the decoded detail should paint after the title:\n{}",
+            driver.screen()
+        );
     }
 
     /// Clicking a tab body inside a `LayoutTabs` tab group — with no app
