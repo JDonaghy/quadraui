@@ -1,16 +1,17 @@
-//! `DataTable` keyboard-triggered inline cell edit demo
-//! ([`tui_data_table_editing`]).
+//! `DataTable` inline cell edit demo ([`tui_data_table_editing`]).
 //!
-//! A small roster table where F2 at the keyboard cursor starts editing
-//! the focused cell, typing edits the buffer, Enter/Tab commit it into
-//! the table's own rows, and Escape cancels — the same `CellEditState`
-//! request/start/change/commit/cancel vocabulary `DataTable` shares with
-//! `CellGrid`'s own inline editor.
+//! A small roster table where F2 at the keyboard cursor, or a
+//! double-click on a cell, starts editing it; typing edits the buffer,
+//! Enter/Tab commit it into the table's own rows, and Escape cancels —
+//! the same `CellEditState` request/start/change/commit/cancel
+//! vocabulary `DataTable` shares with `CellGrid`'s own inline editor.
 //!
 //! Keys:
 //! - ↑ / ↓ or a click — select a row
 //! - ← / → — move the keyboard's column cursor
 //! - F2 — start editing the cursor cell, seeded with its current text
+//! - a double-click — start editing the clicked cell, seeded with its
+//!   current text and the caret under the pointer
 //! - Enter / Tab — commit the edit
 //! - Escape — cancel an edit in progress, or quit with none active
 //! - q — quit (ignored while an edit is in progress, the same way any
@@ -92,7 +93,7 @@ impl DataTableEditingApp {
         Self {
             id,
             table,
-            last_message: "↑↓ select · ←→ column · F2 edit · q quit".into(),
+            last_message: "↑↓ select · ←→ column · F2/double-click edit · q quit".into(),
             table_rect: StdCell::new(Rect::new(0.0, 0.0, 0.0, 0.0)),
         }
     }
@@ -181,6 +182,10 @@ impl AppLogic for DataTableEditingApp {
                     selection_anchor: None,
                     placeholder: None,
                 }));
+                self.last_message = "editing — Enter/Tab commit, Esc cancels".into();
+            }
+            DataTableEvent::CellEditStarted { edit, .. } => {
+                self.table.editing = Some(Box::new(edit.clone()));
                 self.last_message = "editing — Enter/Tab commit, Esc cancels".into();
             }
             DataTableEvent::CellEditChanged { edit, .. } => {

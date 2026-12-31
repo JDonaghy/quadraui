@@ -1,9 +1,10 @@
 #![cfg(feature = "tui")]
-//! Black-box coverage for `DataTable`'s keyboard-triggered inline cell
-//! edit: F2 at the keyboard cursor asks for an edit
-//! (`DataTableEvent::CellEditRequested`), typing edits the buffer
-//! (`CellEditChanged`), Enter/Tab commit (`CellEditCommitted`), Escape
-//! cancels (`CellEditCancelled`) — driven through the real
+//! Black-box coverage for `DataTable`'s inline cell edit, keyboard- and
+//! mouse-triggered alike: F2 at the keyboard cursor asks for an edit
+//! (`DataTableEvent::CellEditRequested`), a double-click self-seeds one
+//! at the clicked cell and caret (`CellEditStarted`), typing edits the
+//! buffer (`CellEditChanged`), Enter/Tab commit (`CellEditCommitted`),
+//! Escape cancels (`CellEditCancelled`) — driven through the real
 //! `event -> handle -> render` path (`FrameTree` + `Surface::Widget`), the
 //! same way `tests/tui_widgets_a/widget_contract_cell_grid_editing.rs`
 //! covers `CellGrid`'s own inline edit.
@@ -107,6 +108,9 @@ fn apply(table: &mut DataTable, event: &UiEvent) -> bool {
                 selection_anchor: None,
                 placeholder: None,
             }));
+        }
+        DataTableEvent::CellEditStarted { edit, .. } => {
+            table.editing = Some(Box::new(edit.clone()));
         }
         DataTableEvent::CellEditChanged { edit, .. } => {
             table.editing = Some(Box::new(edit.clone()));
@@ -421,5 +425,164 @@ fn a_windowed_table_edits_the_absolute_row_not_the_band_local_one() {
             text: format!("!r{target}"),
         }),
         "the commit lands on the absolute row the edit was opened on"
+    );
+}
+
+/// A double-click self-seeds an edit at the clicked cell with no
+/// `CellEditRequested` round trip — the mouse already knows both the
+/// cell and, through its own `x`, where in the text the caret should
+/// land. Row 0 ("alice") spans local y in `[1, 2)`; column 0 spans local
+/// x in `[0, 10)`; a double-click at `x == 2` lands two characters in
+/// (`"al|ice"`).
+#[test]
+fn double_click_self_seeds_an_edit_at_the_clicked_cell_and_caret() {
+    let mut driver = driver();
+    driver.double_click(AREA.x + 2.0, AREA.y + 1.0);
+
+    assert!(
+        applied(&driver).contains(&DataTableEvent::CellEditStarted {
+            row: 0,
+            col: 0,
+            edit: CellEditState {
+                text: "alice".into(),
+                cursor: 2,
+                selection_anchor: None,
+                placeholder: None,
+            },
+        }),
+        "a double-click self-seeds the edit with the cell's own text and the clicked caret: {:?}",
+        applied(&driver)
+    );
+    assert_eq!(
+        driver
+            .app()
+            .widget
+            .editing
+            .as_deref()
+            .map(|e| (e.text.as_str(), e.cursor)),
+        Some(("alice", 2))
+    );
+}
+
+/// A double-click still reports the row as double-clicked too — the two
+/// meanings ("open this row" and "edit this cell") are independent, not
+/// alternatives, so a host that only listens for one of them keeps
+/// working unchanged.
+#[test]
+fn double_click_also_still_reports_row_double_clicked() {
+    let mut driver = driver();
+    driver.double_click(AREA.x + 2.0, AREA.y + 1.0);
+
+    let events = applied(&driver);
+    assert!(
+        events.contains(&DataTableEvent::RowDoubleClicked { idx: 0 }),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, DataTableEvent::CellEditStarted { .. })),
+        "{events:?}"
+    );
+}
+
+/// Typing after a double-click edits the self-seeded buffer at the
+/// clicked caret, exactly as typing after F2's seeded buffer does.
+#[test]
+fn typing_after_a_double_click_edits_the_seeded_buffer() {
+    let mut driver = driver();
+    driver.double_click(AREA.x + 2.0, AREA.y + 1.0);
+
+    driver.type_char('X');
+    assert_eq!(
+        driver
+            .app()
+            .widget
+            .editing
+            .as_deref()
+            .map(|e| e.text.as_str()),
+        Some("alXice"),
+        "typing inserts at the clicked caret (byte offset 2)"
+    );
+
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(
+        applied(&driver).last(),
+        Some(&DataTableEvent::CellEditCommitted {
+            row: 0,
+            col: 0,
+            text: "alXice".into(),
+        })
+    );
+}
+
+/// A double-click on a row of a table with no columns at all resolves a
+/// row ([`DataTableLayout::hit_test`] only needs `y`) but
+/// [`DataTableLayout::column_hit`] answers `None` for every `x` (nothing
+/// to iterate), so it self-seeds no edit. Mirrors
+/// [`f2_with_no_selection_is_ignored`]'s guard for the keyboard path —
+/// the same `col: None` no-op [`Self::focus_column`] already has.
+#[test]
+fn double_click_with_no_columns_starts_no_edit() {
+    let columnless = DataTable {
+        columns: vec![],
+        ..table()
+    };
+    let mut driver = one_widget::driver(columnless, AREA, 20, 5, apply as Apply<DataTable>);
+    driver.double_click(AREA.x + 2.0, AREA.y + 1.0);
+
+    assert!(
+        applied(&driver)
+            .iter()
+            .any(|e| matches!(e, DataTableEvent::RowDoubleClicked { idx: 0 })),
+        "the row event still fires: {:?}",
+        applied(&driver)
+    );
+    assert!(
+        !applied(&driver)
+            .iter()
+            .any(|e| matches!(e, DataTableEvent::CellEditStarted { .. })),
+        "{:?}",
+        applied(&driver)
+    );
+}
+
+/// A windowed table's double-click self-seeds the edit on the absolute
+/// row, reading its text from the loaded band — the mouse counterpart to
+/// [`a_windowed_table_edits_the_absolute_row_not_the_band_local_one`]'s
+/// F2 coverage.
+#[test]
+fn a_windowed_table_double_click_self_seeds_the_absolute_row() {
+    const TOTAL: usize = 20;
+    const WINDOW_START: usize = 5;
+
+    let windowed = DataTable {
+        rows: (WINDOW_START..WINDOW_START + 4)
+            .map(|abs| row(&format!("r{abs}"), "0"))
+            .collect(),
+        scroll_offset: WINDOW_START,
+        items_window: Some(ItemsWindow::new(WINDOW_START, TOTAL)),
+        ..table()
+    };
+    let mut driver = one_widget::driver(windowed, AREA, 20, 5, apply as Apply<DataTable>);
+
+    // Local body row 2 (below the header row) is absolute row
+    // `WINDOW_START + 2` — the third row of the loaded slice.
+    let target = WINDOW_START + 2;
+    driver.double_click(AREA.x + 2.0, AREA.y + 3.0);
+
+    assert!(
+        applied(&driver).contains(&DataTableEvent::CellEditStarted {
+            row: target,
+            col: 0,
+            edit: CellEditState {
+                text: format!("r{target}"),
+                cursor: 2,
+                selection_anchor: None,
+                placeholder: None,
+            },
+        }),
+        "the double-click self-seeds the edit on the absolute row, not the band-local one: {:?}",
+        applied(&driver)
     );
 }

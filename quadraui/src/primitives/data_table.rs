@@ -3135,6 +3135,14 @@ pub struct DataTablePrimitiveLayout {
     pub vscrollbar: Option<crate::primitives::scrollbar::Scrollbar>,
     /// [`Self::vscrollbar`]'s own resolved layout.
     pub vscrollbar_layout: Option<crate::primitives::scrollbar::ScrollbarLayout>,
+    /// [`crate::primitive::LayoutCtx::char_width`] at the time
+    /// [`Primitive::layout`](crate::primitive::Primitive::layout) was
+    /// called — one logical unit per character on TUI's cell grid, a real
+    /// measured glyph advance on a pixel backend. A double-click that
+    /// self-seeds [`DataTableEvent::CellEditStarted`] converts its click
+    /// `x` into a caret byte offset through this, the same way
+    /// [`crate::CellGrid`]'s own `char_width` does for its click-to-edit.
+    pub char_width: f32,
 }
 
 #[cfg(any(
@@ -3340,6 +3348,7 @@ impl DataTable {
                 window: None,
                 vscrollbar: None,
                 vscrollbar_layout: None,
+                char_width: ctx.char_width,
             };
         }
         // `self.row_height`, when set, wins over the backend's own chrome
@@ -3379,6 +3388,7 @@ impl DataTable {
             window: None,
             vscrollbar: None,
             vscrollbar_layout: None,
+            char_width: ctx.char_width,
         }
     }
 
@@ -3987,6 +3997,106 @@ impl DataTable {
         crate::Handled::Event(DataTableEvent::CellEditRequested { row, col })
     }
 
+    /// The plain text of the loaded cell at absolute `(row, col)` —
+    /// flattening every [`StyledText`] span the same way
+    /// [`Self::handle_key`]'s typeahead jump already does for column 0.
+    /// `row` is rebased onto [`Self::rows`]' own loaded slice through
+    /// [`crate::behaviour::row_window::ItemsWindow::loaded_index`] when
+    /// [`Self::items_window`] is set; `""` when `row`/`col` isn't loaded
+    /// there — a double-click can only land on a painted, therefore
+    /// loaded, cell, so this is a defensive default, not a path real
+    /// input reaches.
+    fn cell_text_at(&self, row: usize, col: usize) -> String {
+        let local = match self.items_window {
+            Some(window) => window.loaded_index(self.rows.len(), row),
+            None => Some(row),
+        };
+        local
+            .and_then(|r| self.rows.get(r))
+            .and_then(|r| r.cells.get(col))
+            .map(|styled| styled.spans.iter().map(|s| s.text.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The byte offset into `text` under viewport-space `x` within
+    /// resolved column `col` — the double-click counterpart to
+    /// [`crate::CellGrid`]'s own click-to-edit caret placement, using
+    /// [`DataTableLayout::content_x`] and
+    /// [`DataTablePrimitiveLayout::char_width`] the same way
+    /// `CellGrid::text_click_offset` uses its own `char_width`. `text.len()`
+    /// when `col` has no resolved column (defensive only — the caller
+    /// already resolved `col` from the same layout via
+    /// [`DataTableLayout::column_hit`]).
+    fn click_offset(layout: &DataTablePrimitiveLayout, col: usize, x: f32, text: &str) -> usize {
+        let Some(rc) = layout.layout.columns.get(col) else {
+            return text.len();
+        };
+        let cx = layout.layout.content_x(x);
+        let chars = ((cx - rc.x) / layout.char_width.max(f32::EPSILON))
+            .floor()
+            .max(0.0) as usize;
+        crate::behaviour::text_edit::col_to_byte(text, chars)
+    }
+
+    /// Double-click on row `row` at viewport-space `x`, column `col` (from
+    /// [`DataTableLayout::column_hit`]): self-seeds
+    /// [`DataTableEvent::CellEditStarted`] with that cell's own current
+    /// text and the caret where the click landed — the mouse already
+    /// knows both, so there's no [`DataTableEvent::CellEditRequested`]
+    /// round trip, the way [`crate::CellGrid`]'s own double-click starts
+    /// an edit regardless of its `edit_on_click` flag. Emitted alongside
+    /// the caller's own [`DataTableEvent::RowDoubleClicked`] — the two
+    /// are independent, not alternatives, the same way
+    /// [`Self::handle_row_press`] emits `ColumnFocused` alongside its own
+    /// row event. A host that answers neither (an `#[non_exhaustive]`
+    /// consumer not matching this variant) keeps exactly the "open this
+    /// row" meaning `RowDoubleClicked` already had. A no-op when the
+    /// double-click landed outside every column (`col: None`) or outside
+    /// the row range.
+    ///
+    /// Latches `state.cursor`/`state.selected` to `row` first, the same
+    /// book-keeping [`Self::handle_row_press`]'s left-button branch
+    /// already did for the single press
+    /// [`crate::dispatch::DoubleClickDetector`] folded this double-click
+    /// out of — so [`Self::current_idx`] resolves `row` for the Enter/Tab
+    /// commit and Escape cancel that follow, even when a caller (a test
+    /// driver that synthesises the fold directly) never ran that first
+    /// press at all.
+    fn start_click_edit(
+        &self,
+        state: &mut DataTableState,
+        row: usize,
+        col: Option<usize>,
+        x: f32,
+        layout: &DataTablePrimitiveLayout,
+        cx: &mut crate::interactive::EventCx,
+    ) {
+        use crate::interactive::WidgetAction;
+        let Some(col) = col else {
+            return;
+        };
+        if row >= self.row_count() || col >= self.columns.len() {
+            return;
+        }
+        state.cursor = Some(row);
+        state.selected.set(&self.selected_idx, Some(row));
+        let text = self.cell_text_at(row, col);
+        let cursor = Self::click_offset(layout, col, x, &text);
+        cx.emit(
+            DataTableEvent::CellEditStarted {
+                row,
+                col,
+                edit: CellEditState {
+                    text,
+                    cursor,
+                    selection_anchor: None,
+                    placeholder: None,
+                },
+            }
+            .into_ui_event(self.id),
+        );
+    }
+
     /// Dispatch one key while [`Self::editing`] is active, targeting the
     /// cell at `(`[`Self::current_idx`]`, `[`DataTableState::cursor_col`]`)`
     /// — Escape cancels, Enter/Tab commit, everything else edits
@@ -4027,9 +4137,11 @@ impl DataTable {
     /// editing handler ([`crate::behaviour::text_edit::handle_flat_edit_event`],
     /// the one [`crate::CellGrid`], [`crate::TextField`] and `Form`'s text
     /// row use), reporting a changed buffer, caret or selection as
-    /// [`DataTableEvent::CellEditChanged`]. No pointer support: a mouse
-    /// gesture never reaches this edit session (double-click-to-edit is a
-    /// different issue), so `offset_at` always answers `None`.
+    /// [`DataTableEvent::CellEditChanged`]. No pointer support: a pointer
+    /// gesture is inert while an edit is already open ([`Self::handle`]'s
+    /// own doc), and [`Self::start_click_edit`]'s own caret placement
+    /// runs before this session starts, not from inside it — so
+    /// `offset_at` always answers `None`.
     fn edit_changed(
         &self,
         edit: &CellEditState,
@@ -4361,7 +4473,19 @@ impl crate::interactive::Interactive for DataTable {
                 ..
             } => match hit(local) {
                 DataTableHit::Row { idx } => {
-                    self.focus_column(state, layout.layout.column_hit(local.x), cx);
+                    // The single press `DoubleClickDetector` folds this
+                    // `DoubleClick` out of already requested focus through
+                    // this same table's `Down(Left)` arm above — a no-op
+                    // here in that case. A caller that synthesises
+                    // `DoubleClick` directly with no preceding press (a
+                    // test driver, a backend with no detector of its own)
+                    // still needs it: without focus, the Enter/Tab/Escape
+                    // that follow `start_click_edit`'s own seeded edit
+                    // below never reach this widget's `handle` at all.
+                    cx.request_focus(None);
+                    let col = layout.layout.column_hit(local.x);
+                    self.focus_column(state, col, cx);
+                    self.start_click_edit(state, idx, col, local.x, layout, cx);
                     Handled::Event(DataTableEvent::RowDoubleClicked { idx })
                 }
                 _ => Handled::Ignored,

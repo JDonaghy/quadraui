@@ -49,6 +49,9 @@ pub struct TreeTablePrimitiveLayout {
     pub scroll_offset: usize,
     /// `table.rows.len()` at layout time.
     pub total_rows: usize,
+    /// [`LayoutCtx::char_width`] at layout time — forwarded onto
+    /// [`Self::table_layout`] unchanged.
+    pub char_width: f32,
 }
 
 impl TreeTablePrimitiveLayout {
@@ -76,6 +79,7 @@ impl TreeTablePrimitiveLayout {
             window: None,
             vscrollbar: None,
             vscrollbar_layout: None,
+            char_width: self.char_width,
         }
     }
 
@@ -188,6 +192,7 @@ impl Primitive for TreeTable {
                 .table
                 .effective_scroll_offset(ctx.line_height, scroll_px),
             total_rows: self.table.rows.len(),
+            char_width: ctx.char_width,
         }
     }
 
