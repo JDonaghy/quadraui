@@ -547,6 +547,42 @@ fn double_click_with_no_columns_starts_no_edit() {
     );
 }
 
+/// `cell_padding_x` insets a cell's painted text by whole cells
+/// (`DataTable::padding_cells`) — the same inset
+/// `paint_cells::padded_usable` adds to `col_x` for both the edit buffer
+/// and the non-edit cell text. A double-click must place the caret under
+/// the glyph the pointer landed on, not `padding_cells()` cells to its
+/// right: with a 1-cell pad, column 0's text starts at local x `1`
+/// instead of `0`, so a click at local x `3` (two cells past the text
+/// start) still lands at caret `2` (`"al|ice"`), exactly where
+/// [`double_click_self_seeds_an_edit_at_the_clicked_cell_and_caret`]'s
+/// unpadded click at x `2` landed.
+#[test]
+fn double_click_accounts_for_cell_padding_when_placing_the_caret() {
+    let padded = DataTable {
+        cell_padding_x: Some(1.0),
+        ..table()
+    };
+    let mut driver = one_widget::driver(padded, AREA, 20, 5, apply as Apply<DataTable>);
+    driver.double_click(AREA.x + 3.0, AREA.y + 1.0);
+
+    assert!(
+        applied(&driver).contains(&DataTableEvent::CellEditStarted {
+            row: 0,
+            col: 0,
+            edit: CellEditState {
+                text: "alice".into(),
+                cursor: 2,
+                selection_anchor: None,
+                placeholder: None,
+            },
+        }),
+        "a 1-cell pad shifts the click target right by one cell too, so the caret still \
+         lands under the pointer rather than one char further right: {:?}",
+        applied(&driver)
+    );
+}
+
 /// A windowed table's double-click self-seeds the edit on the absolute
 /// row, reading its text from the loaded band — the mouse counterpart to
 /// [`a_windowed_table_edits_the_absolute_row_not_the_band_local_one`]'s

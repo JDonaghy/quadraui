@@ -4023,16 +4023,29 @@ impl DataTable {
     /// [`crate::CellGrid`]'s own click-to-edit caret placement, using
     /// [`DataTableLayout::content_x`] and
     /// [`DataTablePrimitiveLayout::char_width`] the same way
-    /// `CellGrid::text_click_offset` uses its own `char_width`. `text.len()`
-    /// when `col` has no resolved column (defensive only — the caller
-    /// already resolved `col` from the same layout via
+    /// `CellGrid::text_click_offset` uses its own `char_width`. Subtracts
+    /// [`Self::padding_cells`] (in whole cells, converted to the same units
+    /// as `char_width`) before dividing, matching the inset
+    /// [`crate::primitives::data_table::paint_cells::padded_usable`] adds
+    /// to `col_x` for both the edit buffer and the non-edit cell text — so
+    /// a table with [`Self::cell_padding_x`] set places the caret under the
+    /// glyph the pointer landed on rather than `padding_cells()` cells to
+    /// its right. `text.len()` when `col` has no resolved column (defensive
+    /// only — the caller already resolved `col` from the same layout via
     /// [`DataTableLayout::column_hit`]).
-    fn click_offset(layout: &DataTablePrimitiveLayout, col: usize, x: f32, text: &str) -> usize {
+    fn click_offset(
+        &self,
+        layout: &DataTablePrimitiveLayout,
+        col: usize,
+        x: f32,
+        text: &str,
+    ) -> usize {
         let Some(rc) = layout.layout.columns.get(col) else {
             return text.len();
         };
         let cx = layout.layout.content_x(x);
-        let chars = ((cx - rc.x) / layout.char_width.max(f32::EPSILON))
+        let pad = f32::from(self.padding_cells()) * layout.char_width;
+        let chars = ((cx - rc.x - pad) / layout.char_width.max(f32::EPSILON))
             .floor()
             .max(0.0) as usize;
         crate::behaviour::text_edit::col_to_byte(text, chars)
@@ -4081,7 +4094,7 @@ impl DataTable {
         state.cursor = Some(row);
         state.selected.set(&self.selected_idx, Some(row));
         let text = self.cell_text_at(row, col);
-        let cursor = Self::click_offset(layout, col, x, &text);
+        let cursor = self.click_offset(layout, col, x, &text);
         cx.emit(
             DataTableEvent::CellEditStarted {
                 row,
