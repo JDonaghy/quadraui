@@ -221,8 +221,24 @@ pub struct MessageListLayout {
     pub resolved_scroll_offset: usize,
     /// The rect the rows were laid out in.
     pub bounds: Rect,
-    /// The uniform row height the rows were laid out at.
+    /// The uniform row height the rows were laid out at ([`MessageList::layout`]),
+    /// or the base row height variable-height rows are a multiple of
+    /// ([`MessageList::layout_scaled`]).
     pub line_height: f32,
+    /// The largest `scroll_top` that still shows the last row whole — the
+    /// clamp [`MessageList::handle`]'s wheel routing scrolls against.
+    ///
+    /// [`MessageList::layout`] fills this from the uniform
+    /// `rows.len() - floor(bounds.height / line_height)` arithmetic, same
+    /// as before this field existed. [`MessageList::layout_scaled`] walks
+    /// back from the last row instead, adding each row's real
+    /// `line_height * row.scale.max(1.0)` height for as long as the
+    /// running total still fits the viewport, so a heading row in the
+    /// final screenful (taller than `line_height`) is accounted for —
+    /// the uniform arithmetic would under-count how much height the tail
+    /// rows need, letting `layout_row_stack` clip or drop the last row
+    /// instead of ever scrolling far enough to show it whole.
+    pub max_scroll_top: usize,
 }
 
 impl MessageList {
@@ -247,6 +263,11 @@ impl MessageList {
             rect.width,
             |_| (measure.line_height, ()),
         );
+        let viewport_rows = if measure.line_height > 0.0 {
+            (rect.height / measure.line_height).floor() as usize
+        } else {
+            0
+        };
         MessageListLayout {
             visible_rows: stacked
                 .visible
@@ -259,6 +280,7 @@ impl MessageList {
             resolved_scroll_offset: stacked.resolved_scroll_offset,
             bounds: rect,
             line_height: measure.line_height,
+            max_scroll_top: self.rows.len().saturating_sub(viewport_rows),
         }
     }
 
@@ -336,7 +358,38 @@ impl MessageList {
             resolved_scroll_offset: stacked.resolved_scroll_offset,
             bounds: rect,
             line_height: base_line_height,
+            max_scroll_top: self.max_scroll_top_scaled(rect.height, base_line_height),
         }
+    }
+
+    /// The largest `scroll_top` that still fills a `viewport_height`-tall
+    /// viewport without clipping or dropping its last row, when rows
+    /// stack at their real, variable heights (see [`Self::layout_scaled`]).
+    ///
+    /// Walks back from the last row, adding each row's real
+    /// `base_line_height * row.scale.max(1.0)` height to a running total
+    /// only while doing so keeps that total at or under `viewport_height`
+    /// — so the returned index is the smallest tail that still fits
+    /// whole. Scrolling to it never asks [`row_stack::layout_row_stack`]
+    /// to paint more row-height than the viewport has room for, so it
+    /// never clips or drops the last row the way summing until the
+    /// viewport merely looks full (then handing that, possibly
+    /// overflowing, index straight to the row stack) would: a heading
+    /// row's real height can overshoot `viewport_height` well before the
+    /// uniform `rows.len() - floor(viewport_height / base_line_height)`
+    /// clamp [`Self::layout`] uses would expect.
+    fn max_scroll_top_scaled(&self, viewport_height: f32, base_line_height: f32) -> usize {
+        let mut idx = self.rows.len();
+        let mut filled = 0.0;
+        while idx > 0 {
+            let height = base_line_height * self.rows[idx - 1].scale.max(1.0);
+            if filled + height > viewport_height {
+                break;
+            }
+            idx -= 1;
+            filled += height;
+        }
+        idx
     }
 }
 
@@ -360,17 +413,6 @@ pub enum MessageListEvent {
 impl crate::interactive::WidgetAction for MessageListEvent {
     fn into_ui_event(self, id: WidgetId) -> crate::UiEvent {
         crate::UiEvent::MessageList(id, self)
-    }
-}
-
-impl MessageListLayout {
-    /// How many whole rows fit in [`Self::bounds`].
-    fn viewport_rows(&self) -> usize {
-        if self.line_height > 0.0 {
-            (self.bounds.height / self.line_height).floor() as usize
-        } else {
-            0
-        }
     }
 }
 
@@ -483,7 +525,7 @@ impl crate::interactive::Interactive for MessageList {
         if delta == 0 {
             return Handled::Ignored;
         }
-        let max = self.rows.len().saturating_sub(layout.viewport_rows());
+        let max = layout.max_scroll_top;
         let scroll_top =
             crate::primitives::scrollbar::scroll_by_clamped(self.scroll_top.min(max), delta, max);
         if scroll_top == self.scroll_top {
@@ -1232,6 +1274,108 @@ mod tests {
         assert_eq!(
             list.hit_test(rect, measure, 5.0, 0.5),
             MessageListHit::Empty
+        );
+    }
+
+    #[test]
+    fn layout_sets_max_scroll_top_from_the_uniform_viewport_rows() {
+        let list = list_with_rows(11, 0);
+        let rect = Rect::new(0.0, 0.0, 40.0, 48.0);
+        let layout = list.layout(rect, MessageListMeasure::new(16.0));
+        // Unchanged from the pre-`max_scroll_top` arithmetic:
+        // `rows.len() - floor(bounds.height / line_height)`.
+        assert_eq!(layout.max_scroll_top, 11 - 3);
+    }
+
+    /// Regression test for a wheel that could never reach the last line
+    /// when the trailing rows' real heights (variable, via
+    /// [`MessageList::layout_scaled`]) summed to more than the viewport —
+    /// a heading row near the end made the uniform
+    /// `rows.len() - floor(viewport_height / base_line_height)` clamp let
+    /// `MessageList::handle` scroll to a `scroll_top` from which
+    /// `row_stack::layout_row_stack` dropped the final row outright
+    /// (`y >= y_end` before it was reached).
+    #[test]
+    fn layout_scaled_max_scroll_top_accounts_for_a_trailing_heading_row() {
+        // 11 rows, matching the shape of a Markdown document ending
+        // `# C\n\nend`: row 8 is a heading (scale 2.0, so 32px tall at a
+        // 16px base), rows 9 and 10 are the blank line and `end` (16px
+        // each). Viewport is exactly 3 base rows (48px) tall.
+        let mut list = list_with_rows(11, 0);
+        list.rows[8].scale = 2.0;
+        let rect = Rect::new(0.0, 0.0, 40.0, 48.0);
+
+        // The uniform clamp would allow scrolling only to row 8 — from
+        // there, the heading (32px) plus the two trailing rows (16px
+        // each) is 64px, overflowing the 48px viewport.
+        let uniform_max = list.rows.len() - 3;
+        assert_eq!(uniform_max, 8);
+
+        let layout = list.layout_scaled(rect, 16.0);
+        // The scaled clamp stops one row later: from row 9, the blank
+        // line plus `end` is 32px, which fits whole.
+        assert_eq!(layout.max_scroll_top, 9);
+    }
+
+    #[test]
+    fn layout_scaled_max_scroll_top_lets_the_last_row_paint_in_full() {
+        let mut list = list_with_rows(11, 0);
+        list.rows[8].scale = 2.0;
+        let rect = Rect::new(0.0, 0.0, 40.0, 48.0);
+        list.scroll_top = list.layout_scaled(rect, 16.0).max_scroll_top;
+
+        let layout = list.layout_scaled(rect, 16.0);
+        let last = layout
+            .visible_rows
+            .last()
+            .expect("the last row is visible once scrolled to max_scroll_top");
+        assert_eq!(last.idx, 10, "the last row (`end`) is reached");
+        assert_eq!(
+            last.bounds.height, 16.0,
+            "the last row paints at its full, unclipped height"
+        );
+    }
+
+    #[test]
+    fn handle_wheels_all_the_way_to_a_trailing_heading_without_dropping_the_last_row() {
+        use crate::interactive::{Interactive, RoutedEvent};
+        use crate::primitive::Units;
+        use crate::Handled;
+
+        let mut list = list_with_rows(11, 0);
+        list.rows[8].scale = 2.0;
+        let rect = Rect::new(0.0, 0.0, 40.0, 48.0);
+        let wheel = RoutedEvent::Wheel {
+            dx: 0.0,
+            dy: -1.0,
+            local: crate::event::Point::new(1.0, 1.0),
+            mods: Default::default(),
+        };
+
+        // Scroll wheel notches down until the list stops reporting a
+        // scroll change.
+        loop {
+            let layout = list.layout_scaled(rect, 16.0);
+            let (handled, _) = crate::compose::widget_host::with_cx(list.id, Units::Pixels, |cx| {
+                list.handle(&mut (), &wheel, &layout, cx)
+            });
+            match handled {
+                Handled::Event(MessageListEvent::Scrolled { scroll_top, .. }) => {
+                    list.scroll_top = scroll_top;
+                }
+                _ => break,
+            }
+        }
+
+        let layout = list.layout_scaled(rect, 16.0);
+        let last = layout
+            .visible_rows
+            .last()
+            .expect("wheeling to the end must leave the last row visible");
+        assert_eq!(last.idx, 10);
+        assert_eq!(
+            last.bounds.height, 16.0,
+            "the last row is never clipped or dropped once wheeled all the way down"
         );
     }
 }
