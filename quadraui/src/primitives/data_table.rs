@@ -1066,14 +1066,8 @@ impl DataTable {
     }
 
     /// [`Self::padding_x`] rounded to the nearest whole terminal cell —
-    /// the unit [`crate::primitives::data_table::paint_cells`] insets by,
-    /// and the unit [`Self::click_offset`] subtracts in to agree with it.
-    #[cfg(any(
-        feature = "gtk",
-        feature = "tui",
-        feature = "win",
-        all(feature = "macos", target_os = "macos")
-    ))]
+    /// the unit [`crate::primitives::data_table::paint_cells`] insets by.
+    #[cfg(feature = "tui")]
     pub(crate) fn padding_cells(&self) -> u16 {
         self.padding_x().round() as u16
     }
@@ -4024,20 +4018,30 @@ impl DataTable {
             .unwrap_or_default()
     }
 
+    /// The x inset, in layout units, between a column's edge and its
+    /// painted text for a table whose [`Self::padding_x`] is `pad_x`:
+    /// whole cells (`pad_x` rounded, as
+    /// `paint_cells::padded_usable` insets) on a cell grid
+    /// (`char_width <= 1.0`), `pad_x` itself on a pixel backend, as
+    /// `TablePaintCtx::content_rect` insets.
+    fn click_pad(pad_x: f32, char_width: f32) -> f32 {
+        if char_width <= 1.0 {
+            pad_x.round()
+        } else {
+            pad_x
+        }
+    }
+
     /// The byte offset into `text` under viewport-space `x` within
     /// resolved column `col` — the double-click counterpart to
     /// [`crate::CellGrid`]'s own click-to-edit caret placement, using
     /// [`DataTableLayout::content_x`] and
     /// [`DataTablePrimitiveLayout::char_width`] the same way
     /// `CellGrid::text_click_offset` uses its own `char_width`. Subtracts
-    /// [`Self::padding_cells`] (in whole cells, converted to the same units
-    /// as `char_width`) before dividing, matching the inset
-    /// [`crate::primitives::data_table::paint_cells::padded_usable`] adds
-    /// to `col_x` for both the edit buffer and the non-edit cell text — so
-    /// a table with [`Self::cell_padding_x`] set places the caret under the
-    /// glyph the pointer landed on rather than `padding_cells()` cells to
-    /// its right. `text.len()` when `col` has no resolved column (defensive
-    /// only — the caller already resolved `col` from the same layout via
+    /// the cell's text inset ([`Self::click_pad`]) before dividing, so the
+    /// caret lands under the glyph the pointer is on. `text.len()` when
+    /// `col` has no resolved column (defensive only — the caller already
+    /// resolved `col` from the same layout via
     /// [`DataTableLayout::column_hit`]).
     fn click_offset(
         &self,
@@ -4050,7 +4054,7 @@ impl DataTable {
             return text.len();
         };
         let cx = layout.layout.content_x(x);
-        let pad = f32::from(self.padding_cells()) * layout.char_width;
+        let pad = Self::click_pad(self.padding_x(), layout.char_width);
         let chars = ((cx - rc.x - pad) / layout.char_width.max(f32::EPSILON))
             .floor()
             .max(0.0) as usize;
@@ -4067,9 +4071,7 @@ impl DataTable {
     /// the caller's own [`DataTableEvent::RowDoubleClicked`] — the two
     /// are independent, not alternatives, the same way
     /// [`Self::handle_row_press`] emits `ColumnFocused` alongside its own
-    /// row event. A host that answers neither (an `#[non_exhaustive]`
-    /// consumer not matching this variant) keeps exactly the "open this
-    /// row" meaning `RowDoubleClicked` already had. A no-op when the
+    /// row event. A no-op when the
     /// double-click landed outside every column (`col: None`) or outside
     /// the row range.
     ///
@@ -4661,6 +4663,29 @@ mod tests {
         let rows = layout.layout.visible_rows.max(1);
         assert!(scroll <= 70 && 70 < scroll + rows, "{scroll}");
         assert!(!Interactive::settle(&table, &mut state, &layout));
+    }
+
+    /// On a pixel layout (`char_width` 8) a `cell_padding_x` of 8 insets
+    /// text by 8 layout units, as `TablePaintCtx::content_rect` paints
+    /// it, so a click three glyphs past the text start lands at caret 3.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[test]
+    fn click_offset_subtracts_pixel_padding_in_layout_units() {
+        use crate::primitive::{LayoutCtx, Primitive};
+        let mut table = make_table(1, 3);
+        table.cell_padding_x = Some(8.0);
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let layout = Primitive::layout(&table, &ctx, Rect::new(0.0, 0.0, 400.0, 100.0));
+        let col_x = layout.layout.columns[0].x + layout.layout.inset_x;
+        let text = "abcdefgh";
+        let x = col_x + 8.0 + 3.0 * 8.0 + 1.0;
+        assert_eq!(table.click_offset(&layout, 0, x, text), 3);
+        assert_eq!(table.click_offset(&layout, 0, col_x + 2.0, text), 0);
     }
 
     /// `row_height` overrides the pixel-backend row/header pitch — the
