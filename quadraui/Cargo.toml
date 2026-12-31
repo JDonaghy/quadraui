@@ -2493,3 +2493,13 @@ required-features = ["tui"]
 name = "gtk_data_table_editing"
 path = "examples/gtk_data_table_editing.rs"
 required-features = ["gtk"]
+
+[[example]]
+name = "tui_container_chrome"
+path = "examples/tui_container_chrome.rs"
+required-features = ["tui"]
+
+[[example]]
+name = "gtk_container_chrome"
+path = "examples/gtk_container_chrome.rs"
+required-features = ["gtk"]
