@@ -15,7 +15,7 @@
 // against that same `dist/` build.
 declare function require(id: string): unknown;
 
-import type { Chat, ChatEvent, StyledText } from "./wire";
+import type { Chat, ChatEvent, ShellConfigDescriptor, StyledText } from "./wire";
 import * as host from "./app/host";
 
 type NativeModule = typeof import("../index.js");
@@ -654,7 +654,7 @@ export type RenderCtx = InstanceType<typeof native.RenderCtx>;
  * it stays unwrapped.
  */
 export class QuiApp extends native.QuiApp {
-  constructor(width: number, height: number, shell?: Record<string, unknown>) {
+  constructor(width: number, height: number, shell?: ShellConfigDescriptor) {
     try {
       super(width, height, shell);
     } catch (err) {

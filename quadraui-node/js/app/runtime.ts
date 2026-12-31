@@ -48,7 +48,7 @@ import type {
   QuiShellControl,
 } from "../index";
 import type { Poller, ReboundPrototypes, Watcher } from "./hotReload";
-import type { Anchor, Color } from "../wire";
+import type { Anchor, Color, ShellConfigDescriptor } from "../wire";
 
 import { _setCurrentMenuViews } from "./nodes";
 import * as hr from "./hotReload";
@@ -155,7 +155,7 @@ export interface NativeShellControl {
  * needs one and none has been registered yet.
  */
 export interface NativeAppFactory {
-  createApp(width: number, height: number, shellConfig?: Record<string, unknown>): NativeApp;
+  createApp(width: number, height: number, shellConfig?: ShellConfigDescriptor): NativeApp;
   /** See `../index.ts`'s own `getCurrentCtx` doc. */
   getCurrentCtx(): RenderCtx | null;
   /** See `../index.ts`'s own `run` doc. */
@@ -1043,7 +1043,7 @@ export interface ShellOptions {
   statusBarView?: (ctx: RenderCtx) => Renderable;
   /** Tree painted under the bottom panel's tab strip; read the active tab from `onBottomPanelEvent`. */
   bottomPanelView?: (ctx: RenderCtx) => Renderable;
-  config: Record<string, unknown>;
+  config: ShellConfigDescriptor;
   onShellEvent?(event: unknown): void;
   onBottomPanelEvent?(event: unknown): void;
 }

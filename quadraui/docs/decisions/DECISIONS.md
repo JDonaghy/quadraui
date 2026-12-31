@@ -3351,8 +3351,9 @@ What is the shared spelling, and which route works on every backend?
   the palette reach the same code. `keymap=` (empty) and `nokeymap` are
   `E474`.
 - **Persisted startup keymap.** Settings key `editor.keymap`
-  (`KEYMAP_SETTING_KEY`), value a keymap name. A runtime switch is
-  session-only and never rewrites it.
+  (`KEYMAP_SETTING_KEY`), value a keymap name. quadraui never writes the
+  setting: a runtime switch changes only the running editor, and each app
+  decides whether to save it (vimcode and quadpad do).
   `EditorWidget::new_with_startup_keymap` applies the resolved value
   once at launch (`vim`, or VS Code keys for anything else); an app with
   another default keymap resolves the setting itself.
