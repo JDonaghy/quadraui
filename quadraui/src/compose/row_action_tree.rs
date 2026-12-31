@@ -9,7 +9,7 @@
 //! focus, keyboard navigation, scrolling and every other pointer gesture
 //! are the tree's own — this widget forwards them to [`TreeView`]'s
 //! `Primitive`/`Interactive` impls and shares its
-//! [`TreeViewState`](crate::primitives::tree::TreeViewState). What it adds is:
+//! [`crate::primitives::tree::TreeViewState`]. What it adds is:
 //!
 //! - **Paint.** The tree's cell painter paints each row's actions in
 //!   columns reserved left of the badge, truncating the label before them;
