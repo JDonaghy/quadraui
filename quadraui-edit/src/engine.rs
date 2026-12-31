@@ -207,6 +207,55 @@ impl Default for HostContext {
     }
 }
 
+/// Field-by-field, with [`HostContext::fold_hooks`] compared by identity
+/// (the same `Rc`, or both `None`): a trait object has no equality of its
+/// own.
+impl PartialEq for HostContext {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            word_separators,
+            viewport_rows,
+            indent_size,
+            tab_size,
+            insert_spaces,
+            language_id,
+            comment_overrides,
+            enter_rule,
+            undo_stop_pause,
+            platform,
+            auto_closing_brackets,
+            auto_closing_quotes,
+            auto_closing_overtype,
+            auto_closing_delete,
+            auto_surround,
+            fold_hooks,
+        } = self;
+        let same_hooks = match (fold_hooks, &other.fold_hooks) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::addr_eq(std::rc::Rc::as_ptr(a), std::rc::Rc::as_ptr(b)),
+            _ => false,
+        };
+        same_hooks
+            && *word_separators == other.word_separators
+            && *viewport_rows == other.viewport_rows
+            && *indent_size == other.indent_size
+            && *tab_size == other.tab_size
+            && *insert_spaces == other.insert_spaces
+            && *language_id == other.language_id
+            && *comment_overrides == other.comment_overrides
+            && *enter_rule == other.enter_rule
+            && *undo_stop_pause == other.undo_stop_pause
+            && *platform == other.platform
+            && *auto_closing_brackets == other.auto_closing_brackets
+            && *auto_closing_quotes == other.auto_closing_quotes
+            && *auto_closing_overtype == other.auto_closing_overtype
+            && *auto_closing_delete == other.auto_closing_delete
+            && *auto_surround == other.auto_surround
+    }
+}
+
+impl Eq for HostContext {}
+
 impl HostContext {
     /// The outermost closed fold containing `pos`, via [`Self::fold_hooks`].
     fn resolve_fold_query(&self, pos: Pos) -> Option<Range> {
@@ -1093,13 +1142,24 @@ impl EditEngine {
             Key::Named(NamedKey::Right) if no_text_mods => {
                 move_or_collapse(sel, shift, Edge::End, |pos| move_char_right(buf, pos))
             }
+            // `Up`/`Down` step over a closed fold as one line, landing on
+            // its header, never on a line it hides.
             Key::Named(NamedKey::Up) if vertical => {
-                self.move_vertically(buf, sel, ctx, shift, |line| line.checked_sub(1));
+                self.move_vertically(buf, sel, ctx, shift, |line| {
+                    let up = line.checked_sub(1)?;
+                    Some(
+                        ctx.resolve_fold_query(Pos::new(up, 0))
+                            .map_or(up, |fold| fold.start.line),
+                    )
+                });
             }
             Key::Named(NamedKey::Down) if vertical => {
                 let count = buf.line_count();
                 self.move_vertically(buf, sel, ctx, shift, |line| {
-                    (line + 1 < count).then_some(line + 1)
+                    let last = ctx
+                        .resolve_fold_query(Pos::new(line, 0))
+                        .map_or(line, |fold| fold.end.line.max(line));
+                    (last + 1 < count).then_some(last + 1)
                 });
             }
             Key::Named(NamedKey::Home) if no_text_mods => {
@@ -5168,6 +5228,26 @@ mod tests {
             engine.handle_key(Key::Char(']'), ctrl_shift(), &mut buf, &mut sel, &ctx),
             Vec::new()
         );
+    }
+
+    #[test]
+    fn up_and_down_step_over_a_closed_fold() {
+        let mut buf = VecBuffer::from_text("zero\none\ntwo\nthree\nfour");
+        let ctx = ctx_with_fold(Range::new(Pos::new(1, 0), Pos::new(3, 0)));
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(1, 0));
+
+        let down = Key::Named(NamedKey::Down);
+        engine.handle_key(down, Modifiers::NONE, &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            sel.primary().head,
+            Pos::new(4, 0),
+            "Down from the header skips the body"
+        );
+
+        let up = Key::Named(NamedKey::Up);
+        engine.handle_key(up, Modifiers::NONE, &mut buf, &mut sel, &ctx);
+        assert_eq!(sel.primary().head, Pos::new(1, 0), "Up lands on the header");
     }
 
     #[test]

@@ -153,6 +153,38 @@ impl View {
         }
     }
 
+    /// Moves every cursor on a line a closed fold now hides onto that
+    /// fold's header, at its first non-blank column, as Vim and VS Code
+    /// both do when a fold closes over the cursor. Without it the next
+    /// key's reveal (`crate::Editor`'s per-key `reveal_line`) would open
+    /// the fold straight back up.
+    pub(crate) fn lift_cursors_out_of_closed_folds(&mut self, doc: &Document) {
+        if !self
+            .selections
+            .iter()
+            .any(|s| self.is_line_hidden(s.head.line))
+        {
+            return;
+        }
+        let folds = self.folds.clone();
+        let header_of = |line: usize| {
+            folds
+                .iter()
+                .filter(|f| line > f.start && line <= f.end)
+                .map(|f| f.start)
+                .min()
+        };
+        self.selections.map(|s| match header_of(s.head.line) {
+            Some(header) => {
+                let col = doc
+                    .line(header)
+                    .map_or(0, |t| t.chars().take_while(|c| c.is_whitespace()).count());
+                quadraui_text::Selection::new(Pos::new(header, col), Pos::new(header, col))
+            }
+            None => s,
+        });
+    }
+
     /// Carries out one `Effect::Fold` — the write side of this module's
     /// own read-only hooks (`Self::enclosing_closed_fold`/
     /// `Self::enclosing_fold_def`/…), reached through `quadraui_vim`'s
@@ -325,33 +357,45 @@ fn shift_fold_region_for_edit(region: FoldRegion, edit: &Edit) -> Option<FoldReg
     (start < end).then_some(FoldRegion { start, end })
 }
 
-/// A read-only snapshot of [`View::folds`]/[`View::fold_defs`], for
-/// wiring into an L1 engine's own host-hooks seam
-/// (`quadraui_vim::HostHooks`/`quadraui_edit::FoldHooks`,
-/// `crate::keymap`'s own adapters implement both over this) without a
-/// self-referential `Rc<RefCell<View>>`: an engine only ever reads fold
-/// state at the *start* of a keystroke dispatch — the
-/// [`quadraui_text::Effect::Fold`]s it returns are what actually change
-/// that state, carried out only once the call returns — so a clone taken
-/// right before dispatch answers every query the same way a live
-/// reference would.
+/// A read-only snapshot of a [`View`]'s closed and defined folds, plus
+/// the foldable range the document detects (`Document::fold_range_at`)
+/// around the primary cursor's line, handed to a [`crate::keymap::Keymap`] through
+/// [`crate::keymap::Keymap::sync_folds`] before every key. An engine only
+/// reads fold state at the *start* of a keystroke dispatch: the
+/// [`quadraui_text::Effect::Fold`]s it returns are what change that
+/// state, carried out once the call returns. So a snapshot taken right
+/// before dispatch answers every query the same way a live reference
+/// would, without a self-referential `Rc<RefCell<View>>`.
+///
+/// [`Self::fold_def_query`] falls back to the detected range when no
+/// fold is defined at the cursor, the same fallback
+/// [`View::toggle_fold`] uses, so `za`/`zc`/`Ctrl+Shift+[` fold a block
+/// that nothing has defined yet.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct FoldSnapshot {
+pub struct FoldSnapshot {
     folds: Vec<FoldRegion>,
     fold_defs: Vec<FoldRegion>,
+    cursor_line: usize,
+    detected: Option<FoldRegion>,
 }
 
 impl FoldSnapshot {
-    pub(crate) fn new(folds: &[FoldRegion], fold_defs: &[FoldRegion]) -> Self {
+    /// Captures `view`'s folds, and the range `doc` detects around
+    /// `view`'s primary cursor line.
+    pub(crate) fn capture(view: &View, doc: &Document) -> Self {
+        let cursor_line = view.selections.primary().head.line;
         Self {
-            folds: folds.to_vec(),
-            fold_defs: fold_defs.to_vec(),
+            folds: view.folds.clone(),
+            fold_defs: view.fold_defs.clone(),
+            cursor_line,
+            detected: detect_enclosing_fold_range(doc, cursor_line)
+                .map(|(start, end)| FoldRegion { start, end }),
         }
     }
 
-    /// The outermost closed fold containing `line` — mirrors
+    /// The outermost closed fold containing `line`, like
     /// [`View::enclosing_closed_fold`].
-    pub(crate) fn fold_query(&self, line: usize) -> Option<FoldRegion> {
+    pub fn fold_query(&self, line: usize) -> Option<FoldRegion> {
         self.folds
             .iter()
             .copied()
@@ -359,18 +403,20 @@ impl FoldSnapshot {
             .max_by_key(|f| f.end - f.start)
     }
 
-    /// The innermost defined fold containing `line` — mirrors
-    /// [`View::enclosing_fold_def`].
-    pub(crate) fn fold_def_query(&self, line: usize) -> Option<FoldRegion> {
+    /// The innermost defined fold containing `line`, like
+    /// [`View::enclosing_fold_def`]. With none defined there, and `line`
+    /// the cursor's line, the range the document detects around it.
+    pub fn fold_def_query(&self, line: usize) -> Option<FoldRegion> {
         self.fold_defs
             .iter()
             .copied()
             .filter(|f| f.start <= line && line <= f.end)
             .min_by_key(|f| f.end - f.start)
+            .or(self.detected.filter(|_| line == self.cursor_line))
     }
 
     /// Every closed fold containing `line`, at every nesting level.
-    pub(crate) fn fold_chain_at(&self, line: usize) -> Vec<FoldRegion> {
+    pub fn fold_chain_at(&self, line: usize) -> Vec<FoldRegion> {
         self.folds
             .iter()
             .copied()
@@ -380,7 +426,7 @@ impl FoldSnapshot {
 
     /// The start line of the nearest defined fold beginning strictly
     /// after `line`.
-    pub(crate) fn fold_next_start(&self, line: usize) -> Option<usize> {
+    pub fn fold_next_start(&self, line: usize) -> Option<usize> {
         self.fold_defs
             .iter()
             .map(|f| f.start)
@@ -390,7 +436,7 @@ impl FoldSnapshot {
 
     /// The end line of the nearest defined fold ending strictly before
     /// `line`.
-    pub(crate) fn fold_prev_end(&self, line: usize) -> Option<usize> {
+    pub fn fold_prev_end(&self, line: usize) -> Option<usize> {
         self.fold_defs
             .iter()
             .map(|f| f.end)
@@ -405,39 +451,127 @@ fn region_to_range(region: FoldRegion) -> Range {
     Range::new(Pos::new(region.start, 0), Pos::new(region.end, 0))
 }
 
-impl quadraui_vim::HostHooks for FoldSnapshot {
+/// The `quadraui_vim::HostHooks` a [`crate::keymap::VimKeymap`] hands its
+/// engine: the fold queries come from a [`FoldSnapshot`], and every other
+/// hook (`autoindent`, `abbrev_lookup`, `before_insert_char`,
+/// `completion_trigger`) goes to the host's own hooks, or to the trait's
+/// defaults when the host has none.
+#[derive(Debug)]
+pub(crate) struct FoldHooksLayer {
+    pub(crate) folds: FoldSnapshot,
+    pub(crate) host: Option<std::rc::Rc<dyn quadraui_vim::HostHooks>>,
+}
+
+/// `quadraui_vim::HostHooks` with every method left at the trait's
+/// default, which [`FoldHooksLayer`] forwards to when the host has no
+/// hooks of its own.
+#[derive(Debug)]
+struct DefaultHostHooks;
+
+impl quadraui_vim::HostHooks for DefaultHostHooks {}
+
+impl FoldHooksLayer {
+    fn host(&self) -> &dyn quadraui_vim::HostHooks {
+        self.host.as_deref().unwrap_or(&DefaultHostHooks)
+    }
+}
+
+impl quadraui_vim::HostHooks for FoldHooksLayer {
     fn fold_query(&self, pos: Pos) -> Option<Range> {
-        self.fold_query(pos.line).map(region_to_range)
+        self.folds.fold_query(pos.line).map(region_to_range)
     }
 
     fn fold_def_query(&self, pos: Pos) -> Option<Range> {
-        self.fold_def_query(pos.line).map(region_to_range)
+        self.folds.fold_def_query(pos.line).map(region_to_range)
     }
 
     fn fold_chain_at(&self, pos: Pos) -> Vec<Range> {
-        self.fold_chain_at(pos.line)
+        self.folds
+            .fold_chain_at(pos.line)
             .into_iter()
             .map(region_to_range)
             .collect()
     }
 
     fn fold_next_start(&self, line: usize) -> Option<usize> {
-        self.fold_next_start(line)
+        self.folds.fold_next_start(line)
     }
 
     fn fold_prev_end(&self, line: usize) -> Option<usize> {
-        self.fold_prev_end(line)
+        self.folds.fold_prev_end(line)
+    }
+
+    fn autoindent(&self, line: &str) -> Option<String> {
+        self.host().autoindent(line)
+    }
+
+    fn abbrev_lookup(&self, word: &str) -> Option<String> {
+        self.host().abbrev_lookup(word)
+    }
+
+    fn before_insert_char(
+        &self,
+        buf: &mut dyn quadraui_text::TextBuffer,
+        pos: Pos,
+        c: char,
+    ) -> Option<Pos> {
+        self.host().before_insert_char(buf, pos, c)
+    }
+
+    fn completion_trigger(
+        &self,
+        buf: &mut dyn quadraui_text::TextBuffer,
+        pos: Pos,
+        trigger: &str,
+    ) -> Option<Pos> {
+        self.host().completion_trigger(buf, pos, trigger)
     }
 }
 
 impl quadraui_edit::FoldHooks for FoldSnapshot {
     fn fold_query(&self, pos: Pos) -> Option<Range> {
-        self.fold_query(pos.line).map(region_to_range)
+        FoldSnapshot::fold_query(self, pos.line).map(region_to_range)
     }
 
     fn fold_def_query(&self, pos: Pos) -> Option<Range> {
-        self.fold_def_query(pos.line).map(region_to_range)
+        FoldSnapshot::fold_def_query(self, pos.line).map(region_to_range)
     }
+}
+
+/// The foldable range `Document::fold_range_at` detects that contains
+/// `line`: the one headed by `line` itself, otherwise the nearest one
+/// headed above it that reaches down to `line`. Walking up, a header can
+/// only be a line indented less than every non-blank line between it and
+/// `line` (anything else would have ended the block first), so only
+/// those lines are asked, and the walk stops after a column-0 one.
+pub(crate) fn detect_enclosing_fold_range(doc: &Document, line: usize) -> Option<(usize, usize)> {
+    if let Some(range) = doc.fold_range_at(line) {
+        return Some(range);
+    }
+    let blank = |idx: usize| doc.line(idx).is_none_or(|t| t.trim().is_empty());
+    let mut min_indent = if blank(line) {
+        usize::MAX
+    } else {
+        line_indent(doc, line)
+    };
+    for header in (0..line).rev() {
+        if blank(header) {
+            continue;
+        }
+        let indent = line_indent(doc, header);
+        if indent < min_indent {
+            if let Some((start, end)) = doc.fold_range_at(header) {
+                if end >= line {
+                    return Some((start, end));
+                }
+            }
+            if indent == 0 {
+                return None;
+            }
+            min_indent = indent;
+        }
+    }
+    None
 }
 
 /// A line's indentation, counting a tab as 4 columns — the same measure

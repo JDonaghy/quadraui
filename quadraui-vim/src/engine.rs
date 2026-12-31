@@ -3404,18 +3404,19 @@ impl VimEngine {
             .collect()
     }
 
-    /// `zd`/`zD`: deletes the closed fold whose header is exactly the
-    /// cursor's line, recursively (every fold nested inside it too) for
-    /// `zD`. Vim requires an exact header match here, not just "inside a
-    /// fold" (`:h zd`), so this fails the same way when the cursor is on
-    /// an open fold's body or header instead.
+    /// `zd`/`zD`: deletes the fold at the cursor, recursively (every fold
+    /// nested inside it too) for `zD` — the closed fold the cursor's line
+    /// is in when there is one, otherwise the innermost defined fold
+    /// containing it (`:h zd`). Vim's own bell-on-failure when there's no
+    /// fold there at all.
     fn fold_delete(&mut self, ctx: &HostContext, recursive: bool) -> Vec<Effect> {
         let pos = self.primary_pos();
-        match ctx.resolve_fold_query(pos) {
-            Some(range) if range.start.line == pos.line => {
-                vec![Effect::Fold(FoldAction::Delete { range, recursive })]
-            }
-            _ => {
+        match ctx
+            .resolve_fold_query(pos)
+            .or_else(|| ctx.resolve_fold_def_query(pos))
+        {
+            Some(range) => vec![Effect::Fold(FoldAction::Delete { range, recursive })],
+            None => {
                 self.command_failed = true;
                 Vec::new()
             }

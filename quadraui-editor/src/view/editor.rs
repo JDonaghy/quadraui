@@ -558,7 +558,8 @@ impl Editor {
             let (rows, cols) = v.viewport_size();
             v.keymap.sync_viewport(v.scroll_top, rows);
             v.keymap.sync_wrap(v.wrap, v.linebreak, cols);
-            v.keymap.sync_folds(&v.folds, &v.fold_defs);
+            let folds = crate::view::folds::FoldSnapshot::capture(v, doc);
+            v.keymap.sync_folds(&folds);
             let effects = f(v.keymap.as_mut(), doc, &mut v.selections, registers);
             if let Some(top) = v.keymap.scroll_top() {
                 v.scroll_top = top;
@@ -943,6 +944,9 @@ impl Editor {
                 Effect::Fold(action) => {
                     if let Some(v) = self.views.get_mut(&view_id) {
                         v.apply_fold_action(action);
+                        if let Some(doc) = self.documents.get(&v.document) {
+                            v.lift_cursors_out_of_closed_folds(doc);
+                        }
                     }
                 }
                 other => unhandled.push(other),
@@ -2350,6 +2354,204 @@ mod tests {
         editor.handle_key(&mut host, view, Key::Char('R'), Modifiers::default());
         assert!(editor.view(view).unwrap().fold_at(0).is_none());
         assert!(editor.view(view).unwrap().fold_at(3).is_none());
+    }
+
+    fn press(editor: &mut Editor, view: ViewId, keys: &str) {
+        let mut host = NullHost;
+        for c in keys.chars() {
+            editor.handle_key(&mut host, view, Key::Char(c), Modifiers::default());
+        }
+    }
+
+    fn ctrl_shift() -> Modifiers {
+        Modifiers::CTRL.with_shift(true)
+    }
+
+    const BLOCK: &str = "fn main() {\n    let x = 1;\n    let y = 2;\n}\nafter";
+
+    /// A host's own `HostHooks` passed to `VimKeymap::new` keep firing once
+    /// keys have gone through `Editor::handle_key`, which installs the
+    /// view's fold state alongside them on every key.
+    #[test]
+    fn host_hooks_still_fire_after_keys_reach_the_vim_keymap() {
+        #[derive(Debug)]
+        struct Autopairs;
+        impl quadraui_vim::HostHooks for Autopairs {
+            fn autoindent(&self, _line: &str) -> Option<String> {
+                Some(">>".to_string())
+            }
+            fn before_insert_char(
+                &self,
+                buf: &mut dyn quadraui_text::TextBuffer,
+                pos: Pos,
+                c: char,
+            ) -> Option<Pos> {
+                (c == '(').then(|| {
+                    buf.apply(quadraui_text::Edit::insert(pos, "()"))
+                        .expect("insert at the cursor");
+                    Pos::new(pos.line, pos.col + 1)
+                })
+            }
+        }
+
+        let mut editor = Editor::new();
+        let doc = editor.open_document("ab", UndoKind::Linear);
+        let mut ctx = VimHostContext::default();
+        ctx.hooks = Some(std::rc::Rc::new(Autopairs));
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(ctx)));
+
+        press(&mut editor, view, "l");
+        press(&mut editor, view, "a(");
+        let mut host = NullHost;
+        editor.handle_key(
+            &mut host,
+            view,
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        );
+        press(&mut editor, view, "oz");
+        editor.handle_key(
+            &mut host,
+            view,
+            Key::Named(NamedKey::Escape),
+            Modifiers::default(),
+        );
+
+        assert_eq!(
+            editor.document(doc).unwrap().text(),
+            "ab()\n>>z",
+            "the host's autopair and autoindent hooks both ran"
+        );
+    }
+
+    /// `za` folds an indented block nothing has defined yet, using the
+    /// range the document detects there, and `za` again opens it.
+    #[test]
+    fn vim_za_folds_a_detected_block_with_no_fold_defined() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document(BLOCK, UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+
+        press(&mut editor, view, "za");
+        assert_eq!(
+            editor.view(view).unwrap().fold_at(0),
+            Some(&crate::view::FoldRegion { start: 0, end: 2 })
+        );
+        press(&mut editor, view, "za");
+        assert!(editor.view(view).unwrap().fold_at(0).is_none());
+    }
+
+    /// `zc` from a body line folds the enclosing detected block and lifts
+    /// the cursor onto its header.
+    #[test]
+    fn vim_zc_from_a_body_line_folds_the_enclosing_block() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document(BLOCK, UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(2, 4)));
+
+        press(&mut editor, view, "zc");
+        let v = editor.view(view).unwrap();
+        assert_eq!(
+            v.fold_at(0),
+            Some(&crate::view::FoldRegion { start: 0, end: 2 })
+        );
+        assert_eq!(v.selections().primary().head.line, 0);
+    }
+
+    /// `zM` with the cursor inside a fold's body moves it to the header,
+    /// so the next key doesn't reopen the fold to reveal the cursor.
+    #[test]
+    fn vim_zm_from_a_body_line_stays_closed_after_the_next_key() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document(BLOCK, UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        {
+            let v = editor.view_mut(view).unwrap();
+            v.close_fold(0, 2);
+            v.open_fold(0);
+            v.set_selections(Selections::cursor(Pos::new(1, 4)));
+        }
+
+        press(&mut editor, view, "zM");
+        press(&mut editor, view, "l");
+        let v = editor.view(view).unwrap();
+        assert_eq!(
+            v.fold_at(0),
+            Some(&crate::view::FoldRegion { start: 0, end: 2 })
+        );
+        assert_eq!(v.selections().primary().head.line, 0);
+    }
+
+    /// VS Code's `Ctrl+Shift+[` from a body line folds the enclosing
+    /// detected block, and the fold stays closed after `Down`.
+    #[test]
+    fn vscode_ctrl_shift_bracket_from_a_body_line_folds_and_stays_closed() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document(BLOCK, UndoKind::Linear);
+        let view = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        editor
+            .view_mut(view)
+            .unwrap()
+            .set_selections(Selections::cursor(Pos::new(1, 4)));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, view, Key::Char('['), ctrl_shift());
+        assert_eq!(
+            editor.view(view).unwrap().fold_at(0),
+            Some(&crate::view::FoldRegion { start: 0, end: 2 })
+        );
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head.line,
+            0
+        );
+
+        editor.handle_key(
+            &mut host,
+            view,
+            Key::Named(NamedKey::Down),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            editor.view(view).unwrap().fold_at(0),
+            Some(&crate::view::FoldRegion { start: 0, end: 2 }),
+            "Down from the header doesn't reopen the fold"
+        );
+    }
+
+    /// `Ctrl+K Ctrl+0` with the cursor inside a defined fold's body
+    /// closes it over the cursor without the next key reopening it.
+    #[test]
+    fn vscode_fold_all_from_a_body_line_stays_closed_after_the_next_key() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document(BLOCK, UndoKind::Linear);
+        let view = editor.new_view(
+            doc,
+            Box::new(VsCodeKeymap::new(VsCodeHostContext::default())),
+        );
+        {
+            let v = editor.view_mut(view).unwrap();
+            v.close_fold(0, 2);
+            v.open_fold(0);
+            v.set_selections(Selections::cursor(Pos::new(2, 4)));
+        }
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, view, Key::Char('k'), ctrl());
+        editor.handle_key(&mut host, view, Key::Char('0'), ctrl());
+        editor.handle_key(&mut host, view, Key::Char('z'), Modifiers::default());
+        let v = editor.view(view).unwrap();
+        assert_eq!(
+            v.fold_at(0),
+            Some(&crate::view::FoldRegion { start: 0, end: 2 })
+        );
+        assert_eq!(v.selections().primary().head.line, 0);
     }
 
     /// A search match landing on a line hidden inside a closed fold opens

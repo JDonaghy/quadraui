@@ -16876,13 +16876,38 @@ fn editor_widget_searches_with_incremental_highlight_and_n_repeats() {
     assert_eq!(sel.head, quadraui_text::Pos::new(1, 8), "{sel:?}");
 }
 
-/// `zfj` from the `let greeting` line folds it together with the
-/// `println!` line below, hiding the latter; `za` toggles that same
-/// fold open and closed again — real Vim's own round-trip through one
-/// manually defined region (`View::fold_defs`), not a fresh guess each
-/// time.
+/// `za` on `fn main() {` folds the indented block under it with no fold
+/// defined first (the range the document detects there), hiding both
+/// body lines, and `za` again shows them.
 #[test]
 fn editor_widget_za_hides_and_shows_an_indented_block() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('z');
+    driver.type_char('a');
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+    assert!(driver.screen_contains("fn main"), "{}", driver.screen());
+
+    driver.type_char('z');
+    driver.type_char('a');
+    assert!(
+        driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+}
+
+/// `zfj` from the `let greeting` line folds it together with the
+/// `println!` line below, hiding the latter; `za` toggles that same
+/// manually defined fold open and closed again.
+#[test]
+fn editor_widget_zfj_then_za_toggles_a_manual_fold() {
     let mut driver = editor_driver();
     focus_editor(&mut driver);
     driver.type_char('j');
@@ -16902,6 +16927,44 @@ fn editor_widget_za_hides_and_shows_an_indented_block() {
 
     driver.type_char('z');
     driver.type_char('a');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+}
+
+/// VS Code's `Ctrl+Shift+[` with the cursor inside `main`'s body folds
+/// that indented block with no fold defined first, and `Down` afterwards
+/// leaves it folded instead of reopening it.
+#[test]
+fn editor_widget_vscode_ctrl_shift_bracket_folds_the_block_and_down_keeps_it_folded() {
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::with_startup_keymap("vscode")),
+        60,
+        12,
+    );
+    focus_editor(&mut driver);
+    driver.press_named(NamedKey::Down);
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Char('['),
+        modifiers: Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    });
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+    assert!(driver.screen_contains("fn main"), "{}", driver.screen());
+
+    driver.press_named(NamedKey::Down);
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
     assert!(!driver.screen_contains("println!"), "{}", driver.screen());
 }
 
