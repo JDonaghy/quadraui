@@ -4290,6 +4290,26 @@ impl crate::interactive::Interactive for DataTable {
         use crate::interactive::{PointerKind, RoutedEvent};
         use crate::Handled;
 
+        // An in-progress edit is anchored to `self.current_idx`/
+        // `state.cursor_col` (see `Self::handle_key_editing`'s own doc) —
+        // a pointer gesture that moved either one out from under it
+        // without first committing or cancelling would leave the painted
+        // editor and the edit buffer describing different cells. Unlike
+        // `CellGrid`, this edit session has no pointer-based caret
+        // placement of its own (`Self::edit_changed`'s doc), so every
+        // pointer/wheel/assistive-action gesture is simply inert while
+        // editing; only the key that reaches `Self::handle_key_editing`
+        // through `Self::handle_key` below can move, commit or cancel it.
+        if self.editing.is_some() {
+            return match event {
+                RoutedEvent::Key(key_event) => self.handle_key(state, key_event, layout, cx),
+                RoutedEvent::Pointer { .. }
+                | RoutedEvent::Wheel { .. }
+                | RoutedEvent::Action(_) => Handled::Consumed,
+                _ => Handled::Ignored,
+            };
+        }
+
         let total = layout.total_rows;
         let hit = |local: &crate::event::Point| {
             layout
