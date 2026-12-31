@@ -1066,8 +1066,14 @@ impl DataTable {
     }
 
     /// [`Self::padding_x`] rounded to the nearest whole terminal cell —
-    /// the unit [`crate::primitives::data_table::paint_cells`] insets by.
-    #[cfg(feature = "tui")]
+    /// the unit [`crate::primitives::data_table::paint_cells`] insets by,
+    /// and the unit [`Self::click_offset`] subtracts in to agree with it.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
     pub(crate) fn padding_cells(&self) -> u16 {
         self.padding_x().round() as u16
     }
