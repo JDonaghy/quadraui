@@ -1059,6 +1059,13 @@ export interface TableOptions extends LayoutOptions, DragRoleOptions {
    */
   scrollPx?: number | null;
   /**
+   * The in-progress inline edit of the keyboard column cursor's cell, if
+   * any -- `onEditStart`/`onEditChange`'s last `edit`, `null` after a
+   * commit or cancel. The same uncontrolled-unless-pinned convention
+   * `CellGrid.editing` documents.
+   */
+  editing?: CellEditState | null;
+  /**
    * Fires on `RowDoubleClicked` or `RowActivated` (a mouse double-click
    * and an Enter-to-activate both mean "open this row"). `col` is the
    * last column a press or Left/Right (`onColumnFocus`) landed the
@@ -1084,6 +1091,16 @@ export interface TableOptions extends LayoutOptions, DragRoleOptions {
    * on a column other than the one it was last on.
    */
   onColumnFocus?: (col: number) => void;
+  /** F2 at the keyboard cursor with no edit already active -- answer by setting `editing` (`CellEditRequested`). */
+  onEditRequest?: (row: number, col: number) => void;
+  /** An inline edit began, self-seeded with that cell's own current text (`CellEditStarted`). */
+  onEditStart?: (row: number, col: number, edit: CellEditState) => void;
+  /** Each keystroke of the in-progress edit (`CellEditChanged`). */
+  onEditChange?: (row: number, col: number, edit: CellEditState) => void;
+  /** Enter or Tab confirmed the in-progress edit (`CellEditCommitted`). */
+  onEditCommit?: (row: number, col: number, text: string) => void;
+  /** Escape cancelled the in-progress edit (`CellEditCancelled`). */
+  onEditCancel?: (row: number, col: number) => void;
 }
 
 function sortWire(sort: TableSort | undefined): [number, SortDirection] | null {
@@ -1146,6 +1163,21 @@ function nextSortAscending(sort: [number, SortDirection] | null, col: number): b
  * viewport is narrower -- a horizontal scrollbar appears instead of
  * crushing a `Flex` column to its minimum; `hScroll` is the scroll
  * position along it.
+ *
+ * `editing` carries the in-progress inline edit of the keyboard column
+ * cursor's cell, the same uncontrolled-unless-pinned shape
+ * {@link CellGridOptions.editing} documents. F2 with no edit already
+ * active fires `onEditRequest(row, col)` (`CellEditRequested`); unlike
+ * {@link CellGridOptions.onEditStart}'s own self-seeded start, the table
+ * does not know the cell's text itself, so the host answers by setting
+ * `editing` to a fresh `CellEditState` seeded from its own data.
+ * `onEditStart(row, col, edit)` (`CellEditStarted`) is reserved the same
+ * way for a gesture that already knows the cell's text and needs no
+ * round trip. Each keystroke of an open edit fires `onEditChange(row,
+ * col, edit)` (`CellEditChanged`); keep writing the latest `edit` back as
+ * `editing`. Enter or Tab fires `onEditCommit(row, col, text)`
+ * (`CellEditCommitted`) and Escape fires `onEditCancel(row, col)`
+ * (`CellEditCancelled`) -- both clear `editing` back to `null`.
  */
 /**
  * The `DataTable` wire object {@link Table}'s own `build` embeds under
@@ -1178,6 +1210,7 @@ function dataTablePayload(
     selectedIndices,
     scrollOffset,
     scrollPx,
+    editing,
   } = options;
   const table: Record<string, unknown> = {
     id: widgetId,
@@ -1201,6 +1234,7 @@ function dataTablePayload(
   if (window !== undefined) table.items_window = window;
   if (scrollOffset !== undefined) table.scroll_offset = scrollOffset;
   if (scrollPx !== undefined) table.scroll_px = scrollPx;
+  if (editing !== undefined) table.editing = editing;
   return table;
 }
 
@@ -1219,6 +1253,11 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     onClick,
     onScroll,
     onColumnFocus,
+    onEditRequest,
+    onEditStart,
+    onEditChange,
+    onEditCommit,
+    onEditCancel,
   } = options;
   const wireSort = sortWire(sort);
 
@@ -1248,6 +1287,11 @@ export function Table(columns: ColumnDescriptor[], rows: DataRowDescriptor[], op
     on_click: onClick as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
     on_column_focus: onColumnFocus as AnyCallback | undefined,
+    on_edit_request: onEditRequest as AnyCallback | undefined,
+    on_edit_start: onEditStart as AnyCallback | undefined,
+    on_edit_change: onEditChange as AnyCallback | undefined,
+    on_edit_commit: onEditCommit as AnyCallback | undefined,
+    on_edit_cancel: onEditCancel as AnyCallback | undefined,
     ...dragRoleCallbacks(options),
   });
   return sized({ kind: "data_table", id, callbacks, children: {}, build }, options);
@@ -1303,6 +1347,11 @@ export function TableBody(columns: ColumnDescriptor[], rows: DataRowDescriptor[]
     onClick,
     onScroll,
     onColumnFocus,
+    onEditRequest,
+    onEditStart,
+    onEditChange,
+    onEditCommit,
+    onEditCancel,
   } = options;
   const wireSort = sortWire(sort);
   const headerClick =
@@ -1323,6 +1372,11 @@ export function TableBody(columns: ColumnDescriptor[], rows: DataRowDescriptor[]
     on_click: onClick as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
     on_column_focus: onColumnFocus as AnyCallback | undefined,
+    on_edit_request: onEditRequest as AnyCallback | undefined,
+    on_edit_start: onEditStart as AnyCallback | undefined,
+    on_edit_change: onEditChange as AnyCallback | undefined,
+    on_edit_commit: onEditCommit as AnyCallback | undefined,
+    on_edit_cancel: onEditCancel as AnyCallback | undefined,
   });
   return { wire: { Table: dataTablePayload(id, columns, rows, options, wireSort) }, id, callbacks };
 }

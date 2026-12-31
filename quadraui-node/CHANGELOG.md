@@ -17,6 +17,17 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- `Table`'s `editing`/`TableOptions.editing` and `onEditRequest`/
+  `onEditStart`/`onEditChange`/`onEditCommit`/`onEditCancel`: the `Table`
+  node's own inline cell edit, mirroring `CellGrid`'s existing
+  `editing`/`onEditStart`/`onEditChange`/`onEditCommit`/`onEditCancel`
+  names and argument shape. F2 at the keyboard column cursor fires
+  `onEditRequest(row, col)` (`DataTableEvent::CellEditRequested`); unlike
+  `CellGrid`, which already knows a cell's own text, `Table` has the host
+  answer by setting `editing` to a fresh `CellEditState`. Typing fires
+  `onEditChange(row, col, edit)` (`CellEditChanged`); Enter/Tab fires
+  `onEditCommit(row, col, text)` (`CellEditCommitted`); Escape fires
+  `onEditCancel(row, col)` (`CellEditCancelled`) (#4080).
 - `App`'s `AppOptions.onWindowClose` and `App.setOnWindowClose`: an app can
   now veto a `WindowClose` event (returning `true`) to keep the window open
   -- e.g. to confirm via `App.confirm`/`App.showDialog` before calling
