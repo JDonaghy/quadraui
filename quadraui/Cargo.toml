@@ -2478,3 +2478,8 @@ required-features = ["tui", "control"]
 name = "tui_cascade_titlebar"
 path = "examples/tui_cascade_titlebar.rs"
 required-features = ["tui"]
+
+[[example]]
+name = "tui_data_table_editing"
+path = "examples/tui_data_table_editing.rs"
+required-features = ["tui"]

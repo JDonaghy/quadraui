@@ -63,6 +63,7 @@ fn table() -> DataTable {
         glyphs: None,
         row_height: None,
         cell_padding_x: None,
+        editing: None,
     }
 }
 
@@ -599,6 +600,7 @@ fn content_column_sizes_to_its_widest_cell_not_just_its_header() {
         glyphs: None,
         row_height: None,
         cell_padding_x: None,
+        editing: None,
     };
     let wide_table: Rect = Rect::new(1.0, 1.0, 70.0, 6.0);
     let driver = one_widget::driver(table, wide_table, 72, 8, apply);

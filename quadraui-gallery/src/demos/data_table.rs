@@ -208,6 +208,7 @@ impl DataTableDemo {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             }
         } else {
             DataTable {
@@ -245,6 +246,7 @@ impl DataTableDemo {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             }
         }
     }

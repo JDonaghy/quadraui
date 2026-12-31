@@ -208,6 +208,7 @@ mod tests {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             },
             vec![
                 TreeTableNode::new(vec![0], 0).with_expanded(true),

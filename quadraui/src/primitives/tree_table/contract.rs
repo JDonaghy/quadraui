@@ -744,6 +744,14 @@ impl TreeTable {
             DataTableEvent::KeyPressed { key, modifiers } => {
                 Handled::Event(TreeTableEvent::KeyPressed { key, modifiers })
             }
+            // `TreeTable` has no inline cell editor of its own yet — these
+            // only ever fire once `TreeTable::table.editing` is set, which
+            // nothing here does.
+            DataTableEvent::CellEditRequested { .. }
+            | DataTableEvent::CellEditStarted { .. }
+            | DataTableEvent::CellEditChanged { .. }
+            | DataTableEvent::CellEditCommitted { .. }
+            | DataTableEvent::CellEditCancelled { .. } => Handled::Consumed,
         }
     }
 }
@@ -1040,6 +1048,7 @@ mod tests {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             },
             tree,
         )

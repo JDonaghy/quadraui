@@ -83,6 +83,7 @@ fn tree_table() -> TreeTable {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         },
         tree,
     )

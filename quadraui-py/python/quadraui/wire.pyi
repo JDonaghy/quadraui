@@ -537,6 +537,7 @@ class DataTable(TypedDict):
     cell_padding_x: NotRequired[Optional[float]]  # Horizontal padding inside every header, body and footer cell, in surface-native units — pixels on GTK/macOS/Win, terminal cells on TUI (rounded to the nearest whole cell).
     column_overrides: NotRequired[List[Optional[float]]]  # Per-column width overrides from user drag.
     columns: List[Column]
+    editing: NotRequired[Optional[CellEditState]]  # Active inline edit of the keyboard column cursor's cell, if any — F2 requests it (`DataTableEvent::CellEditRequested`), typing edits it through `DataTableEvent::CellEditChanged`, Enter/Tab commit (`DataTableEvent::CellEditCommitted`), Escape cancels (`DataTableEvent::CellEditCancelled`).
     footer: NotRequired[Optional[DataRow]]  # Optional pinned summary/totals row, laid out against the same resolved columns as the body.
     glyphs: NotRequired[Optional[DataTableGlyphs]]  # Sort-direction glyph overrides for the header — see `DataTableGlyphs`.
     h_scroll: NotRequired[float]  # Horizontal scroll offset in surface-native units (pixels for GTK, cells for TUI).
@@ -570,6 +571,11 @@ class DataTableEvent(TypedDict):
     HeaderContextMenuRequested: NotRequired[_DataTableEventHeaderContextMenuRequested]  # The user right-clicked the header strip itself rather than a row — `col` is the header cell under the pointer, `position` is where, in the same coordinates the table was laid out in.
     RowClicked: NotRequired[_DataTableEventRowClicked]  # Row `idx` was pressed with a button other than the primary and secondary ones — middle (open in a new tab), `X1`/`X2` (back / forward) or a backend-specific button.
     KeyPressed: NotRequired[_DataTableEventKeyPressed]  # A key was pressed while the table had focus.
+    CellEditRequested: NotRequired[_DataTableEventCellEditRequested]  # F2 at the keyboard cursor `(row, col)` with no edit already active.
+    CellEditStarted: NotRequired[_DataTableEventCellEditStarted]  # An inline edit began at `(row, col)`, self-seeded with that cell's own current text — a mouse gesture that already knows which cell and needs no `Self::CellEditRequested` round trip, the way `crate::CellGrid`'s own click-to-edit works.
+    CellEditChanged: NotRequired[_DataTableEventCellEditChanged]  # The in-progress edit's text buffer changed (insert/delete/select) — `edit` is what the host sets `DataTable::editing` to.
+    CellEditCommitted: NotRequired[_DataTableEventCellEditCommitted]  # The user confirmed the in-progress edit — Enter or Tab.
+    CellEditCancelled: NotRequired[_DataTableEventCellEditCancelled]  # The user cancelled the in-progress edit (Escape) — the cell's value is unchanged; the host clears `DataTable::editing`.
 
 class DataTableGlyphs(TypedDict):
     """Optional app-supplied override for the sort-direction glyphs `native_surface_paint` appends to a sorted column's header title."""
@@ -2595,6 +2601,29 @@ class _ColumnWidthContent(TypedDict):
 
 class _ControlWidthDict(TypedDict):
     Fixed: float  # An exact width: cells for TUI, device pixels for GTK / macOS / Win (the same dual-unit convention as `Form::label_width`/`FormField::label_width`).
+
+class _DataTableEventCellEditCancelled(TypedDict):
+    col: int
+    row: int
+
+class _DataTableEventCellEditChanged(TypedDict):
+    col: int
+    edit: CellEditState
+    row: int
+
+class _DataTableEventCellEditCommitted(TypedDict):
+    col: int
+    row: int
+    text: str
+
+class _DataTableEventCellEditRequested(TypedDict):
+    col: int
+    row: int
+
+class _DataTableEventCellEditStarted(TypedDict):
+    col: int
+    edit: CellEditState
+    row: int
 
 class _DataTableEventColumnFocused(TypedDict):
     col: int

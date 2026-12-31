@@ -3245,6 +3245,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let tt = TreeTable::new(
             table.clone(),
@@ -3328,6 +3329,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
@@ -3394,6 +3396,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let frame = frame_with(vec![Surface::Widget {
             rect: Rect::new(0.0, 0.0, 30.0, 10.0),
@@ -3692,6 +3695,7 @@ mod tests {
                         glyphs: None,
                         row_height: None,
                         cell_padding_x: None,
+                        editing: None,
                     }),
                     aux: None,
                     size: SectionSize::Weight(1.0),

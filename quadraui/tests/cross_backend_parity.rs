@@ -703,6 +703,7 @@ fn declared_width_in_chars<D: ColumnUnitProbe>(d: &D, width: ColumnWidth) -> f32
         glyphs: None,
         row_height: None,
         cell_padding_x: None,
+        editing: None,
     };
     d.probe_column_width(&table) / d.probe_char_width()
 }

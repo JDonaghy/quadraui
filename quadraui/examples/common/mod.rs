@@ -146,6 +146,8 @@ pub mod controls;
     all(feature = "macos", target_os = "macos")
 ))]
 pub mod data_table_app;
+#[cfg(feature = "tui")]
+pub mod data_table_editing_demo;
 #[cfg(any(
     feature = "gtk",
     feature = "tui",
@@ -323,6 +325,8 @@ pub use controls::ControlsApp;
     all(feature = "macos", target_os = "macos")
 ))]
 pub use data_table_app::DataTableApp;
+#[cfg(feature = "tui")]
+pub use data_table_editing_demo::DataTableEditingApp;
 pub use demo::AppState;
 pub use dialog_table_demo::DialogTableDemo;
 pub use diff_view_demo::DiffViewApp;

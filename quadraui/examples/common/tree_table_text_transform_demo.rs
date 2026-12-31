@@ -64,6 +64,7 @@ fn tree_table(id: &'static str) -> TreeTable {
         glyphs: None,
         row_height: None,
         cell_padding_x: None,
+        editing: None,
     };
     let tree = (0..LABELS.len())
         .map(|index| TreeTableNode::new(vec![index as u16], 0))
