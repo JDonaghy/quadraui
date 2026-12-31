@@ -1530,8 +1530,8 @@ pub(crate) mod paint_cells;
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
     use super::{
-        ColumnAlign, DataRow, DataTable, DataTableGlyphs, DataTableLayout, DataTablePaintState,
-        ResolvedColumn, SortDirection,
+        CellEditState, ColumnAlign, DataRow, DataTable, DataTableGlyphs, DataTableLayout,
+        DataTablePaintState, ResolvedColumn, SortDirection,
     };
     use crate::event::Rect;
     use crate::paint_surface::PaintSurface;
@@ -2095,6 +2095,72 @@ pub(crate) mod native_surface_paint {
             layout,
             |surface, ctx, row_y, idx, hovered, striped| {
                 paint_row(surface, ctx, row_y, idx, hovered, striped, None)
+            },
+        )
+    }
+
+    /// [`paint_laid_out`], with `editing`'s `(row, col)` cell painting its
+    /// edit buffer and caret — through
+    /// [`crate::primitives::cell_grid::native_surface_paint::paint_edit_cell`],
+    /// the same pixel overlay [`crate::CellGrid::editing`] paints over its
+    /// own cursor cell — in place of its plain text. Every other row and
+    /// column paints exactly as [`paint_laid_out`] would. The TUI twin of
+    /// this is [`super::paint_cells::draw_data_table_inner_editing`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_laid_out_editing(
+        table: &DataTable,
+        surface: &mut dyn PaintSurface,
+        theme: &Theme,
+        style: &Style,
+        rect: Rect,
+        line_height: f32,
+        state: &DataTablePaintState,
+        nerd_fonts_enabled: bool,
+        layout: DataTableLayout,
+        editing: (usize, usize, &CellEditState),
+    ) -> DataTableLayout {
+        let (edit_row, edit_col, edit) = editing;
+        let line_height = table.effective_row_height(line_height);
+        paint_with_layout(
+            table,
+            surface,
+            theme,
+            style,
+            rect,
+            line_height,
+            state,
+            None,
+            nerd_fonts_enabled,
+            layout,
+            |surface, ctx, row_y, idx, hovered, striped| {
+                if idx != edit_row {
+                    paint_row(surface, ctx, row_y, idx, hovered, striped, None);
+                    return;
+                }
+                let mut hook =
+                    |surface: &mut dyn PaintSurface, col_idx: usize, _rect: Rect| -> bool {
+                        if col_idx != edit_col {
+                            return false;
+                        }
+                        let Some(rc) = ctx.layout.columns.get(col_idx) else {
+                            return false;
+                        };
+                        let content_rect = ctx.content_rect(rc, row_y, ctx.line_height);
+                        crate::primitives::cell_grid::native_surface_paint::paint_edit_cell(
+                            surface,
+                            content_rect,
+                            &edit.text,
+                            edit.placeholder.as_deref().unwrap_or(""),
+                            edit.cursor,
+                            edit.selection_anchor,
+                            theme.foreground,
+                            theme.muted_fg,
+                            theme.selection_bg,
+                            theme.accent_fg,
+                        );
+                        true
+                    };
+                paint_row(surface, ctx, row_y, idx, hovered, striped, Some(&mut hook));
             },
         )
     }
@@ -3567,17 +3633,42 @@ impl crate::primitive::Primitive for DataTable {
         {
             let live = self.live(env.widget_state_as::<DataTableState>());
             let (painted, state) = Self::paint_target(&live, layout, env);
-            native_surface_paint::paint_laid_out(
-                painted,
-                surface,
-                env.theme(),
-                env.style(),
-                layout.area,
-                layout.line_height,
-                &state,
-                layout.nerd_fonts_enabled,
-                layout.layout.clone(),
-            );
+            // `painted.editing` is `self.editing` unchanged (`paint_target`'s
+            // windowed band rebases `selected_idx` but spreads every other
+            // field via `..self.clone()`), and `painted.selected_idx` is
+            // already live- and band-resolved, so the edit target's row
+            // needs no further lookup through `DataTableState` the way
+            // `col` does — the same resolution `paint_cells` applies.
+            let editing = self.editing.as_deref().and_then(|edit| {
+                let row = painted.selected_idx?;
+                let col = env.widget_state_as::<DataTableState>()?.cursor_col?;
+                Some((row, col, edit))
+            });
+            match editing {
+                Some(editing) => native_surface_paint::paint_laid_out_editing(
+                    painted,
+                    surface,
+                    env.theme(),
+                    env.style(),
+                    layout.area,
+                    layout.line_height,
+                    &state,
+                    layout.nerd_fonts_enabled,
+                    layout.layout.clone(),
+                    editing,
+                ),
+                None => native_surface_paint::paint_laid_out(
+                    painted,
+                    surface,
+                    env.theme(),
+                    env.style(),
+                    layout.area,
+                    layout.line_height,
+                    &state,
+                    layout.nerd_fonts_enabled,
+                    layout.layout.clone(),
+                ),
+            };
             if let (Some(sb), Some(sb_layout)) = (&layout.vscrollbar, &layout.vscrollbar_layout) {
                 crate::primitive::Primitive::paint(sb, sb_layout, surface, env);
             }
