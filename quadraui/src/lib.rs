@@ -677,6 +677,9 @@ pub use primitives::completions::{
     CompletionItem, CompletionItemMeasure, CompletionKind, Completions, CompletionsHit,
     CompletionsLayout, CompletionsPlacement, VisibleCompletion,
 };
+pub use primitives::container::{
+    Child, Container, ContainerLayout, Flow, GridPlacement, PlacedChildLayout,
+};
 pub use primitives::context_menu::{
     ContextMenu, ContextMenuGlyphs, ContextMenuHit, ContextMenuItem, ContextMenuItemMeasure,
     ContextMenuLayout, ContextMenuPlacement, ResolvedContextMenuPlacement, VisibleContextMenuItem,

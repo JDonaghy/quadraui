@@ -21,6 +21,7 @@ pub mod combo_box;
 pub mod command_center;
 pub mod command_line;
 pub mod completions;
+pub mod container;
 pub mod context_menu;
 pub mod data_table;
 pub mod date_picker;
