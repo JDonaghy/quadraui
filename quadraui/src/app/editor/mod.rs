@@ -57,9 +57,12 @@
 //! with `n`/`N` left to reach vim's own native grammar unintercepted
 //! (`*`/`#`/`gn` already update the same session-wide search state
 //! [`quadraui_editor::Editor::last_search`] tracks, so they stay in
-//! step). `:` also opens from Visual mode, pre-filled with `'<,'>`
-//! (`:h v_:`). [`EditorWidget::mode_label`] reports `"Command"`/`"Search"`
-//! while either is open, so a status line built from it (see
+//! step). All three also open from Visual mode: `:` pre-fills `'<,'>`
+//! and leaves Visual once the line runs (`:h v_:`); `/`/`?` stay in
+//! Visual, submit extending the selection to the match and Escape
+//! leaving it exactly as it was (`:h v_/`). [`EditorWidget::mode_label`]
+//! reports `"Command"`/`"Search"` while either is open, so a status line
+//! built from it (see
 //! `examples/common/editor_widget.rs`) reflects the prompt with no
 //! special-casing of its own. While open, `Left`/`Right`/`Home`/`End`
 //! move the prompt's own cursor ([`EditorWidget::prompt_cursor`]),
@@ -1567,8 +1570,13 @@ impl EditorWidget {
                     // and leaves the engine's own mode/selection alone
                     // for now — see `Self::prompt_leaves_visual`'s own
                     // doc for why the Visual exit itself waits until the
-                    // prompt closes rather than happening here.
-                    let visual_range = self.visual_mode_active();
+                    // prompt closes rather than happening here. `/`/`?`
+                    // from Visual mode (`:h v_/`) stay in Visual whether
+                    // the prompt submits or is cancelled, so neither
+                    // pre-fills a range nor sets that flag: the engine's
+                    // own selection is already exactly what a plain
+                    // `<Esc>` on it would leave.
+                    let visual_range = self.visual_mode_active() && kind == PromptKind::Command;
                     self.prompt_leaves_visual = visual_range;
                     let mut prompt = Prompt::new(kind);
                     if visual_range {
@@ -1695,16 +1703,21 @@ impl EditorWidget {
         effects
     }
 
-    /// `:`/`/`/`?` in vim's Normal mode, and `:` alone in Visual mode
-    /// too (`:h v_:`), open the built-in prompt — real vim's own trigger
-    /// keys, and the only ones this widget binds itself (VS Code mode
-    /// has no `:`-command convention of its own — an app wanting a
-    /// find/command surface there drives
+    /// `:`/`/`/`?` in vim's Normal mode, and all three from Visual mode
+    /// too (`:h v_:`, `:h v_/`), open the built-in prompt — real vim's
+    /// own trigger keys, and the only ones this widget binds itself (VS
+    /// Code mode has no `:`-command convention of its own — an app
+    /// wanting a find/command surface there drives
     /// [`EditorWidget::open_command_line`]/[`EditorWidget::open_search`]
-    /// from whatever key it chooses instead). `/`/`?` stay Normal-only:
-    /// in Visual mode real vim runs those as an incremental search that
-    /// extends the selection, which the engine already collects itself
-    /// ([`crate::event`] never sees it as a trigger at all). `None` when
+    /// from whatever key it chooses instead). A `/`/`?` opened from
+    /// Visual mode submits through the exact same
+    /// [`EditorWidget::run_search`] leg a Normal-mode one does: the vim
+    /// engine's own motion-landing helper only ever moves a Visual
+    /// selection's `head`, keeping `anchor` where Visual was entered, so
+    /// nothing here has to special-case extending the selection itself —
+    /// unlike `:`, which leaves Visual once the line runs
+    /// ([`Self::prompt_leaves_visual`]), a search from Visual mode stays
+    /// in it, matched or not. `None` when
     /// [`EditorWidget::with_command_line`] has turned the trigger off, a
     /// chord/count is still pending, or `key` isn't one of the three.
     fn prompt_trigger(&self, key: &Key, mods: Modifiers) -> Option<PromptKind> {
@@ -1724,8 +1737,8 @@ impl EditorWidget {
         }
         match key {
             Key::Char(':') => Some(PromptKind::Command),
-            Key::Char('/') if in_normal => Some(PromptKind::SearchForward),
-            Key::Char('?') if in_normal => Some(PromptKind::SearchBackward),
+            Key::Char('/') => Some(PromptKind::SearchForward),
+            Key::Char('?') => Some(PromptKind::SearchBackward),
             _ => None,
         }
     }
@@ -2114,6 +2127,32 @@ impl EditorWidget {
     /// directly instead.
     pub fn take_host_commands(&mut self) -> Vec<(String, Vec<String>)> {
         std::mem::take(&mut self.host_commands)
+    }
+
+    /// Drains every key chord the active keymap declined since the last
+    /// call — [`quadraui_editor::Editor::take_unhandled_keys`]'s own
+    /// [`quadraui_text::KeyOutcome::Unhandled`], reported for a key typed
+    /// straight into [`Self::update`] and for one a macro or dot-repeat
+    /// replay, or one of this crate's own `:map`-style mappings, ran on
+    /// its own behalf. Each entry is one chord, in the order it was
+    /// declined — one key for most (an unbound `K`), two for `ZZ`/`ZQ`
+    /// (vim reserves both for a host to bind: this widget makes neither
+    /// mean anything on its own, so an app wanting `ZZ` to save-and-close
+    /// reads it from here and calls its own save). A key this widget's
+    /// own `:`/`/`/`?` prompt consumed, or one still pending inside a
+    /// chord/count/mapping, never appears here.
+    pub fn take_unhandled_keys(&mut self) -> Vec<Vec<(Key, Modifiers)>> {
+        self.session
+            .borrow_mut()
+            .take_unhandled_keys(self.view)
+            .into_iter()
+            .map(|chord| {
+                chord
+                    .into_iter()
+                    .map(|(k, m)| (k.into(), m.into()))
+                    .collect()
+            })
+            .collect()
     }
 
     /// Drains the text a copy since the last call left on the clipboard —
@@ -5170,6 +5209,155 @@ mod tests {
     }
 
     #[test]
+    fn slash_in_visual_mode_shows_the_prompt_while_typed_and_extends_the_selection_on_enter() {
+        let mut ed = EditorWidget::vim("e", "one two three");
+        ed.update(key('v'));
+        ed.update(key('/'));
+        assert_eq!(
+            ed.prompt_kind(),
+            Some(PromptKind::SearchForward),
+            "`/` must still open the host prompt from Visual mode"
+        );
+        assert_eq!(ed.mode_label(), "Search");
+        type_str(&mut ed, "two");
+        assert_eq!(ed.prompt_input(), Some("two".to_string()));
+        assert_eq!(ed.prompt_cursor(), Some(3));
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.prompt_kind(), None, "the prompt closes on submit");
+        assert_eq!(
+            ed.mode_label(),
+            "Visual",
+            "submitting a Visual-mode search must stay in Visual"
+        );
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(
+            primary,
+            Selection::new(Pos::new(0, 0), Pos::new(0, 4)),
+            "the selection must extend from where Visual was entered to the match"
+        );
+    }
+
+    #[test]
+    fn slash_in_visual_mode_escape_keeps_the_original_selection() {
+        let mut ed = EditorWidget::vim("e", "one two three");
+        ed.update(key('v'));
+        ed.update(key('/'));
+        type_str(&mut ed, "two");
+        press(&mut ed, NamedKey::Escape);
+        assert_eq!(ed.prompt_kind(), None);
+        assert_eq!(
+            ed.mode_label(),
+            "Visual",
+            "cancelling a Visual-mode search must stay in Visual"
+        );
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(
+            primary,
+            Selection::new(Pos::new(0, 0), Pos::new(0, 0)),
+            "Escape must leave the selection exactly as Visual entered it"
+        );
+    }
+
+    #[test]
+    fn question_mark_in_visual_mode_extends_the_selection_backward() {
+        let mut ed = EditorWidget::vim("e", "one two three");
+        ed.place_cursor(0, 12, false);
+        ed.update(key('v'));
+        ed.update(key('?'));
+        assert_eq!(ed.prompt_kind(), Some(PromptKind::SearchBackward));
+        type_str(&mut ed, "two");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.mode_label(), "Visual");
+        let primary = *ed.selections().expect("view").primary();
+        assert_eq!(primary, Selection::new(Pos::new(0, 12), Pos::new(0, 4)));
+    }
+
+    #[test]
+    fn slash_in_visual_mode_failed_search_reports_e486_and_keeps_the_selection() {
+        let mut ed = EditorWidget::vim("e", "one two three");
+        ed.update(key('v'));
+        ed.update(key('l'));
+        let before = *ed.selections().expect("view").primary();
+        ed.update(key('/'));
+        type_str(&mut ed, "nope");
+        press(&mut ed, NamedKey::Enter);
+        assert!(
+            ed.message().is_some_and(|m| m.starts_with("E486")),
+            "{:?}",
+            ed.message()
+        );
+        assert_eq!(ed.mode_label(), "Visual");
+        assert_eq!(*ed.selections().expect("view").primary(), before);
+    }
+
+    #[test]
+    fn slash_in_visual_line_mode_stays_in_visual_line_after_submit() {
+        let mut ed = EditorWidget::vim("e", "one\ntwo\nthree\n");
+        ed.update(key('V'));
+        ed.update(key('/'));
+        type_str(&mut ed, "three");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.mode_label(), "VisualLine");
+    }
+
+    #[test]
+    fn slash_in_visual_block_mode_stays_in_visual_block_after_submit() {
+        let mut ed = EditorWidget::vim("e", "one\ntwo\nthree\n");
+        ed.update(EditorInput::key(
+            Key::Char('v'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        ));
+        ed.update(key('/'));
+        type_str(&mut ed, "three");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(ed.mode_label(), "VisualBlock");
+    }
+
+    #[test]
+    fn slash_still_reaches_a_pending_find_target_in_visual_mode() {
+        // `vf/` must find the literal `/` as `f`'s own target, not have
+        // the widget steal it to open the search prompt.
+        let mut ed = EditorWidget::vim("e", "ab/cd");
+        ed.update(key('v'));
+        ed.update(key('f'));
+        ed.update(key('/'));
+        assert_eq!(ed.prompt_kind(), None, "`/` must reach `f`, not the prompt");
+        assert_eq!(ed.mode_label(), "Visual");
+        assert_eq!(ed.selections().unwrap().primary().head, Pos::new(0, 2));
+    }
+
+    #[test]
+    fn a_macro_recording_a_visual_mode_search_replays_the_same_result() {
+        let mut ed = EditorWidget::vim("e", "one two one two");
+        for c in "qq".chars() {
+            ed.update(key(c));
+        }
+        ed.update(key('v'));
+        ed.update(key('/'));
+        type_str(&mut ed, "two");
+        press(&mut ed, NamedKey::Enter);
+        ed.update(key('d'));
+        ed.update(key('q'));
+        assert_eq!(
+            ed.text(),
+            "wo one two",
+            "`v/two<CR>d` is inclusive of the match's own first character, \
+             same as any other Visual-mode delete"
+        );
+
+        ed.update(key('@'));
+        ed.update(key('q'));
+        assert_eq!(
+            ed.text(),
+            "wo",
+            "replaying the recorded Visual-mode search must give the same result"
+        );
+    }
+
+    #[test]
     fn vim_replace_mode_shows_an_underline_cursor() {
         let mut ed = EditorWidget::vim("e", "hello");
         ed.update(EditorInput::key(
@@ -5229,6 +5417,86 @@ mod tests {
         // A plain keymap-driven key with no unknown command produces none.
         ed.update(key('x'));
         assert_eq!(ed.take_host_commands(), Vec::new());
+    }
+
+    #[test]
+    fn zz_and_zq_each_report_once_as_a_two_key_chord() {
+        let mut ed = EditorWidget::vim("e", "foo");
+        ed.update(key('Z'));
+        assert_eq!(
+            ed.take_unhandled_keys(),
+            Vec::<Vec<_>>::new(),
+            "the first `Z` is still mid-chord, not unhandled yet"
+        );
+        ed.update(key('Z'));
+        assert_eq!(
+            ed.take_unhandled_keys(),
+            vec![vec![
+                (Key::Char('Z'), Modifiers::default()),
+                (Key::Char('Z'), Modifiers::default())
+            ]]
+        );
+
+        ed.update(key('Z'));
+        ed.update(key('Q'));
+        assert_eq!(
+            ed.take_unhandled_keys(),
+            vec![vec![
+                (Key::Char('Z'), Modifiers::default()),
+                (Key::Char('Q'), Modifiers::default())
+            ]]
+        );
+    }
+
+    #[test]
+    fn x_a_mapped_key_and_prompt_keys_report_no_unhandled_chord() {
+        let mut ed = EditorWidget::vim("e", "foo bar");
+        ed.update(key('x'));
+        assert_eq!(ed.take_unhandled_keys(), Vec::<Vec<_>>::new());
+
+        ed.set_mappings_text("n ,, x\n").unwrap();
+        ed.update(key(','));
+        ed.update(key(','));
+        assert_eq!(
+            ed.take_unhandled_keys(),
+            Vec::<Vec<_>>::new(),
+            "a key a mapping's own lhs is still buffering is not unhandled"
+        );
+
+        ed.update(key(':'));
+        type_str(&mut ed, "noh");
+        press(&mut ed, NamedKey::Enter);
+        assert_eq!(
+            ed.take_unhandled_keys(),
+            Vec::<Vec<_>>::new(),
+            "a key the host's own `:` prompt consumed never reaches the keymap"
+        );
+    }
+
+    #[test]
+    fn an_unhandled_key_replayed_by_a_macro_is_reported_too() {
+        let mut ed = EditorWidget::vim("e", "foo\nbar");
+        for c in "qq".chars() {
+            ed.update(key(c));
+        }
+        ed.update(key('Z'));
+        ed.update(key('Z'));
+        ed.update(key('q'));
+        // Recording `ZZ` itself reported it once already; drain that
+        // before replaying so the assertion below is only the replay's
+        // own report.
+        ed.take_unhandled_keys();
+
+        ed.update(key('@'));
+        ed.update(key('q'));
+        assert_eq!(
+            ed.take_unhandled_keys(),
+            vec![vec![
+                (Key::Char('Z'), Modifiers::default()),
+                (Key::Char('Z'), Modifiers::default())
+            ]],
+            "a macro replaying an unhandled chord must report it too"
+        );
     }
 
     #[test]

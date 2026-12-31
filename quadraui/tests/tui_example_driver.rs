@@ -16780,6 +16780,39 @@ fn editor_widget_searches_with_incremental_highlight_and_n_repeats() {
     assert_eq!(sel.head, quadraui_text::Pos::new(1, 8), "{sel:?}");
 }
 
+#[test]
+fn editor_widget_shows_the_search_prompt_while_typed_in_visual_mode() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('v');
+    assert!(
+        driver.screen_contains("-- Visual --"),
+        "{}",
+        driver.screen()
+    );
+    driver.type_char('/');
+    // The same built-in prompt line Normal mode shows must paint here
+    // too, live, while the pattern is typed.
+    assert!(driver.screen_contains("/"), "{}", driver.screen());
+    for c in "greeting".chars() {
+        driver.type_char(c);
+    }
+    assert!(driver.screen_contains("/greeting"), "{}", driver.screen());
+
+    driver.press_named(NamedKey::Enter);
+    assert!(!driver.screen_contains("/greeting"), "prompt should close");
+    // Submitting from Visual mode stays in Visual, extending the
+    // selection to the match rather than leaving it the way `:` does.
+    assert!(
+        driver.screen_contains("-- Visual --"),
+        "{}",
+        driver.screen()
+    );
+    let sel = *driver.app().editor.selections().expect("view").primary();
+    assert_eq!(sel.anchor, quadraui_text::Pos::new(0, 0));
+    assert_eq!(sel.head, quadraui_text::Pos::new(1, 8), "{sel:?}");
+}
+
 // ─── SyntaxDemo: `EditorWidget::with_language` over quadraui-syntax ────────
 
 #[cfg(feature = "syntax")]
