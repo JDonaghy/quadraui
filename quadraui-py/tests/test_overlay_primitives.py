@@ -411,6 +411,48 @@ def test_show_overlay_context_menu_then_dismiss_overlay_closes_it():
     assert app.dismiss_overlay("context_menu") is False
 
 
+def _menu_items(label):
+    return [{"id": "a", "label": {"spans": [{"text": label, "fg": None, "bg": None}]}}]
+
+
+def test_show_overlay_context_menu_rect_anchor_opens_flush_against_trigger_bottom_edge():
+    # A positive-size anchor is read as the trigger's own rect, not a
+    # point -- the menu opens flush against its bottom edge (`"Below"`
+    # is the default placement), one row below the trigger's own row.
+    app = QuiApp(40, 20)
+    app.show_overlay("context_menu", {"items": _menu_items("Copy")}, (2.0, 2.0, 10.0, 1.0))
+    assert app.screen_contains("Copy")
+    lines = app.screen().split("\n")
+    menu_row = next(i for i, line in enumerate(lines) if "Copy" in line)
+    assert menu_row == 3, f"menu should open at row 3 (trigger row 2 + its own height 1): {lines}"
+
+
+def test_show_overlay_context_menu_rect_anchor_flips_above_when_no_room_underneath():
+    # A trigger near the bottom of the viewport, with no room below for
+    # the menu, auto-flips above instead -- the same auto-flip
+    # `quadraui::ContextMenu::layout_at`'s `"Below"` placement already
+    # does on every other anchored overlay.
+    app = QuiApp(40, 8)
+    app.show_overlay("context_menu", {"items": _menu_items("Copy")}, (2.0, 7.0, 10.0, 1.0))
+    assert app.screen_contains("Copy")
+    lines = app.screen().split("\n")
+    menu_row = next(i for i, line in enumerate(lines) if "Copy" in line)
+    assert menu_row < 7, f"menu should open above the row-7 trigger, not below it: {lines}"
+
+
+def test_show_overlay_context_menu_zero_size_anchor_still_opens_at_the_point():
+    # A regression check: an anchor with `width`/`height` both `0.0` --
+    # the shape every pre-existing `"context_menu"` caller already
+    # passes -- keeps opening at that point, unflipped, exactly as
+    # before this kind accepted a rect at all.
+    app = QuiApp(40, 20)
+    app.show_overlay("context_menu", {"items": _menu_items("Copy")}, (2.0, 2.0, 0.0, 0.0))
+    assert app.screen_contains("Copy")
+    lines = app.screen().split("\n")
+    menu_row = next(i for i, line in enumerate(lines) if "Copy" in line)
+    assert menu_row == 2, f"a point anchor must still open right at (x, y): {lines}"
+
+
 def test_show_overlay_tooltip_returns_the_descriptors_own_id():
     app = QuiApp(40, 20)
     returned_id = app.show_overlay(

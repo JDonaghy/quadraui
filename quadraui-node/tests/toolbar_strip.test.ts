@@ -128,3 +128,71 @@ test("a strip too narrow for its buttons shows an overflow chevron that reports 
   h.clickText("»");
   assert.deepEqual(overflowed.length, 1);
 });
+
+const menuItems = [{ id: "dl:csv", label: { spans: [{ text: "Download CSV", fg: null, bg: null }] } }];
+const menuButtons = [{ MenuButton: { id: "tb:download", label: "Download", menu: [] } }];
+
+function buildMenuButtonApp(height: number, fillerRows: number) {
+  const fillers = Array.from({ length: fillerRows }, (_, i) => Text(`row ${i}`));
+  const seenRects: Array<{ x: number; y: number; width: number; height: number }> = [];
+  let app: InstanceType<typeof App>;
+  app = new App(30, height, {
+    view: () =>
+      Column([
+        ...fillers,
+        ToolbarStrip(menuButtons, {
+          id: "tb",
+          size: "content",
+          onMenu: (_id: string, rect: { x: number; y: number; width: number; height: number }) => {
+            seenRects.push(rect);
+            app.actions.showOverlay("context_menu", { items: menuItems }, rect);
+          },
+        }),
+      ]),
+  });
+  return { h: harness(app), seenRects };
+}
+
+test("a MenuButton's onMenu rect opens its context menu flush below it when there's room", () => {
+  // `onMenu`'s own `rect` is the trigger's painted bounds, in the same
+  // surface-absolute space `showOverlay`'s anchor argument takes -- a
+  // rect anchor opens the menu flush against the trigger's bottom edge
+  // ("Below" is the default placement) rather than at a raw point, so
+  // its own rows land below the trigger rather than on top of it.
+  const { h, seenRects } = buildMenuButtonApp(10, 3);
+  h.assertText("Download");
+  h.clickText("Download");
+  assert.ok(h.contains("Download CSV"), "the context menu must open");
+  assert.equal(seenRects.length, 1, "onMenu must fire exactly once");
+  const trigger = seenRects[0];
+
+  const menuRow = h.screen().split("\n").findIndex((l: string) => l.includes("Download CSV"));
+  assert.ok(menuRow >= 0, `expected the menu on screen:\n${h.screen()}`);
+  assert.ok(
+    menuRow >= trigger.y + trigger.height,
+    `the menu (row ${menuRow}) must sit at or below the trigger's bottom edge (row ${trigger.y + trigger.height}): ${h.screen()}`,
+  );
+});
+
+test("a MenuButton near the bottom row flips its context menu above it when there's no room below", () => {
+  // Same trigger, pushed to where no room remains underneath it for the
+  // menu's own border+item+border -- so it auto-flips above, the same
+  // auto-flip every other `"Below"`-placed anchored overlay already
+  // does, landing its own rows above the trigger instead.
+  const { h, seenRects } = buildMenuButtonApp(6, 4);
+  h.assertText("Download");
+  h.clickText("Download");
+  assert.ok(h.contains("Download CSV"), "the context menu must open");
+  assert.equal(seenRects.length, 1, "onMenu must fire exactly once");
+  const trigger = seenRects[0];
+
+  const lines = h.screen().split("\n");
+  const menuRows = lines
+    .map((l: string, i: number) => (l.includes("Download CSV") ? i : -1))
+    .filter((i: number) => i >= 0);
+  assert.ok(menuRows.length > 0, `expected the menu on screen:\n${h.screen()}`);
+  assert.ok(
+    menuRows.every((row: number) => row <= trigger.y),
+    `the menu (rows ${menuRows}) must sit at or above the trigger's top edge (row ${trigger.y}): ${h.screen()}`,
+  );
+});

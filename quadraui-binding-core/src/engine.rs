@@ -1775,12 +1775,44 @@ impl InteractionEngine {
         at: Point,
         backend: &mut dyn Backend,
     ) {
+        self.open_context_menu_anchored(
+            items,
+            Rect::new(at.x, at.y, 0.0, 0.0),
+            ContextMenuPlacement::AnchorPoint,
+            backend,
+        );
+    }
+
+    /// Rect-anchor variant of [`Self::open_context_menu`]: `anchor` is the
+    /// trigger element's own bounds (e.g. a toolbar button's rect) rather
+    /// than a single point, and `placement` (`Below`/`Above`) opens the
+    /// menu flush against the trigger's bottom or top edge, auto-flipping
+    /// to the other side when there's no room -- see
+    /// [`quadraui::ContextMenu::layout_at`] and
+    /// [`ContextMenuController::open_at`].
+    pub fn open_context_menu_at(
+        &mut self,
+        items: Vec<ContextMenuItem>,
+        anchor: Rect,
+        placement: ContextMenuPlacement,
+        backend: &mut dyn Backend,
+    ) {
+        self.open_context_menu_anchored(items, anchor, placement, backend);
+    }
+
+    fn open_context_menu_anchored(
+        &mut self,
+        items: Vec<ContextMenuItem>,
+        anchor: Rect,
+        placement: ContextMenuPlacement,
+        backend: &mut dyn Backend,
+    ) {
         let mut menu = ContextMenu {
             id: WidgetId::new("qui-context-menu"),
             items,
             selected_idx: 0,
             bg: None,
-            placement: ContextMenuPlacement::AnchorPoint,
+            placement,
             glyphs: Default::default(),
         };
         menu.selected_idx = menu.first_selectable();
@@ -1789,11 +1821,11 @@ impl InteractionEngine {
             .iter_mut()
             .find(|o| matches!(o, Overlay::ContextMenu(_)))
         {
-            controller.open(menu, at, backend);
+            controller.open_at(menu, anchor, backend);
             return;
         }
         let mut controller = ContextMenuController::new();
-        controller.open(menu, at, backend);
+        controller.open_at(menu, anchor, backend);
         self.push_overlay(Overlay::ContextMenu(controller));
     }
 

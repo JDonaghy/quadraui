@@ -131,7 +131,12 @@ pub struct ContextMenuController {
 #[derive(Debug, Clone)]
 struct OpenMenu {
     menu: ContextMenu,
-    anchor: Point,
+    /// Zero-size at `(x, y)` for a point anchor ([`ContextMenuController::open`]),
+    /// or the trigger's full bounds for a rect anchor
+    /// ([`ContextMenuController::open_at`]) — carrying the height through is
+    /// what lets `Below`/`Above` placement sit flush against the trigger's
+    /// own bottom/top edge rather than the click point.
+    anchor: Rect,
     /// Depth-first path of open submenus: `submenu_path[d]` = the
     /// `item_idx` in the menu at depth `d` whose child submenu is open.
     /// Empty ⟹ no submenus open. Mirrors [`crate::compose::AppMenu`]'s
@@ -233,10 +238,22 @@ impl ContextMenuController {
     /// section — this must be called from `AppLogic::handle`, never
     /// `render`.
     pub fn open(&mut self, menu: ContextMenu, anchor: Point, backend: &mut dyn Backend) {
+        self.open_at(menu, Rect::new(anchor.x, anchor.y, 0.0, 0.0), backend);
+    }
+
+    /// Rect-anchor variant of [`Self::open`]: `anchor` is the trigger
+    /// element's own bounds (e.g. a toolbar button's rect) rather than a
+    /// single point. With [`ContextMenuPlacement::Below`] /
+    /// [`ContextMenuPlacement::Above`] on `menu.placement`, the popup sits
+    /// flush against the trigger's bottom or top edge and auto-flips to
+    /// the other side when there's no room — see
+    /// [`crate::primitives::context_menu::ContextMenu::layout_at`]. A
+    /// point anchor (height 0) resolves identically to [`Self::open`].
+    pub fn open_at(&mut self, menu: ContextMenu, anchor: Rect, backend: &mut dyn Backend) {
         match backend.effective_menu_style() {
             ResolvedMenuStyle::Native => {
                 self.close(backend);
-                backend.show_context_menu(&menu, anchor);
+                backend.show_context_menu(&menu, Point::new(anchor.x, anchor.y));
             }
             ResolvedMenuStyle::Custom => {
                 let id = menu.id;
@@ -437,15 +454,20 @@ impl ContextMenuController {
     fn layout_for(
         &self,
         menu: &ContextMenu,
-        anchor: Point,
+        anchor: Rect,
         backend: &dyn Backend,
     ) -> ContextMenuLayout {
-        let anchor = Point::new(anchor.x.round(), anchor.y.round());
+        let anchor = Rect::new(
+            anchor.x.round(),
+            anchor.y.round(),
+            anchor.width,
+            anchor.height,
+        );
         let lh = menu_line_height(backend);
         let (item_h, sep_h) = menu_item_heights(lh);
         let menu_width = menu_width(backend, &menu.items);
         let vp = menu_viewport(backend, menu);
-        menu.layout(anchor.x, anchor.y, vp, menu_width, |i| {
+        menu.layout_at(anchor, vp, menu_width, |i| {
             if menu.items[i].is_separator() {
                 ContextMenuItemMeasure::new(sep_h)
             } else {
@@ -654,6 +676,50 @@ mod tests {
             crate::primitives::context_menu::level_width(&ctx, &menu.items, ctx.line_height);
         assert_eq!(bounds.width, expected);
         assert!(bounds.width < 20.0, "{bounds:?}");
+    }
+
+    /// A `Below`-placed rect anchor with room underneath opens flush
+    /// against the trigger's bottom edge, rather than overlapping the
+    /// trigger's own bounds the way a point anchor's origin can.
+    #[test]
+    fn open_at_rect_anchor_below_opens_flush_against_trigger_bottom_edge() {
+        let mut backend = TuiBackend::new();
+        let mut ctl = ContextMenuController::new();
+        let mut m = menu();
+        m.placement = crate::primitives::context_menu::ContextMenuPlacement::Below;
+        let trigger = Rect::new(2.0, 2.0, 10.0, 1.0);
+        ctl.open_at(m, trigger, &mut backend);
+        let bounds = backend
+            .modal_stack_handle()
+            .borrow()
+            .top()
+            .map(|e| e.bounds)
+            .expect("the open menu is on the modal stack");
+        assert_eq!(bounds.y, trigger.y + trigger.height);
+    }
+
+    /// A `Below`-placed rect anchor near the bottom of the viewport, with
+    /// no room underneath, auto-flips above so the popup's bottom edge
+    /// sits flush with the trigger's top edge instead of past it.
+    #[test]
+    fn open_at_rect_anchor_below_flips_above_when_no_room_underneath() {
+        let mut backend = TuiBackend::new();
+        let mut ctl = ContextMenuController::new();
+        let mut m = menu();
+        m.placement = crate::primitives::context_menu::ContextMenuPlacement::Below;
+        let vp = menu_viewport(&backend, &m);
+        let trigger = Rect::new(2.0, vp.y + vp.height - 1.0, 10.0, 1.0);
+        ctl.open_at(m, trigger, &mut backend);
+        let bounds = backend
+            .modal_stack_handle()
+            .borrow()
+            .top()
+            .map(|e| e.bounds)
+            .expect("the open menu is on the modal stack");
+        assert!(
+            bounds.y + bounds.height <= trigger.y,
+            "menu {bounds:?} should sit above trigger {trigger:?}"
+        );
     }
 
     #[test]
