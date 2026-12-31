@@ -1047,6 +1047,7 @@ impl Editor {
                         v.keymap.record_jump(from, pos);
                         v.selections = Selections::cursor(pos);
                     }
+                    self.reveal_cursor_fold(view);
                 }
                 Effect::Message(text) => host.message(text),
                 other => unhandled.push(other),
@@ -2370,6 +2371,34 @@ mod tests {
         assert!(
             editor.view(view).unwrap().fold_at(1).is_none(),
             "the fold hiding the match opens so the cursor lands somewhere visible"
+        );
+        assert_eq!(
+            editor.view(view).unwrap().selections().primary().head,
+            Pos::new(2, 0)
+        );
+    }
+
+    /// An ex line-address jump (`:3<CR>`) landing on a line hidden inside
+    /// a closed fold opens it too — [`Editor::apply_ex_effects`]'s
+    /// `Effect::Jump { file: None, .. }` arm goes through the same
+    /// [`Editor::reveal_cursor_fold`] call [`Editor::handle_jump`]'s own
+    /// no-file branch makes, so every `Effect::Jump` call site behaves
+    /// consistently regardless of whether it reached `Editor` through a
+    /// key, a search, or the command line.
+    #[test]
+    fn an_ex_line_jump_inside_a_closed_fold_opens_it() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("aaa\nheader\nneedle\nccc", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        editor.view_mut(view).unwrap().close_fold(1, 2);
+        assert!(editor.view(view).unwrap().is_line_hidden(2));
+
+        let mut host = NullHost;
+        editor.run_command_line(&mut host, view, "3");
+
+        assert!(
+            editor.view(view).unwrap().fold_at(1).is_none(),
+            "the fold hiding the jump target opens so the cursor lands somewhere visible"
         );
         assert_eq!(
             editor.view(view).unwrap().selections().primary().head,
