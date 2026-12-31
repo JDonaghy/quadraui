@@ -71,16 +71,20 @@
 //!
 //! # Persistent hint line
 //!
-//! [`Chat::hint`] is an optional one-row hint painted directly above the
-//! input box. Unlike the input placeholder it stays visible while typing.
+//! [`Chat::hint`] is an optional one-row hint painted above the input
+//! box. Unlike the input placeholder it stays visible while typing.
 //!
 //! # Spacing
 //!
 //! On a pixel backend the transcript rows start
 //! [`crate::Style::row_padding_x`] in from the transcript's left edge, and
 //! half of [`crate::Style::padding`] separates the transcript from the
-//! hint + input block below it. A host tunes both through its `Style`.
-//! On a cell grid both are `0`.
+//! hint + input block below it, and the hint line from the input box
+//! below it. The hint text itself starts in from the hint row's left
+//! edge by the input box's own content inset, so it lines up with the
+//! box's typed text rather than the panel edge. A host tunes the padding
+//! through its `Style`. On a cell grid the gaps and inset are all `0`
+//! and the hint sits directly above the input box.
 //!
 //! # Collapsible turns and per-turn hit regions
 //!
@@ -123,7 +127,7 @@ use crate::primitives::scrollbar::{
     scroll_by_clamped, ScrollbarEvent, ScrollbarLayout, ScrollbarState,
 };
 use crate::primitives::spinner::SpinnerLayout;
-use crate::primitives::text_input::TextInputPrimitiveLayout;
+use crate::primitives::text_input::{content_x_inset, TextInputPrimitiveLayout};
 use crate::text_util::{wrap_spans, WrapPolicy};
 use crate::theme::Theme;
 use crate::types::StyledSpan;
@@ -716,20 +720,23 @@ fn send_segment_width(char_width: f32) -> f32 {
     SEND_SEGMENT_COLS * char_width.max(1.0)
 }
 
-/// The transcript's left row inset and the gap between the transcript
-/// and the hint/input block below it, in native units: the host
-/// [`crate::Style::row_padding_x`] and half its
-/// [`crate::Style::padding`] on a pixel backend. A cell-grid backend
-/// (`line_height`/`char_width` of one cell) keeps both at `0`, so the
-/// TUI transcript stays flush with its zone and directly above the hint.
-fn transcript_spacing(ctx: &LayoutCtx) -> (f32, f32) {
+/// The transcript's left row inset, the gap between the transcript and
+/// the hint/input block below it, and the hint line's own left inset,
+/// in native units: the host [`crate::Style::row_padding_x`], half its
+/// [`crate::Style::padding`], and the input box's own content inset
+/// ([`content_x_inset`]) on a pixel backend. A cell-grid backend
+/// (`line_height`/`char_width` of one cell) keeps all three at `0`, so
+/// the TUI transcript stays flush with its zone and directly above the
+/// hint, and the hint stays flush with the input box.
+fn transcript_spacing(ctx: &LayoutCtx) -> (f32, f32, f32) {
     if ctx.char_width <= 1.0 || ctx.line_height <= 1.0 {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     }
     let style = ctx.style();
     (
         style.row_padding_x.max(0.0),
         (style.padding * 0.5).max(0.0).round(),
+        content_x_inset(ctx.char_width),
     )
 }
 
@@ -920,14 +927,18 @@ impl Primitive for Chat {
         let shown_rows = input_rows.len().clamp(min_rows, max_rows.max(min_rows));
         let input_h = shown_rows as f32 * ctx.line_height.max(1.0) + 2.0;
         let hint_h = if self.hint.is_some() { lh } else { 0.0 };
-        let (row_inset, input_gap) = transcript_spacing(ctx);
-        let middle_h = (rect.height - status_h - input_h - hint_h - input_gap).max(0.0);
+        let (row_inset, input_gap, hint_inset) = transcript_spacing(ctx);
+        // The gap above the hint/input block and the gap between the hint
+        // and the input box share the same half-padding metric.
+        let hint_gap = if hint_h > 0.0 { input_gap } else { 0.0 };
+        let middle_h = (rect.height - status_h - input_h - hint_h - hint_gap - input_gap).max(0.0);
 
         let status = Rect::new(rect.x, rect.y, rect.width, status_h);
         let input_y = rect.y + rect.height - input_h;
         let input = Rect::new(rect.x, input_y, input_row_w, input_h);
         let send = show_send.then(|| Rect::new(rect.x + input_row_w, input_y, send_w, input_h));
-        let hint = (hint_h > 0.0).then(|| Rect::new(rect.x, input_y - hint_h, rect.width, hint_h));
+        let hint = (hint_h > 0.0)
+            .then(|| Rect::new(rect.x, input_y - hint_h - hint_gap, rect.width, hint_h));
         let spinner = (self.busy && rect.width > lh)
             .then(|| Rect::new(rect.x + rect.width - lh, rect.y, lh, status_h));
         let track_w = self.scrollbar_track_width(lh);
@@ -1022,7 +1033,7 @@ impl Primitive for Chat {
                 .unwrap_or_default();
             let list = MessageList {
                 id: WidgetId::new(format!("{}-hint", self.id)),
-                rows: vec![MessageRow::new(text, Color::rgb(140, 140, 140), 0.0)],
+                rows: vec![MessageRow::new(text, Color::rgb(140, 140, 140), hint_inset)],
                 scroll_top: 0,
             };
             let layout = Primitive::layout(&list, ctx, r);
@@ -4482,15 +4493,65 @@ mod spacing_tests {
     }
 
     /// A cell grid keeps the transcript flush with its zone and directly
-    /// above the hint.
+    /// above the hint, and the hint directly above the input box.
     #[test]
     fn cell_grid_keeps_the_transcript_flush() {
         let chat = chat_with_turns(true);
         let ctx = LayoutCtx::new(1.0, 1.0, false);
         let layout = Primitive::layout(&chat, &ctx, Rect::new(0.0, 0.0, 40.0, 20.0));
         let t = layout.zones.transcript;
-        assert_eq!(t.y + t.height, layout.zones.hint.expect("hint zone").y);
+        let hint = layout.zones.hint.expect("hint zone");
+        assert_eq!(t.y + t.height, hint.y);
+        assert_eq!(hint.y + hint.height, layout.zones.input.y);
         assert_eq!(layout.transcript.1.bounds.x, t.x);
         assert_eq!(layout.transcript.1.bounds.width, t.width);
+    }
+
+    /// On a pixel host a gap also separates the hint line from the input
+    /// box below it — the same half-padding metric as the gap above the
+    /// hint.
+    #[test]
+    fn pixel_host_gap_sits_between_hint_and_input() {
+        let chat = chat_with_turns(true);
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let layout = Primitive::layout(&chat, &ctx, PIXEL_RECT);
+        let hint = layout.zones.hint.expect("hint zone");
+        let gap = layout.zones.input.y - (hint.y + hint.height);
+        assert!(gap > 0.0, "no gap between hint and input: {gap}");
+        let style = Style::default();
+        assert_eq!(gap, (style.padding * 0.5).round());
+    }
+
+    /// The hint line's text starts in from the hint row's left edge by
+    /// the input box's own content inset, so it lines up with the box's
+    /// typed text rather than the panel edge.
+    #[cfg(any(
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    #[test]
+    fn pixel_host_hint_text_lines_up_with_input_content() {
+        let chat = chat_with_turns(true);
+        let ctx = LayoutCtx::new(16.0, 8.0, false);
+        let layout = Primitive::layout(&chat, &ctx, PIXEL_RECT);
+        let hint_zone = layout.zones.hint.expect("hint zone");
+
+        let theme = crate::Theme::default();
+        let style = Style::default();
+        let mut surface = TextSurface::default();
+        Primitive::paint(&chat, &layout, &mut surface, &PaintEnv::new(&theme, &style));
+
+        let input_content_x = layout.input.1.layout.content_bounds.x;
+        let (hint_run, _) = surface
+            .runs
+            .iter()
+            .find(|(_, t)| t == "Enter to send")
+            .expect("hint text painted");
+        assert_eq!(hint_run.x, input_content_x);
+        assert!(
+            hint_run.x > hint_zone.x,
+            "hint text must inset past the panel edge"
+        );
     }
 }
