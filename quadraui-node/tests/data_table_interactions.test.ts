@@ -97,6 +97,155 @@ test("double click on a data table row emits the distinct RowDoubleClicked", () 
   );
 });
 
+// --- inline cell edit --------------------------------------------------
+//
+// F2 at the keyboard cursor, typing, and Enter/Escape reach JS as
+// `UiEvent::DataTable`'s `CellEditRequested`/`CellEditChanged`/
+// `CellEditCommitted`/`CellEditCancelled` variants -- the same
+// `{"DataTable": [id, {<variant>: {...}}]}` wire shape
+// `quadraui-binding-core`'s own
+// `data_table_edit_events_reach_the_sink_in_their_wire_shape` pins at the
+// Rust layer, decoded here exactly as it crosses into JS, with no
+// reinterpretation by this binding's own glue.
+
+function editableTable() {
+  const app = new QuiApp(24, 8);
+  app.setRender(() => ({
+    data_table: {
+      id: "table",
+      columns: COLUMNS,
+      rows: [row("Alice", "30"), row("Bob", "40")],
+      has_focus: true,
+    },
+  }));
+  app.screen();
+  const received: any[] = [];
+  app.setHandler((event: unknown) => received.push(event));
+  return { app, received };
+}
+
+function f2() {
+  return { KeyPressed: { key: { Named: { F: 2 } }, modifiers: {}, repeat: false } };
+}
+
+test("F2 after a row press requests a cell edit at the keyboard cursor", () => {
+  const { app, received } = editableTable();
+  app.pushEvent({
+    MouseDown: { button: "Left", position: { x: 2.0, y: 1.0 }, modifiers: {} },
+  });
+  app.pushEvent(f2());
+  app.run(2);
+
+  assert.ok(
+    received.some(
+      (event) =>
+        event.DataTable &&
+        event.DataTable[0] === "table" &&
+        event.DataTable[1].CellEditRequested?.row === 0 &&
+        event.DataTable[1].CellEditRequested?.col === 0,
+    ),
+    `expected a DataTable CellEditRequested{row: 0, col: 0}, got: ${JSON.stringify(received)}`,
+  );
+});
+
+test("typing after the host seeds an edit reports CellEditChanged, and Enter commits it", () => {
+  const { app, received } = editableTable();
+  app.pushEvent({
+    MouseDown: { button: "Left", position: { x: 2.0, y: 1.0 }, modifiers: {} },
+  });
+  app.pushEvent(f2());
+  app.run(2);
+
+  // The host answers `CellEditRequested` by seeding `editing` with the
+  // cell's own text, the same request/seed split the Rust-level
+  // `widget_contract_data_table_editing.rs` drives.
+  app.setRender(() => ({
+    data_table: {
+      id: "table",
+      columns: COLUMNS,
+      rows: [row("Alice", "30"), row("Bob", "40")],
+      has_focus: true,
+      selected_idx: 0,
+      editing: { text: "Alice", cursor: 0 },
+    },
+  }));
+  app.screen();
+  received.length = 0;
+
+  app.pushEvent({ KeyPressed: { key: { Char: "X" }, modifiers: {}, repeat: false } });
+  app.run(1);
+  assert.ok(
+    received.some(
+      (event) =>
+        event.DataTable &&
+        event.DataTable[1].CellEditChanged?.row === 0 &&
+        event.DataTable[1].CellEditChanged?.col === 0 &&
+        event.DataTable[1].CellEditChanged?.edit.text === "XAlice",
+    ),
+    `expected a DataTable CellEditChanged with text "XAlice", got: ${JSON.stringify(received)}`,
+  );
+
+  app.setRender(() => ({
+    data_table: {
+      id: "table",
+      columns: COLUMNS,
+      rows: [row("Alice", "30"), row("Bob", "40")],
+      has_focus: true,
+      selected_idx: 0,
+      editing: { text: "XAlice", cursor: 1 },
+    },
+  }));
+  app.screen();
+  received.length = 0;
+
+  app.pushEvent({ KeyPressed: { key: { Named: "Enter" }, modifiers: {}, repeat: false } });
+  app.run(1);
+  assert.ok(
+    received.some(
+      (event) =>
+        event.DataTable &&
+        event.DataTable[1].CellEditCommitted?.row === 0 &&
+        event.DataTable[1].CellEditCommitted?.col === 0 &&
+        event.DataTable[1].CellEditCommitted?.text === "XAlice",
+    ),
+    `expected a DataTable CellEditCommitted with text "XAlice", got: ${JSON.stringify(received)}`,
+  );
+});
+
+test("Escape cancels an in-progress edit", () => {
+  const { app, received } = editableTable();
+  app.pushEvent({
+    MouseDown: { button: "Left", position: { x: 2.0, y: 1.0 }, modifiers: {} },
+  });
+  app.pushEvent(f2());
+  app.run(2);
+
+  app.setRender(() => ({
+    data_table: {
+      id: "table",
+      columns: COLUMNS,
+      rows: [row("Alice", "30"), row("Bob", "40")],
+      has_focus: true,
+      selected_idx: 0,
+      editing: { text: "Alice", cursor: 0 },
+    },
+  }));
+  app.screen();
+  received.length = 0;
+
+  app.pushEvent({ KeyPressed: { key: { Named: "Escape" }, modifiers: {}, repeat: false } });
+  app.run(1);
+  assert.ok(
+    received.some(
+      (event) =>
+        event.DataTable &&
+        event.DataTable[1].CellEditCancelled?.row === 0 &&
+        event.DataTable[1].CellEditCancelled?.col === 0,
+    ),
+    `expected a DataTable CellEditCancelled{row: 0, col: 0}, got: ${JSON.stringify(received)}`,
+  );
+});
+
 test("a FixedPx column degrades to a nominal cell count on TUI", () => {
   // `ColumnWidth::FixedPx(80.0)` is a pixel width. This app always renders
   // through the cell-grid TUI backend, where it degrades to

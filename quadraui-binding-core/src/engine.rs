@@ -10699,6 +10699,122 @@ mod tests {
         );
     }
 
+    /// The `UiEvent::DataTable` a binding's sink receives for the inline
+    /// cell-edit lifecycle serializes to the same `{"DataTable": [id,
+    /// {<variant>: {...}}]}` wire shape
+    /// [`icon_grid_events_reach_the_sink_in_their_wire_shape`] pins for
+    /// `IconGrid` — the shape the Python and Node event sinks decode F2 ->
+    /// type -> Enter through, with no reinterpretation by either
+    /// binding's own glue. Mirrors [`cell_grid_typed_edit_commits_on_enter`]'s
+    /// own F2/type/Enter sequence for `DataTable`'s request/seed split
+    /// (see [`DataTableEvent::CellEditRequested`]'s own doc): the host
+    /// answers `CellEditRequested` by seeding [`DataTableLogic::data_table`]'s
+    /// `editing` directly, the way a real host does.
+    #[test]
+    fn data_table_edit_events_reach_the_sink_in_their_wire_shape() {
+        use quadraui::primitives::cell_grid::CellEditState;
+        use quadraui::{DataTableEvent, NamedKey};
+
+        let mut driver = data_table_driver(None);
+        driver.render();
+        {
+            let (backend, _app) = driver.parts_mut();
+            assert!(
+                backend.set_focus(Some(WidgetId::new("table"))),
+                "the data table is a tab stop and must accept focus"
+            );
+        }
+        // Row 0, column 0 — selects the row and moves the keyboard column
+        // cursor there, the precondition F2 needs to resolve a `(row, col)`.
+        driver.click(2.0, 1.0);
+
+        driver.press_named(NamedKey::F(2));
+        {
+            let sink = driver.app().sink.borrow();
+            let event = sink
+                .dispatched
+                .iter()
+                .map(|(event, _)| event)
+                .find(|event| {
+                    matches!(
+                        event,
+                        UiEvent::DataTable(_, DataTableEvent::CellEditRequested { .. })
+                    )
+                })
+                .expect("F2 at the keyboard cursor reports CellEditRequested");
+            assert_eq!(
+                serde_json::to_value(event).expect("UiEvent serializes"),
+                serde_json::json!({"DataTable": ["table", {"CellEditRequested": {"row": 0, "col": 0}}]})
+            );
+        }
+
+        driver.app_mut().data_table.editing = Some(Box::new(CellEditState {
+            text: "Alice".to_string(),
+            cursor: 0,
+            selection_anchor: None,
+            placeholder: None,
+        }));
+        driver.render();
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        driver.type_char('X');
+        {
+            let sink = driver.app().sink.borrow();
+            let event = sink
+                .dispatched
+                .iter()
+                .map(|(event, _)| event)
+                .find(|event| {
+                    matches!(
+                        event,
+                        UiEvent::DataTable(_, DataTableEvent::CellEditChanged { .. })
+                    )
+                })
+                .expect("typing while editing reports CellEditChanged");
+            assert_eq!(
+                serde_json::to_value(event).expect("UiEvent serializes"),
+                serde_json::json!({"DataTable": ["table", {"CellEditChanged": {
+                    "row": 0,
+                    "col": 0,
+                    "edit": {"text": "XAlice", "cursor": 1, "selection_anchor": null, "placeholder": null},
+                }}]})
+            );
+        }
+
+        driver.app_mut().data_table.editing = Some(Box::new(CellEditState {
+            text: "XAlice".to_string(),
+            cursor: 1,
+            selection_anchor: None,
+            placeholder: None,
+        }));
+        driver.render();
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        driver.press_named(NamedKey::Enter);
+        {
+            let sink = driver.app().sink.borrow();
+            let event = sink
+                .dispatched
+                .iter()
+                .map(|(event, _)| event)
+                .find(|event| {
+                    matches!(
+                        event,
+                        UiEvent::DataTable(_, DataTableEvent::CellEditCommitted { .. })
+                    )
+                })
+                .expect("Enter while editing reports CellEditCommitted");
+            assert_eq!(
+                serde_json::to_value(event).expect("UiEvent serializes"),
+                serde_json::json!({"DataTable": ["table", {"CellEditCommitted": {
+                    "row": 0,
+                    "col": 0,
+                    "text": "XAlice",
+                }}]})
+            );
+        }
+    }
+
     /// A minimal [`AppLogic`] painting a single `IconGrid` as an
     /// `"icon_grid"` widget leaf, for the selection/activation/context-menu
     /// coverage below — mirrors [`DataTableLogic`], swapping the data-table

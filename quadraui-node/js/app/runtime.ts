@@ -723,6 +723,13 @@ const CONTAINER_EVENT_MAP: Record<
     // a different column than it was last on -- see `DataTable::
     // focus_column` on the Rust side.
     ColumnFocused: ["on_column_focus", (p) => [p.col]],
+    // Inline cell edit, the same request/seed and commit/cancel shape
+    // `CellGrid`'s own map below follows.
+    CellEditRequested: ["on_edit_request", (p) => [p.row, p.col]],
+    CellEditStarted: ["on_edit_start", (p) => [p.row, p.col, p.edit]],
+    CellEditChanged: ["on_edit_change", (p) => [p.row, p.col, p.edit]],
+    CellEditCommitted: ["on_edit_commit", (p) => [p.row, p.col, p.text]],
+    CellEditCancelled: ["on_edit_cancel", (p) => [p.row, p.col]],
   },
   List: {
     SelectionChanged: ["on_select", (p) => [p.idx]],
