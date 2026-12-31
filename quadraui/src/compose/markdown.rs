@@ -274,10 +274,10 @@ pub fn render_markdown_to_styled(input: &str, theme: &Theme) -> RenderedMarkdown
 /// - Per-span styling (fg, bg, bold, italic, underline) is preserved when a
 ///   span is split across a wrap boundary: both halves carry the original
 ///   style flags.
-/// - The [`RenderedMarkdown::links`] side-channel is **not** preserved in the
-///   wrapped output (byte ranges would need complex remapping after wrapping).
-///   The underlined link spans are still visible in the output; only URL
-///   routing via the side-channel is absent.
+/// - The [`RenderedMarkdown::links`] side-channel is remapped onto the
+///   output row (and local byte range within that row's plain text) that
+///   still holds each link's text, so URL hit-testing stays correct after
+///   wrapping.
 /// - `width == 0` delegates to [`render_markdown_to_styled`] unchanged.
 /// - Empty input produces empty output vectors (no-op).
 ///
@@ -318,10 +318,10 @@ pub fn render_markdown_to_styled_wrapped(
 /// - Per-span styling (fg, bg, bold, italic, underline) is preserved when a
 ///   span is split across a wrap boundary: both halves carry the original
 ///   style flags.
-/// - The [`RenderedMarkdown::links`] side-channel is **not** preserved in the
-///   wrapped output (byte ranges would need complex remapping after wrapping).
-///   The underlined link spans are still visible in the output; only URL
-///   routing via the side-channel is absent.
+/// - The [`RenderedMarkdown::links`] side-channel is remapped onto the
+///   output row (and local byte range within that row's plain text) that
+///   still holds each link's text, so URL hit-testing stays correct after
+///   wrapping.
 /// - `width == 0` returns `base` unchanged (no-op).
 /// - Empty input produces empty output vectors (no-op).
 ///
@@ -372,8 +372,16 @@ pub fn wrap_rendered_markdown(
         // criteria.
         let is_blockquote = plain.starts_with('\u{2502}');
 
+        // Rows this original line produced, as `(output_row_idx,
+        // original_byte_range_covered, extra_prefix_bytes)`. Used below to
+        // remap `links` onto the row (and local byte offset within that
+        // row's own plain text) that still holds the link's text after
+        // wrapping.
+        let mut rows_for_line: Vec<(usize, Range<usize>, usize)> = Vec::new();
+
         if no_wrap.contains(&i) || display_width(plain) <= width {
             // No wrapping needed: copy the line as-is.
+            rows_for_line.push((out.lines.len(), 0..plain.len(), 0));
             out.lines.push(styled.clone());
             out.line_text.push(plain.clone());
             out.line_scales.push(scale);
@@ -383,6 +391,12 @@ pub fn wrap_rendered_markdown(
             // word-boundary aware) and hands back each row already split
             // into styled chunks — no separate char-offset pass needed.
             let groups = wrap_spans(&styled.spans, width, WrapPolicy::Word);
+            // Cursor into `plain` for locating each segment's original byte
+            // range below — `seg_plain.len()` alone would under-count: a
+            // `WrapPolicy::Word` break drops the single whitespace char it
+            // broke on, so segments concatenated by length alone drift
+            // short of `plain` by one dropped byte per break.
+            let mut search_from = 0usize;
             for (seg_idx, group) in groups.into_iter().enumerate() {
                 let seg_plain: String = group.iter().map(|s| s.text.as_str()).collect();
                 let seg_styled = StyledText { spans: group };
@@ -393,7 +407,7 @@ pub fn wrap_rendered_markdown(
                 // so the bar glyph appears on every visual row, not just the
                 // first.  The first row already carries the prefix via the
                 // base render output.
-                if seg_idx > 0 && is_blockquote {
+                let prefix_len = if seg_idx > 0 && is_blockquote {
                     let bq_prefix = "\u{2502} ";
                     let prefix_span = StyledSpan {
                         text: bq_prefix.to_string(),
@@ -407,12 +421,48 @@ pub fn wrap_rendered_markdown(
                     final_spans.extend(seg_styled.spans);
                     out.lines.push(StyledText { spans: final_spans });
                     out.line_text.push(format!("{bq_prefix}{seg_plain}"));
+                    bq_prefix.len()
                 } else {
                     out.lines.push(seg_styled);
-                    out.line_text.push(seg_plain);
-                }
+                    out.line_text.push(seg_plain.clone());
+                    0
+                };
                 out.line_scales.push(seg_scale);
+                // Locate this segment inside `plain` by substring search
+                // from the cursor rather than by summing lengths: a
+                // dropped boundary space (and a mid-row whitespace run
+                // collapsed to one space) both mean `seg_plain` isn't
+                // simply `plain[search_from..][..seg_plain.len()]`.
+                let orig_start = plain[search_from..]
+                    .find(seg_plain.as_str())
+                    .map(|off| search_from + off)
+                    .unwrap_or(search_from);
+                let orig_end = (orig_start + seg_plain.len()).min(plain.len());
+                rows_for_line.push((out.lines.len() - 1, orig_start..orig_end, prefix_len));
+                search_from = orig_end;
             }
+        }
+
+        // Remap this line's links onto whichever output row still holds
+        // their text. A link's start byte picks the row; if wrapping split
+        // the link itself across a row boundary, its end is clipped to
+        // that row's own content so the remapped range never reads past
+        // what the row actually painted.
+        for (line_idx, range, url) in &base.links {
+            if *line_idx != i {
+                continue;
+            }
+            let Some((out_idx, orig_range, prefix_len)) = rows_for_line
+                .iter()
+                .find(|(_, orig_range, _)| orig_range.contains(&range.start))
+            else {
+                continue;
+            };
+            let local_start = range.start - orig_range.start + prefix_len;
+            let clipped_end = range.end.min(orig_range.end);
+            let local_end = clipped_end - orig_range.start + prefix_len;
+            out.links
+                .push((*out_idx, local_start..local_end, url.clone()));
         }
     }
 
@@ -434,7 +484,8 @@ pub fn wrap_rendered_markdown(
         .map(|t| orig_to_out_start[t.start]..orig_to_out_start[t.end - 1] + 1)
         .collect();
 
-    // links side-channel: not remapped — see doc comment above.
+    // `links` is populated row-by-row above as each original line's output
+    // rows are produced.
 
     out
 }
@@ -2317,6 +2368,64 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_link_on_the_first_row_stays_on_the_first_row() {
+        let theme = Theme::default();
+        let input = "See [docs](https://example.com/docs) for the short version.";
+        let base = render_markdown_to_styled(input, &theme);
+        assert_eq!(base.links.len(), 1);
+        let wrapped = wrap_rendered_markdown(&base, &theme, 20);
+        assert!(wrapped.lines.len() > 1, "fixture should actually wrap");
+        assert_eq!(wrapped.links.len(), 1);
+        let (row, range, url) = &wrapped.links[0];
+        assert_eq!(*row, 0);
+        assert_eq!(url, "https://example.com/docs");
+        assert_eq!(&wrapped.line_text[*row][range.clone()], "docs");
+    }
+
+    #[test]
+    fn wrapped_link_past_the_first_row_is_remapped_to_its_own_row() {
+        let theme = Theme::default();
+        let input =
+            "A long sentence pushes the link past the first wrapped row [docs](https://example.com/docs) here.";
+        let base = render_markdown_to_styled(input, &theme);
+        assert_eq!(base.links.len(), 1);
+        let wrapped = wrap_rendered_markdown(&base, &theme, 20);
+        assert!(
+            wrapped.lines.len() > 2,
+            "fixture should wrap into several rows; got {:?}",
+            wrapped.line_text
+        );
+        assert_eq!(wrapped.links.len(), 1);
+        let (row, range, url) = &wrapped.links[0];
+        assert!(
+            *row > 0,
+            "the link should land on a continuation row, not row 0"
+        );
+        assert_eq!(url, "https://example.com/docs");
+        assert_eq!(&wrapped.line_text[*row][range.clone()], "docs");
+    }
+
+    #[test]
+    fn wrapped_link_inside_a_wrapped_blockquote_continuation_row_is_remapped_past_its_prefix() {
+        let theme = Theme::default();
+        let input =
+            "> A long blockquote line pushes the link past its own wrap boundary to [docs](https://example.com/docs) here.";
+        let base = render_markdown_to_styled(input, &theme);
+        assert_eq!(base.links.len(), 1);
+        let wrapped = wrap_rendered_markdown(&base, &theme, 20);
+        assert!(wrapped.lines.len() > 1, "fixture should actually wrap");
+        assert_eq!(wrapped.links.len(), 1);
+        let (row, range, url) = &wrapped.links[0];
+        assert_eq!(url, "https://example.com/docs");
+        let row_text = &wrapped.line_text[*row];
+        assert!(
+            row_text.starts_with('\u{2502}'),
+            "the link's row should still carry the blockquote bar prefix: {row_text:?}"
+        );
+        assert_eq!(&row_text[range.clone()], "docs");
+    }
+
+    #[test]
     fn wrapped_all_vectors_length_aligned_for_various_inputs() {
         let inputs: &[&str] = &[
             "",
@@ -2812,6 +2921,38 @@ mod proptests {
             for (line_idx, range, _url) in &r.links {
                 prop_assert!(*line_idx < r.line_text.len());
                 let line = &r.line_text[*line_idx];
+                prop_assert!(range.start <= range.end);
+                prop_assert!(range.end <= line.len());
+                prop_assert!(line.is_char_boundary(range.start));
+                prop_assert!(line.is_char_boundary(range.end));
+            }
+        }
+
+        /// Same never-panics contract as [`render_markdown_never_panics`],
+        /// through [`wrap_rendered_markdown`] at a narrow, fuzzed width —
+        /// the path a resizing TUI/GTK `Markdown` widget drives on every
+        /// layout.
+        #[test]
+        fn wrap_rendered_markdown_never_panics(s in ".{0,4000}", width in 0usize..40) {
+            let theme = Theme::default();
+            let base = render_markdown_to_styled(&s, &theme);
+            let _ = wrap_rendered_markdown(&base, &theme, width);
+        }
+
+        /// Same validity contract as
+        /// [`render_markdown_link_ranges_are_valid_into_line_text`], for
+        /// the `links` [`wrap_rendered_markdown`] remaps onto its own
+        /// (post-wrap) row indices and byte ranges — a widget slicing
+        /// `line_text[line_idx][range]` to paint a link's text must never
+        /// panic, however the wrap happened to split that line.
+        #[test]
+        fn wrap_rendered_markdown_link_ranges_are_valid_into_line_text(s in ".{0,4000}", width in 1usize..40) {
+            let theme = Theme::default();
+            let base = render_markdown_to_styled(&s, &theme);
+            let wrapped = wrap_rendered_markdown(&base, &theme, width);
+            for (line_idx, range, _url) in &wrapped.links {
+                prop_assert!(*line_idx < wrapped.line_text.len());
+                let line = &wrapped.line_text[*line_idx];
                 prop_assert!(range.start <= range.end);
                 prop_assert!(range.end <= line.len());
                 prop_assert!(line.is_char_boundary(range.start));

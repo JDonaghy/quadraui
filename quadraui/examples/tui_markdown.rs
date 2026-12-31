@@ -1,12 +1,13 @@
-//! Markdown adapter `AppLogic` + `quadraui::tui::run` example.
+//! `Markdown` widget `AppLogic` + `quadraui::tui::run` example.
 //!
-//! Renders a fixed markdown document through `render_markdown_to_styled`
-//! into a `RichTextPopup`. Demonstrates heading scales, bold/italic/code
-//! inline styling, and the flanking guard (`snake_case` identifiers and
-//! `a * b * c` stay upright).
+//! Renders a fixed markdown document through the [`quadraui::Markdown`]
+//! widget: a heading, a nested bullet list, a pipe table, a long
+//! word-wrapped paragraph, a link, and a distinctive last line to verify
+//! scrolling reaches the bottom of the document. See
+//! `examples/common/markdown_demo.rs` for the full `AppLogic`.
 //!
-//! - ↑/↓ scroll the popup
-//! - f toggles between the chrome (UI) font and the editor font
+//! - mouse wheel scrolls the document
+//! - click the link to see it reported
 //! - q / Esc quits
 //!
 //! ```sh

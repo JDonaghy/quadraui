@@ -8131,95 +8131,82 @@ fn controls_n_switches_the_icon_to_its_nerd_font_glyph() {
     );
 }
 
-// ─── MarkdownDemo: headings + fenced code render correctly ────────────────
+// ─── MarkdownDemo: heading, nested list, table, link, wrap, scroll ────────
 //
-// `MarkdownDemo::render` pushes a fixed markdown document through
-// `render_markdown_to_styled` into a `RichTextPopup`. The adapter strips
-// heading `#` markers down to plain text, renders the fenced code block's
-// opening fence as a dim `lang` header (the ` ``` ` markers themselves are
-// never shown), and prefixes code content lines with the `┃` rail glyph
-// (see `compose::markdown`'s doc table). This test pins that contract at
-// the whole-example level: a regression in the adapter or a dropped
-// `render_markdown_to_styled` call in `MarkdownDemo::render` would surface
-// here even though the primitive-level adapter tests still pass.
+// `MarkdownDemo::render` paints a `Markdown` widget over the full
+// viewport. This test pins that contract at the whole-example level: a
+// regression in the widget or a dropped widget registration in
+// `MarkdownDemo::frame_tree` would surface here even though the
+// primitive-level widget-contract tests still pass.
 
 #[test]
-fn markdown_demo_renders_headings_and_fenced_code_block() {
+fn markdown_demo_renders_heading_list_table_and_link() {
     let driver = TuiDriver::new(MarkdownDemo::new(), 100, 30);
     let screen = driver.screen();
 
-    // Headings: '#' markers stripped, text kept.
     assert!(
-        screen.contains("Markdown adapter demo"),
-        "H1 text should render:\n{screen}"
+        screen.contains("Markdown widget demo"),
+        "the heading's text should render:\n{screen}"
     );
     assert!(
-        screen.contains("Headings scale up"),
-        "H2 text should render:\n{screen}"
+        screen.contains('\u{2022}') && screen.contains('\u{25E6}') && screen.contains('\u{25AA}'),
+        "all three nested-list marker glyphs should render:\n{screen}"
     );
     assert!(
-        screen.contains("And down again"),
-        "H3 text should render:\n{screen}"
-    );
-
-    // Fenced code block: language header + code-rail-prefixed content,
-    // fence markers themselves never shown.
-    assert!(
-        screen.contains("rust"),
-        "opening fence's language tag should render as a header:\n{screen}"
+        screen.contains("alpha") && screen.contains("beta"),
+        "the table's body cells should render:\n{screen}"
     );
     assert!(
-        screen.contains('┃'),
-        "code content lines should carry the code-rail glyph:\n{screen}"
+        screen.contains('\u{2502}') && screen.contains('\u{251c}'),
+        "the table should paint box-drawing borders, not raw |---| syntax:\n{screen}"
     );
     assert!(
-        screen.contains("fn main"),
-        "code block content should render verbatim:\n{screen}"
+        !screen.lines().any(|l| l.contains("---")),
+        "the raw markdown table separator must never paint:\n{screen}"
     );
     assert!(
-        !screen.contains("```"),
-        "fence delimiters themselves must never appear in the rendered output:\n{screen}"
+        screen.contains("the quadraui repo"),
+        "the link's text should render:\n{screen}"
     );
 }
 
-// `f` toggles `MarkdownDemo::font_role` between the chrome
-// font (plain `draw_rich_text_popup`) and the editor font
-// (`draw_rich_text_popup_with_font_role`). TUI has one font per cell and
-// ignores the role (see `Backend::draw_rich_text_popup_with_font_role`'s
-// default body), so this only proves the key is wired and the popup still
-// renders its content after toggling — it is not a visual font assertion,
-// which belongs to the per-backend pixel tests in `gtk`/`macos`/`win`.
 #[test]
-fn markdown_demo_f_toggles_font_role_without_losing_content() {
+fn markdown_demo_click_on_the_link_reports_its_url() {
     let mut driver = TuiDriver::new(MarkdownDemo::new(), 100, 30);
-
-    let reaction = driver.dispatch(UiEvent::KeyPressed {
-        key: Key::Char('f'),
-        modifiers: Modifiers::default(),
-        repeat: false,
-    });
-    assert_eq!(
-        reaction,
-        Reaction::Redraw,
-        "toggling the font role should request a redraw"
-    );
-
-    let after = driver.screen();
+    let (x, y) = driver
+        .find("the quadraui repo")
+        .expect("the link's text is painted somewhere on screen");
+    driver.click(x, y);
     assert!(
-        after.contains("Markdown adapter demo"),
-        "content should still render after toggling to the editor font role:\n{after}"
+        driver
+            .app()
+            .clicked_links
+            .iter()
+            .any(|url| url == "https://example.com/quadraui"),
+        "a click on the link should report its URL: {:?}",
+        driver.app().clicked_links
     );
+}
 
-    // Toggle back — must still render (round-trips cleanly).
-    driver.dispatch(UiEvent::KeyPressed {
-        key: Key::Char('f'),
-        modifiers: Modifiers::default(),
-        repeat: false,
-    });
-    let back = driver.screen();
+#[test]
+fn markdown_demo_wheel_scrolls_to_the_documents_last_line() {
+    let mut driver = TuiDriver::new(MarkdownDemo::new(), 40, 8);
     assert!(
-        back.contains("Markdown adapter demo"),
-        "content should still render after toggling back to the chrome font role:\n{back}"
+        !driver.screen_contains("END-OF-DOCUMENT"),
+        "the last line should not be visible before scrolling:\n{}",
+        driver.screen()
+    );
+    for _ in 0..200 {
+        driver.dispatch(UiEvent::Scroll {
+            widget: None,
+            position: Point::new(2.0, 2.0),
+            delta: quadraui::ScrollDelta { x: 0.0, y: -1.0 },
+        });
+    }
+    assert!(
+        driver.screen_contains("END-OF-DOCUMENT"),
+        "scrolling all the way down should reach the document's last line:\n{}",
+        driver.screen()
     );
 }
 

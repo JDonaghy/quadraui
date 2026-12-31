@@ -13,13 +13,29 @@
 //! reports `UiEvent::RichTextLinkClicked(id, url)`, the event a
 //! `RichTextPopup` link already uses. Hit resolution is line-grained —
 //! the first link on a line wins — matching the display's own line hits.
+//!
+//! **On a cell grid (TUI), the document is pre-wrapped to the widget's
+//! own width** through [`crate::compose::markdown::wrap_rendered_markdown`]
+//! before it ever reaches [`TextDisplay`]: each row [`Self::display_at`]
+//! hands the display already fits the available columns, so
+//! `TextDisplay`'s own generic wrap (which would otherwise prefix a
+//! continuation row with its downward-arrow marker — the right call for a
+//! log tail, wrong for prose) never triggers. Headings stay a single bold
+//! row; lists and blockquotes keep their marker/bar on every wrapped
+//! continuation row because the renderer itself re-applies it. The wrap
+//! width is re-derived from `rect` on every [`Primitive::layout`] call, so
+//! a resize re-wraps for free. On a pixel grid (GTK) the document is
+//! passed through unwrapped — that backend's own word-wrap and scaled
+//! headings are a separate widget change.
 
 use serde::{Deserialize, Serialize};
 
-use crate::compose::markdown::{render_markdown_to_styled, RenderedMarkdown};
+use crate::compose::markdown::{
+    render_markdown_to_styled, wrap_rendered_markdown, RenderedMarkdown,
+};
 use crate::event::Rect;
 use crate::interactive::{Interactive, SubTarget};
-use crate::primitive::Primitive;
+use crate::primitive::{cell_grid_rect, Primitive, Units};
 use crate::primitives::text_display::{
     TextDisplay, TextDisplayEvent, TextDisplayLine, TextDisplayPrimitiveLayout, TextDisplayState,
 };
@@ -62,8 +78,35 @@ impl Markdown {
 
     /// `source` rendered with `theme`'s colours, as the [`TextDisplay`]
     /// this widget composes plus the link table the render found.
+    ///
+    /// Unwrapped — the pixel-backend (GTK) story. Equivalent to
+    /// `self.display_at(theme, None)`.
     pub fn display(&self, theme: &Theme) -> (TextDisplay, RenderedMarkdown) {
-        let rendered = render_markdown_to_styled(&self.source, theme);
+        self.display_at(theme, None)
+    }
+
+    /// `source` rendered with `theme`'s colours and, when `wrap_width` is
+    /// `Some`, word-wrapped to that many display cells through
+    /// [`wrap_rendered_markdown`] before becoming the [`TextDisplay`] this
+    /// widget composes. `wrap_width` of `None` (or `Some(0)`) leaves the
+    /// render unwrapped.
+    ///
+    /// Every caller that builds a [`TextDisplay`] from this widget's
+    /// source — [`Primitive::layout`], [`Primitive::paint_cells`] and
+    /// [`Interactive::handle`] — goes through this one function with the
+    /// same `wrap_width`, so the row count (and therefore every row
+    /// index, link hit and scroll bound) agrees across layout, paint and
+    /// routing.
+    pub fn display_at(
+        &self,
+        theme: &Theme,
+        wrap_width: Option<usize>,
+    ) -> (TextDisplay, RenderedMarkdown) {
+        let parsed = render_markdown_to_styled(&self.source, theme);
+        let rendered = match wrap_width {
+            Some(width) if width > 0 => wrap_rendered_markdown(&parsed, theme, width),
+            _ => parsed,
+        };
         let lines = rendered
             .lines
             .iter()
@@ -86,6 +129,20 @@ impl Markdown {
             show_scrollbar: false,
         };
         (display, rendered)
+    }
+}
+
+/// The word-wrap column budget for a cell-grid (TUI) layout of this
+/// widget at `rect`, or `None` on a pixel grid (GTK), where wrapping is a
+/// separate widget change. Matches the column budget
+/// [`crate::primitives::text_display::cell_layout`] resolves for the same
+/// `rect` (title-less, scrollbar-less `TextDisplay`, so its body is the
+/// whole of [`cell_grid_rect`]), so a row [`Markdown::display_at`] already
+/// wrapped to this width never triggers `TextDisplay`'s own generic wrap.
+fn tui_wrap_width(ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Option<usize> {
+    match ctx.units() {
+        Units::Cells => Some(cell_grid_rect(rect).width.max(0.0) as usize),
+        Units::Pixels => None,
     }
 }
 
@@ -155,7 +212,16 @@ impl Primitive for Markdown {
         ctx: &crate::primitive::LayoutCtx,
         avail: crate::primitive::Size,
     ) -> crate::NaturalSize {
-        let display = crate::WithFontRole::new(self.display(&Theme::default()).0, self.font_role());
+        let wrap_width = match ctx.units() {
+            Units::Cells if avail.width.is_finite() && avail.width > 0.0 => {
+                Some(avail.width.round() as usize)
+            }
+            _ => None,
+        };
+        let display = crate::WithFontRole::new(
+            self.display_at(&Theme::default(), wrap_width).0,
+            self.font_role(),
+        );
         Primitive::measure(&display, ctx, avail)
     }
 
@@ -168,7 +234,8 @@ impl Primitive for Markdown {
     /// rather than the plain display's chrome default, so its rows sit on
     /// the pitch of the font they paint in.
     fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> MarkdownLayout {
-        let (display, rendered) = self.display(&Theme::default());
+        let wrap_width = tui_wrap_width(ctx, rect);
+        let (display, rendered) = self.display_at(&Theme::default(), wrap_width);
         let display = crate::WithFontRole::new(display, self.font_role());
         let display_layout = Primitive::layout(&display, ctx, rect);
         let body = display_layout.body;
@@ -215,7 +282,12 @@ impl Primitive for Markdown {
         cells: &mut dyn crate::CellSurface,
         env: &crate::PaintEnv,
     ) {
-        let (display, _) = self.display(env.theme());
+        // `layout.display.area` is the exact rect `Primitive::layout` laid
+        // this out at, so re-deriving the wrap width from it (rather than
+        // from a rect threaded separately into `paint_cells`) always
+        // matches what `layout` wrapped to.
+        let wrap_width = Some(layout.display.area.width.max(0.0) as usize);
+        let (display, _) = self.display_at(env.theme(), wrap_width);
         Primitive::paint_cells(&display, &layout.display, cells, env);
     }
 }
@@ -274,7 +346,16 @@ impl Interactive for Markdown {
                 return Handled::Event(MarkdownAction::LinkClicked(link.url.clone()));
             }
         }
-        let (display, _) = self.display(&Theme::default());
+        // `layout.display.area` is the rect `Primitive::layout` resolved
+        // this widget's wrap width from; re-deriving it here from the
+        // same area (rather than from `cx.units()` alone) keeps the
+        // `TextDisplay` routing scroll/key events the same row count the
+        // one that was actually painted.
+        let wrap_width = match cx.units() {
+            Units::Cells => Some(layout.display.area.width.max(0.0) as usize),
+            Units::Pixels => None,
+        };
+        let (display, _) = self.display_at(&Theme::default(), wrap_width);
         match display.handle(state, event, &layout.display, cx) {
             Handled::Event(event) => Handled::Event(MarkdownAction::Display(event)),
             Handled::Consumed => Handled::Consumed,
