@@ -543,7 +543,8 @@ impl quadraui_edit::FoldHooks for FoldSnapshot {
 /// headed above it that reaches down to `line`. Walking up, a header can
 /// only be a line indented less than every non-blank line between it and
 /// `line` (anything else would have ended the block first), so only
-/// those lines are asked, and the walk stops after a column-0 one.
+/// those lines are asked, and the walk stops once a column-0 line has
+/// been passed (or `line` itself sits at column 0).
 pub(crate) fn detect_enclosing_fold_range(doc: &Document, line: usize) -> Option<(usize, usize)> {
     if let Some(range) = doc.fold_range_at(line) {
         return Some(range);
@@ -555,6 +556,12 @@ pub(crate) fn detect_enclosing_fold_range(doc: &Document, line: usize) -> Option
         line_indent(doc, line)
     };
     for header in (0..line).rev() {
+        // Nothing is indented less than column 0, so no header remains
+        // above: stopping here keeps a keystroke on an unindented line
+        // from walking every line above it.
+        if min_indent == 0 {
+            return None;
+        }
         if blank(header) {
             continue;
         }
