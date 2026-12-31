@@ -847,6 +847,7 @@ impl TreeTableController {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: self.cell_padding_x,
+                editing: None,
             },
             tree,
         }

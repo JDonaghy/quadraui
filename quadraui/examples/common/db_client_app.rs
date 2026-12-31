@@ -3316,6 +3316,7 @@ impl DbClientApp {
             glyphs: None,
             row_height: Some(22.0),
             cell_padding_x: Some(1.0),
+            editing: None,
         }
     }
 
@@ -7848,6 +7849,7 @@ impl DbClientApp {
             } else {
                 1.0
             }),
+            editing: None,
         }
     }
 

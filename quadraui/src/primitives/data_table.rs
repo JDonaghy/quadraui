@@ -89,6 +89,7 @@
     all(feature = "macos", target_os = "macos")
 ))]
 use crate::event::Rect;
+use crate::primitives::cell_grid::CellEditState;
 use crate::primitives::layout_metrics;
 use crate::types::{Decoration, Icon, Modifiers, SelectionMode, StyledText, WidgetId};
 use serde::{Deserialize, Serialize};
@@ -293,6 +294,7 @@ impl DataTableGlyphs {
 ///     glyphs: None,
 ///     row_height: None,
 ///     cell_padding_x: None,
+///     editing: None,
 /// };
 ///
 /// let layout = table.layout(80.0, 10.0, 1.0, 1.0, 1.0, |_| ColumnMeasure::new(20.0));
@@ -439,11 +441,36 @@ pub struct DataTable {
     /// edge, the behavior before this field existed.
     #[serde(default)]
     pub cell_padding_x: Option<f32>,
+    /// Active inline edit of the keyboard column cursor's cell, if any —
+    /// F2 requests it ([`DataTableEvent::CellEditRequested`]), typing
+    /// edits it through [`DataTableEvent::CellEditChanged`], Enter/Tab
+    /// commit ([`DataTableEvent::CellEditCommitted`]), Escape cancels
+    /// ([`DataTableEvent::CellEditCancelled`]). Mirrors
+    /// [`crate::primitives::cell_grid::CellGrid::editing`]:
+    /// [`crate::interactive::Interactive::handle`] owns this state, a host
+    /// never sets it directly except to answer a `CellEditRequested` with a
+    /// fresh [`CellEditState`] seeded with that cell's current text, the
+    /// same request/seed dance `CellGrid`'s own `editing` follows. The
+    /// edited cell is `(selected_idx, col)`, `col` the keyboard's column
+    /// cursor at the time the edit started — see
+    /// [`DataTableEvent::ColumnFocused`]. Boxed so the common `None` case
+    /// keeps [`Self`] no bigger than before this field existed — unboxed,
+    /// `CellEditState`'s `String` and two `Option<usize>`s would make
+    /// `DataTable` the largest variant of
+    /// [`crate::primitives::multi_section_view::SectionBody`] by enough
+    /// to trip `clippy::large_enum_variant`.
+    #[serde(default)]
+    pub editing: Option<Box<CellEditState>>,
 }
 
 /// Events a `DataTable` emits back to the app.
+///
+/// `#[non_exhaustive]` so a future variant can land without breaking an
+/// external exhaustive `match` — see `CLAUDE.md`'s *Downstream consumers*
+/// section (same convention as [`CellGridEvent`][crate::CellGridEvent]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub enum DataTableEvent {
     /// User clicked a column header — app should toggle sort.
     HeaderClicked { col: usize },
@@ -527,6 +554,42 @@ pub enum DataTableEvent {
     /// rename session's letters) always sees it. Mirrors
     /// [`crate::TreeEvent::KeyPressed`].
     KeyPressed { key: String, modifiers: Modifiers },
+    /// F2 at the keyboard cursor `(row, col)` with no edit already active.
+    /// The host responds by setting [`DataTable::editing`] to a fresh
+    /// [`CellEditState`] seeded with that cell's current text — the same
+    /// request/seed dance [`crate::CellGridEvent::CellEditRequested`]
+    /// follows for F2 (unlike a mouse gesture that already knows the
+    /// clicked position, nothing here tells the host where in the text a
+    /// caret should land, so the host picks that too).
+    CellEditRequested { row: usize, col: usize },
+    /// An inline edit began at `(row, col)`, self-seeded with that cell's
+    /// own current text — a mouse gesture that already knows which cell
+    /// and needs no [`Self::CellEditRequested`] round trip, the way
+    /// [`crate::CellGrid`]'s own click-to-edit works. `edit` is what the
+    /// host sets [`DataTable::editing`] to.
+    CellEditStarted {
+        row: usize,
+        col: usize,
+        edit: CellEditState,
+    },
+    /// The in-progress edit's text buffer changed (insert/delete/select) —
+    /// `edit` is what the host sets [`DataTable::editing`] to.
+    CellEditChanged {
+        row: usize,
+        col: usize,
+        edit: CellEditState,
+    },
+    /// The user confirmed the in-progress edit — Enter or Tab. The host
+    /// hands `text` to its data for `(row, col)` and clears
+    /// [`DataTable::editing`].
+    CellEditCommitted {
+        row: usize,
+        col: usize,
+        text: String,
+    },
+    /// The user cancelled the in-progress edit (Escape) — the cell's value
+    /// is unchanged; the host clears [`DataTable::editing`].
+    CellEditCancelled { row: usize, col: usize },
 }
 
 impl DataTableEvent {
@@ -2323,6 +2386,7 @@ pub(crate) mod native_surface_paint {
                 glyphs: None,
                 row_height: None,
                 cell_padding_x: None,
+                editing: None,
             }
         }
 
@@ -3532,16 +3596,38 @@ impl crate::primitive::Primitive for DataTable {
         let live = self.live(env.widget_state_as::<DataTableState>());
         let (painted, state) = Self::paint_target(&live, layout, env);
         let area = crate::tui::backend::q_rect_to_ratatui(layout.area);
-        paint_cells::draw_data_table_inner(
-            cells,
-            area,
-            painted,
-            env.theme(),
-            env.style(),
-            &state,
-            None,
-            layout.nerd_fonts_enabled,
-        );
+        // `painted.editing` is `self.editing` unchanged (`paint_target`'s
+        // windowed band rebases `selected_idx` but spreads every other
+        // field via `..self.clone()`), and `painted.selected_idx` is
+        // already live- and band-resolved, so the edit target's row needs
+        // no further lookup through `DataTableState` the way `col` does.
+        let editing = self.editing.as_deref().and_then(|edit| {
+            let row = painted.selected_idx?;
+            let col = env.widget_state_as::<DataTableState>()?.cursor_col?;
+            Some((row, col, edit))
+        });
+        match editing {
+            Some(editing) => paint_cells::draw_data_table_inner_editing(
+                cells,
+                area,
+                painted,
+                env.theme(),
+                env.style(),
+                &state,
+                layout.nerd_fonts_enabled,
+                editing,
+            ),
+            None => paint_cells::draw_data_table_inner(
+                cells,
+                area,
+                painted,
+                env.theme(),
+                env.style(),
+                &state,
+                None,
+                layout.nerd_fonts_enabled,
+            ),
+        };
         if let (Some(sb), Some(sb_layout)) = (&layout.vscrollbar, &layout.vscrollbar_layout) {
             crate::primitive::Primitive::paint_cells(sb, sb_layout, cells, env);
         }
@@ -3781,6 +3867,10 @@ impl DataTable {
         use crate::interactive::WidgetAction;
         use crate::Handled;
 
+        if let Some(edit) = self.editing.clone() {
+            return self.handle_key_editing(state, &edit, event, cx);
+        }
+
         let mods = event.modifiers;
         let no_accel = !(mods.ctrl || mods.alt || mods.cmd);
         if let Some(nav) = NavKey::from_key(event) {
@@ -3831,6 +3921,11 @@ impl DataTable {
                 }
                 _ => Handled::Ignored,
             },
+            // Enter already means "activate this row" (above), the mouse's
+            // double-click equivalent, so F2 is the dedicated "edit this
+            // cell" key here — the same key `CellGrid::request_edit` binds
+            // it to.
+            Key::Named(NamedKey::F(2)) => self.request_edit(state),
             // Typeahead matches the loaded rows only, which a windowed
             // table's absolute cursor does not index. Reported via
             // `KeyPressed` too, alongside whatever the jump itself
@@ -3875,6 +3970,111 @@ impl DataTable {
                 Handled::Ignored
             }
         }
+    }
+
+    /// F2 with no active edit: only reports the request, the same
+    /// request/seed split F2 follows on [`crate::CellGrid`] — see
+    /// [`DataTableEvent::CellEditRequested`]'s own doc. Ignored with no
+    /// row selected or no column cursor yet (Left/Right, or a row press,
+    /// must have run first).
+    fn request_edit(&self, state: &DataTableState) -> crate::Handled<DataTableEvent> {
+        let (Some(row), Some(col)) = (self.current_idx(state), state.cursor_col) else {
+            return crate::Handled::Ignored;
+        };
+        if row >= self.row_count() || col >= self.columns.len() {
+            return crate::Handled::Ignored;
+        }
+        crate::Handled::Event(DataTableEvent::CellEditRequested { row, col })
+    }
+
+    /// Dispatch one key while [`Self::editing`] is active, targeting the
+    /// cell at `(`[`Self::current_idx`]`, `[`DataTableState::cursor_col`]`)`
+    /// — Escape cancels, Enter/Tab commit, everything else edits
+    /// `edit`'s buffer through [`Self::edit_changed`]. Ignored (rather than
+    /// a panic) when either half of that pair is missing — a host that
+    /// sets [`Self::editing`] without first answering a
+    /// [`DataTableEvent::CellEditRequested`] gets no crash, just no-ops.
+    fn handle_key_editing(
+        &self,
+        state: &mut DataTableState,
+        edit: &CellEditState,
+        event: &crate::interactive::KeyEvent,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<DataTableEvent> {
+        use crate::event::{Key, NamedKey};
+        use crate::Handled;
+
+        let (Some(row), Some(col)) = (self.current_idx(state), state.cursor_col) else {
+            return Handled::Ignored;
+        };
+        match &event.key {
+            Key::Named(NamedKey::Escape) => {
+                Handled::Event(DataTableEvent::CellEditCancelled { row, col })
+            }
+            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Tab) => {
+                Handled::Event(DataTableEvent::CellEditCommitted {
+                    row,
+                    col,
+                    text: edit.text.clone(),
+                })
+            }
+            _ => self.edit_changed(edit, event, row, col, cx),
+        }
+    }
+
+    /// Route one editing key — a key [`Self::handle_key_editing`] did not
+    /// claim itself — to `edit`'s buffer through the shared flat-value
+    /// editing handler ([`crate::behaviour::text_edit::handle_flat_edit_event`],
+    /// the one [`crate::CellGrid`], [`crate::TextField`] and `Form`'s text
+    /// row use), reporting a changed buffer, caret or selection as
+    /// [`DataTableEvent::CellEditChanged`]. No pointer support: a mouse
+    /// gesture never reaches this edit session (double-click-to-edit is a
+    /// different issue), so `offset_at` always answers `None`.
+    fn edit_changed(
+        &self,
+        edit: &CellEditState,
+        event: &crate::interactive::KeyEvent,
+        row: usize,
+        col: usize,
+        cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<DataTableEvent> {
+        use crate::behaviour::text_edit::{handle_flat_edit_event, FlatEditOutcome, FlatEditState};
+        use crate::interactive::RoutedEvent;
+        use crate::Handled;
+
+        let cursor = edit.cursor.min(edit.text.len());
+        let mut flat = FlatEditState {
+            cursor: Some(cursor),
+            anchor: edit.selection_anchor,
+            ..Default::default()
+        };
+        let before = flat.clone();
+        let routed = RoutedEvent::Key(event.clone());
+        let outcome = handle_flat_edit_event(
+            &edit.text,
+            Some(edit.cursor),
+            edit.selection_anchor,
+            &mut flat,
+            &routed,
+            &|_point| None,
+            cx,
+        );
+        let text = match outcome {
+            FlatEditOutcome::Changed(text) => text,
+            FlatEditOutcome::Consumed if flat != before => edit.text.clone(),
+            FlatEditOutcome::Consumed => return Handled::Consumed,
+            FlatEditOutcome::Ignored => return Handled::Ignored,
+        };
+        Handled::Event(DataTableEvent::CellEditChanged {
+            row,
+            col,
+            edit: CellEditState {
+                text,
+                cursor: flat.cursor.unwrap_or(0),
+                selection_anchor: flat.anchor,
+                placeholder: edit.placeholder.clone(),
+            },
+        })
     }
 
     /// Move the keyboard's column cursor to `col` and report it via
@@ -4089,6 +4289,26 @@ impl crate::interactive::Interactive for DataTable {
         use crate::event::MouseButton;
         use crate::interactive::{PointerKind, RoutedEvent};
         use crate::Handled;
+
+        // An in-progress edit is anchored to `self.current_idx`/
+        // `state.cursor_col` (see `Self::handle_key_editing`'s own doc) —
+        // a pointer gesture that moved either one out from under it
+        // without first committing or cancelling would leave the painted
+        // editor and the edit buffer describing different cells. Unlike
+        // `CellGrid`, this edit session has no pointer-based caret
+        // placement of its own (`Self::edit_changed`'s doc), so every
+        // pointer/wheel/assistive-action gesture is simply inert while
+        // editing; only the key that reaches `Self::handle_key_editing`
+        // through `Self::handle_key` below can move, commit or cancel it.
+        if self.editing.is_some() {
+            return match event {
+                RoutedEvent::Key(key_event) => self.handle_key(state, key_event, layout, cx),
+                RoutedEvent::Pointer { .. }
+                | RoutedEvent::Wheel { .. }
+                | RoutedEvent::Action(_) => Handled::Consumed,
+                _ => Handled::Ignored,
+            };
+        }
 
         let total = layout.total_rows;
         let hit = |local: &crate::event::Point| {
@@ -4420,6 +4640,7 @@ mod tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 
@@ -6004,6 +6225,7 @@ mod primitive_parity_tests {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         }
     }
 

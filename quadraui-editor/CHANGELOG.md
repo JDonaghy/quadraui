@@ -42,6 +42,16 @@ one you depend on at once (#4048).
 
 ### Added
 
+- `Document::fold_range_at`: the foldable range headed by a given line,
+  preferring an attached `Syntax`'s parse tree
+  (`quadraui_syntax::Syntax::fold_range_at`) over
+  `view::folds::detect_indent_fold_range`'s indentation heuristic when one
+  is attached and finds something there. `View::toggle_fold` now calls
+  this instead of the indent heuristic directly, so `za` on a syntax-aware
+  document folds a function/class/block, a multi-line comment or string,
+  or (for Markdown) a heading's section or a fenced code block, rather
+  than only ever reasoning about indentation (#4104).
+
 - `ExState::with_current_line`, `with_visual_range`, `with_ctx`,
   `with_builtins`, `with_mappings` and `with_registers` builders (#4048).
 

@@ -664,6 +664,21 @@ impl Document {
         self.syntax.take()
     }
 
+    /// The foldable range headed by `line`: the attached [`Syntax`]'s own
+    /// parse tree ([`Syntax::fold_range_at`]) when one is attached and it
+    /// finds something there, otherwise
+    /// [`crate::view::folds::detect_indent_fold_range`]'s indentation
+    /// heuristic. [`crate::view::View::toggle_fold`] is the one caller —
+    /// it doesn't need to know which source produced the range, only that
+    /// a `Syntax`-derived one takes priority when both could answer.
+    pub(crate) fn fold_range_at(&self, line: usize) -> Option<(usize, usize)> {
+        #[cfg(feature = "syntax")]
+        if let Some(range) = self.syntax.as_ref().and_then(|s| s.fold_range_at(line)) {
+            return Some(range);
+        }
+        crate::view::folds::detect_indent_fold_range(self, line)
+    }
+
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             buffer: self.buffer.clone(),

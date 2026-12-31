@@ -375,6 +375,7 @@ fn draw_data_table_paints_in_chrome_font() {
             glyphs: None,
             row_height: None,
             cell_padding_x: None,
+            editing: None,
         };
         let _ = b.draw_primitive(area, &table);
     });
