@@ -250,7 +250,7 @@ only a push to `main` runs this workflow.
   `docs/CODE_EDITOR_BINDING_PARITY.md` lists these, and a test in each
   binding now also fails when a public `Document` method has no row there
   (#4027).
-- `ToolbarButton::Stack { items, rows }`: a `ToolbarButton::Group` child that stacks small buttons into columns of `rows` (2 or 3), so a stack spans exactly the height of a `ButtonSize::Large` button beside it — the Excel ribbon's Cut/Copy/Format Painter column. Each inner button is its own group child (own `ToolbarHit::Button` id, hover/press/focus/active paint, column-major `group_leaves` index order) on TUI and pixel backends; `Toolbar::measure` grows a row per stacked button, and the group degrade ladder applies (icon-only drops the stack's labels, flat splices its buttons into one row). New `group_leaves`, `group_content_rows` and `stack_row_span` helpers, and `tui_toolbar_stack` / `gtk_toolbar_stack` examples (#4029).
+- `ToolbarButton::Stack { items, rows }`: a `ToolbarButton::Group` child that stacks small buttons into columns of `rows` (2 or 3), so a stack spans exactly the height of a `ButtonSize::Large` button beside it — the Excel ribbon's Cut/Copy/Format Painter column. Each inner button is its own group child (own `ToolbarHit::Button` id, hover/press/focus/active paint, column-major `group_leaves` index order) on TUI and pixel backends; `Toolbar::measure` grows a row per stacked button, and the group degrade ladder applies (icon-only drops the stack's labels, flat splices its buttons into one row). New `group_leaves`, `group_content_rows` and `stack_row_span` helpers, and `tui_toolbar_stack` / `gtk_toolbar_stack` examples (#4029). **Provisional:** frozen at this surface (no new capabilities); it will delegate to a standalone widget once the container work lands (#4114).
 - `ToolbarButton::SplitButton` — a ribbon split button (Excel's Paste,
   Sum, Sort & Filter) whose body runs an action and whose `▾` chevron
   opens a menu, sharing one pill, one hover/pressed look and one focus
@@ -263,6 +263,9 @@ only a push to `main` runs this workflow.
   adds `ToolbarItemKind::SplitButton`, `split_primary_action`,
   `ToolbarLayout::split_chevron_extent`, and the `tui_toolbar_split` /
   `gtk_toolbar_split` demo.
+  **Provisional:** frozen at this surface (no new capabilities); it will
+  delegate to a standalone `SplitButton` once the container work lands
+  (#4114).
 - `ToolbarButton::Combo` — a dropdown combo toolbar item (Excel's Font,
   Size and Number Format boxes) holding a `ComboBox`, with a fixed or
   flex `width`, the current value, a `▾` chevron, optional typing
@@ -274,6 +277,8 @@ only a push to `main` runs this workflow.
   `Toolbar::apply_combo_event` applies them. New `ToolbarHit::Combo` and
   `ToolbarItemKind::Combo`. Demo: `tui_toolbar_combo` / `gtk_toolbar_combo`
   (#4031).
+  **Provisional:** frozen at this surface (no new capabilities); it will
+  delegate to a standalone combo once the container work lands (#4114).
 - `ButtonSpec::indicator` / `Button::indicator`: an optional `Color`
   swatch painted under the icon (#4032) — the Excel-style font-colour/
   fill-colour toolbar button that shows the colour a click would apply.
