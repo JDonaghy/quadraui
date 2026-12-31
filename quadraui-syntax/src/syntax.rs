@@ -2900,9 +2900,18 @@ mod tests {
         assert_eq!(by_ref.line_highlights(), owned.line_highlights());
     }
 
+    /// A `Syntax` whose parses always run to completion. The default
+    /// wall-clock budget can expire on a slow CI runner and leave a parse
+    /// pending, which a test asserting on the finished tree can't allow.
+    fn unbudgeted(language: SyntaxLanguage) -> Syntax {
+        let mut syntax = Syntax::new_for_language(language);
+        syntax.set_parse_budget(None);
+        syntax
+    }
+
     #[test]
     fn fold_range_at_rust_function_body_hides_the_body_keeps_closing_brace() {
-        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
         syntax.reparse("fn main() {\n    let x = 1;\n    let y = 2;\n}\nafter\n");
         assert_eq!(syntax.fold_range_at(0), Some((0, 2)));
         // The closing brace's own line (3) isn't itself a fold header.
@@ -2911,7 +2920,7 @@ mod tests {
 
     #[test]
     fn fold_range_at_rust_struct_fields_and_block_comment() {
-        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
         syntax.reparse(
             "fn main() {\n    let x = 1;\n    /* multi\n    line\n    comment */\n}\n\nstruct Foo {\n    a: u32,\n}\n",
         );
@@ -2944,7 +2953,7 @@ mod tests {
 
     #[test]
     fn fold_range_at_rust_single_line_or_empty_block_is_not_foldable() {
-        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
         syntax.reparse("fn f() {}\n\nfn g() {\n}\n");
         // A single-line block has no body to hide.
         assert_eq!(syntax.fold_range_at(0), None);
@@ -2955,7 +2964,7 @@ mod tests {
 
     #[test]
     fn fold_range_at_python_function_and_class_hide_the_whole_colon_block() {
-        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Python);
+        let mut syntax = unbudgeted(SyntaxLanguage::Python);
         syntax.reparse(
             "def hello():\n    x = 1\n    return x\n\nclass Foo:\n    def bar(self):\n        pass\n",
         );
@@ -2970,14 +2979,14 @@ mod tests {
 
     #[test]
     fn fold_range_at_python_multiline_string() {
-        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Python);
+        let mut syntax = unbudgeted(SyntaxLanguage::Python);
         syntax.reparse("x = '''multi\nline\nstring'''\nafter\n");
         assert_eq!(syntax.fold_range_at(0), Some((0, 2)));
     }
 
     #[test]
     fn fold_range_at_json_object_and_array_keep_the_closing_delimiter_visible() {
-        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Json);
+        let mut syntax = unbudgeted(SyntaxLanguage::Json);
         syntax.reparse("{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {\n    \"c\": 1\n  }\n}\n");
         assert_eq!(syntax.fold_range_at(0), Some((0, 7)));
         assert_eq!(syntax.fold_range_at(1), Some((1, 3)));
@@ -2986,7 +2995,7 @@ mod tests {
 
     #[test]
     fn fold_range_at_markdown_sections_nest_and_swallow_a_trailing_blank_line() {
-        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Markdown);
+        let mut syntax = unbudgeted(SyntaxLanguage::Markdown);
         syntax.reparse("# Title\n\nSome text\n\n## Sub\n\nMore text\n\n# Title2\nend\n");
         assert_eq!(syntax.fold_range_at(0), Some((0, 7)));
         assert_eq!(syntax.fold_range_at(4), Some((4, 7)));
@@ -2995,7 +3004,7 @@ mod tests {
 
     #[test]
     fn fold_range_at_markdown_fenced_code_block_keeps_its_closing_fence_visible() {
-        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Markdown);
+        let mut syntax = unbudgeted(SyntaxLanguage::Markdown);
         syntax.reparse("# T\n\n```rust\nfn f() {}\nlet x = 1;\n```\n\ntext\n");
         assert_eq!(syntax.fold_range_at(2), Some((2, 4)));
     }
@@ -3010,14 +3019,14 @@ mod tests {
     fn fold_range_at_is_none_for_a_language_with_no_fold_kinds() {
         // Lua has no `fold_node_kinds` entries (yet); every line reports
         // no fold rather than, say, panicking on an unhandled kind.
-        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Lua);
+        let mut syntax = unbudgeted(SyntaxLanguage::Lua);
         syntax.reparse("function hello()\n    local x = 42\nend\n");
         assert_eq!(syntax.fold_range_at(0), None);
     }
 
     #[test]
     fn fold_range_at_tracks_an_incremental_edit_without_a_full_reparse() {
-        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
         syntax.reparse("fn main() {\n    let x = 1;\n}\nafter\n");
         assert_eq!(syntax.fold_range_at(0), Some((0, 1)));
 
