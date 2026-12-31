@@ -304,7 +304,7 @@ impl Editor {
     }
 
     /// [`View::toggle_fold`] for `view`, reached here rather than through
-    /// [`Self::view_mut`] because that method's indent-derived fallback
+    /// [`Self::view_mut`] because that method's own fold-range fallback
     /// also needs `view`'s own document: `documents` and `views` are
     /// separate fields on this type, so a caller split across
     /// [`Self::view_mut`] and [`Self::document`] — each of which borrows

@@ -370,6 +370,45 @@ impl SyntaxLanguage {
         }
     }
 
+    /// Tree-sitter node kinds [`Syntax::fold_range_at`] treats as a
+    /// foldable container, each paired with whether the node's own last
+    /// source line is a dedicated closing delimiter that should stay
+    /// visible once the fold closes (`true`, e.g. a brace alone on its own
+    /// line) rather than be swallowed into the hidden body along with
+    /// everything else (`false`, e.g. Python's colon-indented block, which
+    /// has no delimiter line of its own).
+    ///
+    /// A node's own `start_position.row` becomes the fold's header line in
+    /// both cases — true for every kind listed here: a brace-style
+    /// container opens on the same line as its header (`fn f() {`), and a
+    /// colon-style one (`function_definition`, `class_definition`) *is*
+    /// the header statement itself, so its own start already is the header
+    /// row.
+    pub(crate) fn fold_node_kinds(&self) -> &'static [(&'static str, bool)] {
+        #[allow(unreachable_patterns)]
+        match *self {
+            #[cfg(feature = "rust")]
+            Self::Rust => &[
+                ("block", true),
+                ("declaration_list", true),
+                ("field_declaration_list", true),
+                ("enum_variant_list", true),
+                ("block_comment", true),
+            ],
+            #[cfg(feature = "python")]
+            Self::Python => &[
+                ("function_definition", false),
+                ("class_definition", false),
+                ("string", false),
+            ],
+            #[cfg(feature = "json")]
+            Self::Json => &[("object", true), ("array", true)],
+            #[cfg(feature = "markdown")]
+            Self::Markdown => &[("section", false), ("fenced_code_block", true)],
+            _ => &[],
+        }
+    }
+
     /// The built-in highlight query: captures are theme-scope names
     /// (`keyword`, `string`, `function.call`, …), never colours.
     pub fn query_source(&self) -> &'static str {
