@@ -542,6 +542,21 @@ pub fn wrap_spans(
     col_budget: usize,
     policy: WrapPolicy,
 ) -> Vec<Vec<StyledSpan>> {
+    wrap_spans_with(spans, col_budget, policy, &|c| char_cell_width(c) as usize)
+}
+
+/// [`wrap_spans`] generalised from the fixed per-character display-cell
+/// width to any `width_of` — a pixel measurer's per-character advance in
+/// its own font, scaled to a fixed-point `usize` by the caller, so a
+/// pixel-grid wrapper shares this one word/char-break algorithm with the
+/// cell-grid [`wrap_spans`] instead of reimplementing it in floating
+/// point. Otherwise identical to [`wrap_spans`]; see its own doc.
+pub(crate) fn wrap_spans_with(
+    spans: &[StyledSpan],
+    budget: usize,
+    policy: WrapPolicy,
+    width_of: &dyn Fn(char) -> usize,
+) -> Vec<Vec<StyledSpan>> {
     // Flatten to (char, index into `spans` of the span that owns it) so
     // wrapping can work at cell-width granularity while still knowing
     // which style to reapply when it re-groups a row into spans.
@@ -555,17 +570,14 @@ pub fn wrap_spans(
         return vec![vec![]];
     }
 
-    let total_width: usize = chars
-        .iter()
-        .map(|&(c, _)| char_cell_width(c) as usize)
-        .sum();
-    if col_budget == 0 || total_width <= col_budget {
+    let total_width: usize = chars.iter().map(|&(c, _)| width_of(c)).sum();
+    if budget == 0 || total_width <= budget {
         return vec![spans.to_vec()];
     }
 
     let rows: Vec<Vec<(char, usize)>> = match policy {
-        WrapPolicy::Char => wrap_chars_by_width(&chars, col_budget),
-        WrapPolicy::Word => wrap_chars_by_word(&chars, col_budget),
+        WrapPolicy::Char => wrap_chars_by_width(&chars, budget, width_of),
+        WrapPolicy::Word => wrap_chars_by_word(&chars, budget, width_of),
     };
 
     rows.iter()
@@ -573,16 +585,21 @@ pub fn wrap_spans(
         .collect()
 }
 
-/// `WrapPolicy::Char`: break strictly at `budget` display cells, ignoring
-/// word boundaries. Always makes progress — a single character wider
-/// than `budget` (a lone CJK/emoji glyph in a narrow budget) still lands
-/// alone on its own row rather than looping forever.
-fn wrap_chars_by_width(chars: &[(char, usize)], budget: usize) -> Vec<Vec<(char, usize)>> {
+/// `WrapPolicy::Char`: break strictly at `budget` units of `width_of`'s
+/// own measure, ignoring word boundaries. Always makes progress — a
+/// single character wider than `budget` (a lone CJK/emoji glyph in a
+/// narrow budget) still lands alone on its own row rather than looping
+/// forever.
+fn wrap_chars_by_width(
+    chars: &[(char, usize)],
+    budget: usize,
+    width_of: &dyn Fn(char) -> usize,
+) -> Vec<Vec<(char, usize)>> {
     let mut rows = Vec::new();
     let mut row: Vec<(char, usize)> = Vec::new();
     let mut row_w = 0usize;
     for &(c, idx) in chars {
-        let w = char_cell_width(c) as usize;
+        let w = width_of(c);
         if !row.is_empty() && row_w + w > budget {
             rows.push(std::mem::take(&mut row));
             row_w = 0;
@@ -603,7 +620,11 @@ fn wrap_chars_by_width(chars: &[(char, usize)], budget: usize) -> Vec<Vec<(char,
 /// via [`wrap_chars_by_width`], the same as a plain [`WrapPolicy::Char`]
 /// chunk, and any leftover chunk becomes the start of the next row so
 /// later words can still pack onto it.
-fn wrap_chars_by_word(chars: &[(char, usize)], budget: usize) -> Vec<Vec<(char, usize)>> {
+fn wrap_chars_by_word(
+    chars: &[(char, usize)],
+    budget: usize,
+    width_of: &dyn Fn(char) -> usize,
+) -> Vec<Vec<(char, usize)>> {
     // Tokenize into alternating whitespace / non-whitespace runs. Only
     // the literal space character `' '` is treated as a separator,
     // matching `word_wrap`'s standard word-wrap tokenization.
@@ -642,10 +663,7 @@ fn wrap_chars_by_word(chars: &[(char, usize)], budget: usize) -> Vec<Vec<(char, 
                 pending_space = content.first().copied();
             }
             TokenKind::Word => {
-                let word_w: usize = content
-                    .iter()
-                    .map(|&(c, _)| char_cell_width(c) as usize)
-                    .sum();
+                let word_w: usize = content.iter().map(|&(c, _)| width_of(c)).sum();
                 if word_w > budget {
                     // Doesn't fit on any row by itself — flush the
                     // current row (dropping any pending space, since a
@@ -655,22 +673,26 @@ fn wrap_chars_by_word(chars: &[(char, usize)], budget: usize) -> Vec<Vec<(char, 
                         rows.push(std::mem::take(&mut row));
                     }
                     pending_space = None;
-                    let mut chunks = wrap_chars_by_width(&content, budget);
+                    let mut chunks = wrap_chars_by_width(&content, budget, width_of);
                     // Leave the last chunk as the new current row so a
                     // following short word may still pack onto it.
                     row = chunks.pop().unwrap_or_default();
-                    row_w = row.iter().map(|&(c, _)| char_cell_width(c) as usize).sum();
+                    row_w = row.iter().map(|&(c, _)| width_of(c)).sum();
                     rows.extend(chunks);
                 } else {
-                    let extra = if row.is_empty() || pending_space.is_none() {
-                        0
-                    } else {
-                        1
-                    };
+                    // The collapsed separator is always a single literal
+                    // `' '` (see the tokenizer above) — its own measured
+                    // width in `width_of`'s units, not a fixed `1`, so a
+                    // pixel-grid caller's proportional space advance is
+                    // honoured the same way a cell-grid caller's single
+                    // column is.
+                    let space_w = width_of(' ');
+                    let insert_space = !(row.is_empty() || pending_space.is_none());
+                    let extra = if insert_space { space_w } else { 0 };
                     if row_w + extra + word_w <= budget {
-                        if extra == 1 {
-                            row.push(pending_space.expect("extra == 1 implies Some"));
-                            row_w += 1;
+                        if insert_space {
+                            row.push(pending_space.expect("insert_space implies Some"));
+                            row_w += space_w;
                         }
                         row.extend_from_slice(&content);
                         row_w += word_w;
