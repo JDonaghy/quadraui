@@ -148,13 +148,9 @@ pub struct ContextMenuOverlayDescriptor {
     pub items: Vec<ContextMenuItem>,
 }
 
-/// Where a `"context_menu"` overlay opens, decoded from `show_overlay`'s
-/// `anchor` argument by [`decode_overlay`]: a single point (classic
-/// right-click; always [`ContextMenuPlacement::AnchorPoint`]) or a
-/// trigger rect the menu opens flush against ([`ContextMenuPlacement::Below`]),
-/// flipping above when there's no room -- see
-/// [`quadraui::ContextMenu::layout_at`] and
-/// [`crate::engine::InteractionEngine::open_context_menu_at`].
+/// Where a `"context_menu"` overlay opens: a point (right-click), or a
+/// trigger rect it opens against, flipping when there's no room
+/// ([`crate::engine::InteractionEngine::open_context_menu_at`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ContextMenuAnchor {
     Point(Point),
@@ -369,11 +365,9 @@ pub fn validate_content_bearing_overlay(
 /// Converts an object-shaped `show_overlay` anchor into [`decode_overlay`]'s
 /// positional one, reading the shape `kind` expects: `{x, y}` for
 /// `"completions"`/`"rich_text_popup"`, `{x, y, width, height}` for
-/// `"tooltip"` and for `"context_menu"` (a trigger rect; a plain `{x, y}`
-/// point also still works there, unchanged), `{width, height}` for
+/// `"tooltip"`, either for `"context_menu"`, `{width, height}` for
 /// `"float"`/`"popover"`/`"layout_dialog"`. `"message_dialog"`, `"toast"`
-/// and an unknown kind read nothing and yield `[0.0; 4]`;
-/// [`decode_overlay`] reports the unknown kind.
+/// and an unknown kind yield `[0.0; 4]`; [`decode_overlay`] reports it.
 pub fn overlay_anchor_from_value(
     what: &str,
     kind: &str,
@@ -386,19 +380,12 @@ pub fn overlay_anchor_from_value(
     }
     let err = |err: serde_json::Error| format!("{what}: {err}");
     match kind {
-        // A rect anchor (`{x, y, width, height}`) is tried first: a plain
-        // point object has no `width`/`height` keys, so `Rect`'s own
-        // `Deserialize` (which requires both) fails and falls back to the
-        // point reading below, the same object either shape could be.
-        "context_menu" => {
-            if let Ok(rect) = Rect::deserialize(anchor) {
-                Ok([rect.x, rect.y, rect.width, rect.height])
-            } else {
-                let point = Point::deserialize(anchor).map_err(err)?;
-                Ok([point.x, point.y, 0.0, 0.0])
-            }
+        // `{x, y, width, height}` is a trigger rect; `{x, y}` falls through.
+        "context_menu" if Rect::deserialize(anchor).is_ok() => {
+            let rect = Rect::deserialize(anchor).map_err(err)?;
+            Ok([rect.x, rect.y, rect.width, rect.height])
         }
-        "completions" | "rich_text_popup" => {
+        "context_menu" | "completions" | "rich_text_popup" => {
             let point = Point::deserialize(anchor).map_err(err)?;
             Ok([point.x, point.y, 0.0, 0.0])
         }
@@ -459,14 +446,12 @@ pub fn apply_deferred_action(
         DeferredAction::MessageDialog(opts) => {
             engine.open_message_dialog(opts, backend);
         }
-        DeferredAction::ContextMenu(items, anchor) => match anchor {
-            ContextMenuAnchor::Point(position) => {
-                engine.open_context_menu(items, position, backend)
-            }
-            ContextMenuAnchor::Rect(rect, placement) => {
-                engine.open_context_menu_at(items, rect, placement, backend)
-            }
-        },
+        DeferredAction::ContextMenu(items, ContextMenuAnchor::Point(at)) => {
+            engine.open_context_menu(items, at, backend)
+        }
+        DeferredAction::ContextMenu(items, ContextMenuAnchor::Rect(rect, placement)) => {
+            engine.open_context_menu_at(items, rect, placement, backend)
+        }
         DeferredAction::Toast(toast, corner) => {
             engine.show_toast(toast, corner);
         }
