@@ -12,6 +12,7 @@ use quadraui_vim::{HostContext, VimEngine};
 use crate::document::Document;
 use crate::keymap::mapping::parse_key_sequence;
 use crate::keymap::KeymapCommand;
+use crate::view_option::{ViewOption, ViewOptionCommand};
 
 use super::command;
 use super::range::{self, LineRange};
@@ -209,14 +210,23 @@ pub fn earlier_later(doc: &mut Document, args: &str, earlier: bool) -> Result<Ve
 /// assignments/queries/toggles against [`HostContext`], the same struct a
 /// [`crate::keymap::VimKeymap`] drives its engine with.
 ///
-/// `keymap` (alias `km`) is the one option that is not a [`HostContext`]
-/// field: which keymap drives a view belongs to the host, so each `keymap`
-/// token surfaces in order as an [`Effect::HostCommand`] carrying a
-/// [`KeymapCommand`]'s id — see [`keymap_token`].
+/// `keymap` (alias `km`) and the boolean `number`/`nu`/`wrap` are the
+/// options that are not [`HostContext`] fields: which keymap drives a
+/// view, its line-number gutter and its soft wrap all belong to the host,
+/// so each of their tokens surfaces in order as an [`Effect::HostCommand`]
+/// carrying a [`KeymapCommand`]'s or [`ViewOptionCommand`]'s id — see
+/// [`keymap_token`]/[`view_option_token`].
 pub fn set_option(ctx: &mut HostContext, args: &str) -> Vec<Effect> {
     let mut effects = Vec::new();
     for token in args.split_whitespace() {
         if let Some(result) = keymap_token(token) {
+            effects.push(match result {
+                Ok(cmd) => cmd.to_effect(),
+                Err(message) => Effect::Message(message),
+            });
+            continue;
+        }
+        if let Some(result) = view_option_token(token) {
             effects.push(match result {
                 Ok(cmd) => cmd.to_effect(),
                 Err(message) => Effect::Message(message),
@@ -283,6 +293,32 @@ fn keymap_token(token: &str) -> Option<Result<KeymapCommand, String>> {
         SetAction::Toggle => Ok(KeymapCommand::Toggle),
         SetAction::Query | SetAction::Default => Ok(KeymapCommand::Query),
         SetAction::SetBool(_) => Err("E474: Invalid argument: nokeymap".to_string()),
+    })
+}
+
+/// Maps one `:set` token naming `number`/`nu` or `wrap` onto the
+/// [`ViewOptionCommand`] it requests; `None` when the token names some
+/// other option.
+///
+/// Both behave like any other boolean option
+/// ([`SetAction`]'s own four forms, same as [`apply_bool`]): a bare
+/// `number`/`wrap` turns it on, `nonumber`/`nowrap` turns it off,
+/// `number!`/`invnumber`/`wrap!`/`invwrap` toggles it, and
+/// `number?`/`wrap?` queries it. `number=`/`wrap=` (an assignment, which
+/// neither option takes) is `E474`.
+fn view_option_token(token: &str) -> Option<Result<ViewOptionCommand, String>> {
+    let (name, action) = classify_token(token);
+    let option = match name {
+        "number" | "nu" => ViewOption::Number,
+        "wrap" => ViewOption::Wrap,
+        _ => return None,
+    };
+    Some(match action {
+        SetAction::SetBool(value) => Ok(ViewOptionCommand::Set(option, value)),
+        SetAction::Default => Ok(ViewOptionCommand::Set(option, true)),
+        SetAction::Toggle => Ok(ViewOptionCommand::Toggle(option)),
+        SetAction::Query => Ok(ViewOptionCommand::Query(option)),
+        SetAction::Assign(v) => Err(format!("E474: Invalid argument: {name}={v}")),
     })
 }
 
@@ -1372,6 +1408,96 @@ mod tests {
         assert_eq!(effects, vec![host("keymap.set", &["vim"])]);
         assert_eq!(ctx.shiftwidth, 3);
         assert!(ctx.expandtab);
+    }
+
+    /// `:set number`/`:set nu`/`:set wrap` and every other boolean form
+    /// each surface as a [`ViewOptionCommand`] through [`Effect::HostCommand`]
+    /// — they were `E518: Unknown option` before `number`/`wrap` had their
+    /// own `:set` token.
+    #[test]
+    fn set_number_and_wrap_surface_every_boolean_form() {
+        let mut ctx = HostContext::default();
+        assert_eq!(
+            set_option(&mut ctx, "number"),
+            vec![host("view.number", &["true"])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "nu"),
+            vec![host("view.number", &["true"])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "nonumber"),
+            vec![host("view.number", &["false"])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "number!"),
+            vec![host("view.number", &["toggle"])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "invnumber"),
+            vec![host("view.number", &["toggle"])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "number?"),
+            vec![host("view.number", &[])]
+        );
+
+        assert_eq!(
+            set_option(&mut ctx, "wrap"),
+            vec![host("view.wrap", &["true"])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "nowrap"),
+            vec![host("view.wrap", &["false"])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "wrap!"),
+            vec![host("view.wrap", &["toggle"])]
+        );
+        assert_eq!(
+            set_option(&mut ctx, "invwrap"),
+            vec![host("view.wrap", &["toggle"])]
+        );
+        assert_eq!(set_option(&mut ctx, "wrap?"), vec![host("view.wrap", &[])]);
+    }
+
+    #[test]
+    fn set_number_rejects_an_assignment() {
+        let mut ctx = HostContext::default();
+        let effects = set_option(&mut ctx, "number=on");
+        assert!(
+            matches!(effects.as_slice(), [Effect::Message(m)] if m.starts_with("E474")),
+            "{effects:?}"
+        );
+    }
+
+    /// `:set nu wrap sw=2`, in order: the two view options surface as
+    /// host commands in the order they were typed, and the ordinary
+    /// [`HostContext`] option in between them is applied straight to
+    /// `ctx` with no effect of its own.
+    #[test]
+    fn set_nu_wrap_sw_mixes_view_options_with_an_ordinary_one_in_order() {
+        let mut ctx = HostContext::default();
+        let effects = set_option(&mut ctx, "nu wrap sw=2");
+        assert_eq!(
+            effects,
+            vec![host("view.number", &["true"]), host("view.wrap", &["true"]),]
+        );
+        assert_eq!(ctx.shiftwidth, 2);
+    }
+
+    /// A made-up option still answers `E518`: `number`/`wrap` don't widen
+    /// what `:set` accepts beyond those two names.
+    #[test]
+    fn set_unknown_option_still_answers_e518() {
+        let mut ctx = HostContext::default();
+        let effects = set_option(&mut ctx, "bogusoption");
+        assert_eq!(
+            effects,
+            vec![Effect::Message(
+                "E518: Unknown option: bogusoption".to_string()
+            )]
+        );
     }
 
     #[test]

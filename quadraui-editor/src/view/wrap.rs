@@ -345,8 +345,18 @@ impl View {
         self.wrap
     }
 
+    /// Turns soft wrap on or off. Turning it on also resets
+    /// [`Self::scroll_left`] to `0`: a wrapped line never scrolls
+    /// horizontally (every column is on some visible row), so a
+    /// horizontal scroll position from just before the switch would
+    /// otherwise strand the viewport off to one side with nothing there
+    /// to show. Turning it off leaves the scroll position alone — there
+    /// is no unwrapped equivalent to reset it to.
     pub fn set_wrap(&mut self, wrap: bool) {
         self.wrap = wrap;
+        if wrap {
+            self.scroll_left = 0;
+        }
     }
 
     pub fn linebreak(&self) -> bool {
@@ -540,6 +550,18 @@ mod tests {
         assert_eq!(lines, vec![0, 1, 4]);
         assert!(rows[1].is_fold_header);
         assert_eq!(rows[1].folded_line_count, 2);
+    }
+
+    #[test]
+    fn set_wrap_true_resets_scroll_left_but_set_wrap_false_leaves_it() {
+        let mut v = view(10);
+        v.set_scroll(0, 7);
+        v.set_wrap(true);
+        assert_eq!(v.scroll_left(), 0);
+
+        v.set_scroll(0, 7);
+        v.set_wrap(false);
+        assert_eq!(v.scroll_left(), 7);
     }
 
     #[test]
