@@ -4048,6 +4048,7 @@ impl DataTable {
             anchor: edit.selection_anchor,
             ..Default::default()
         };
+        let before = flat.clone();
         let routed = RoutedEvent::Key(event.clone());
         let outcome = handle_flat_edit_event(
             &edit.text,
@@ -4060,6 +4061,7 @@ impl DataTable {
         );
         let text = match outcome {
             FlatEditOutcome::Changed(text) => text,
+            FlatEditOutcome::Consumed if flat != before => edit.text.clone(),
             FlatEditOutcome::Consumed => return Handled::Consumed,
             FlatEditOutcome::Ignored => return Handled::Ignored,
         };
