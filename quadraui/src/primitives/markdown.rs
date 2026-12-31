@@ -747,4 +747,56 @@ mod tests {
             }))
         );
     }
+
+    /// Regression test: wheeling all the way down a heading-bearing
+    /// document in a viewport short enough that the final screenful
+    /// (a heading plus the lines after it) is taller than the viewport
+    /// must still reach the last line, painted at its full height — not
+    /// clipped short or dropped outright by
+    /// `row_stack::layout_row_stack` because the scroll clamp assumed
+    /// every row was the same height as the base body row.
+    #[test]
+    fn pixel_wheel_reaches_the_last_line_past_a_trailing_heading() {
+        let mut md = Markdown::new(WidgetId::new("md"), "# A\n\nb1\n\nb2\n\nb3\n\n# C\n\nend\n");
+        // Base line height 16, padding 8 on every side (`pixel_ctx`'s
+        // `line_height`): a 64-tall rect gives a 48-tall (3 base rows)
+        // padded viewport, short enough that `# C` (32px) plus the
+        // blank line and `end` after it (16px each) overflow it.
+        let rect = Rect::new(0.0, 0.0, 400.0, 64.0);
+        let mut state = TextDisplayState::default();
+
+        loop {
+            let layout = Primitive::layout(&md, &pixel_ctx(), rect);
+            let wheel = RoutedEvent::Wheel {
+                dx: 0.0,
+                dy: -1.0,
+                local: Point::new(1.0, 1.0),
+                mods: Default::default(),
+            };
+            let (handled, _) = crate::compose::widget_host::with_cx(md.id, Units::Pixels, |cx| {
+                md.handle(&mut state, &wheel, &layout, cx)
+            });
+            match handled {
+                Handled::Event(MarkdownAction::Display(TextDisplayEvent::Scrolled {
+                    new_offset,
+                })) => md.scroll_offset = new_offset,
+                _ => break,
+            }
+        }
+
+        let layout = Primitive::layout(&md, &pixel_ctx(), rect);
+        let rows = layout.rows.expect("a pixel-grid layout carries rows");
+        let last_idx = rows.list.rows.len() - 1;
+        let last = rows
+            .layout
+            .visible_rows
+            .iter()
+            .find(|r| r.idx == last_idx)
+            .expect("wheeling to the end must leave the last row visible");
+        assert_eq!(rows.list.rows[last_idx].text, "end");
+        assert_eq!(
+            last.bounds.height, 16.0,
+            "the last row paints at its full, unclipped height"
+        );
+    }
 }
