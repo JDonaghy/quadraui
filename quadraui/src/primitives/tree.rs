@@ -213,6 +213,12 @@ pub struct TreeRowActions {
 
 /// The actions `entries` attach to the row at `path` — empty when none
 /// does.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub(crate) fn row_actions_for<'a>(
     entries: &'a [TreeRowActions],
     path: &TreePath,
