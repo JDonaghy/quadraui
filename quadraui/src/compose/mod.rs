@@ -131,7 +131,10 @@ pub use learner_aids::{
     HintLine, HintLineLayout, KeyHint, PendingKeysDisplay, PendingKeysDisplayLayout, WhichKeyPopup,
     WhichKeyPopupLayout, WhichKeyTable,
 };
-pub use markdown::{render_markdown_to_styled_wrapped, CodeBlockRange, RenderedMarkdown};
+pub use markdown::{
+    markdown_rows, render_markdown_to_styled_wrapped, wrap_rendered_markdown, CodeBlockRange,
+    MarkdownRow, RenderedMarkdown,
+};
 pub use message_dialog::{MessageDialog, MessageDialogState};
 pub use notification::notify_or_toast;
 pub use path_picker::{
