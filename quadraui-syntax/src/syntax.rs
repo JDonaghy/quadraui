@@ -816,18 +816,10 @@ impl Syntax {
         let budget = self.budget;
         let bytes = text.as_bytes();
         let len = bytes.len();
-        let mut read = |i: usize, _point: Point| -> &str {
-            if i >= len {
-                ""
-            } else {
-                // Safe: every byte offset tree-sitter asks for here is
-                // one it previously reported as a node/edit boundary
-                // (ultimately derived from this crate's own
-                // char-boundary-snapped `InputEdit`s — see
-                // `compute_edit`), so this never lands mid-codepoint.
-                std::str::from_utf8(&bytes[i..]).unwrap_or("")
-            }
-        };
+        // Raw bytes, not `&str`: tree-sitter may seek to any byte offset,
+        // and handing it bytes means an offset that is not a char boundary
+        // can neither panic nor silently end the input early.
+        let mut read = |i: usize, _point: Point| -> &[u8] { bytes.get(i..len).unwrap_or(&[]) };
         self.clock.start();
         let clock = &mut *self.clock;
         let mut progress = |_state: &ParseState| -> ControlFlow<()> {
@@ -883,6 +875,30 @@ impl Syntax {
         self.stats
     }
 
+    /// A capture's `[start, end)` byte range, as reported to callers of
+    /// [`Self::extract_highlights`]/[`Self::extract_highlights_range`].
+    ///
+    /// A completed tree's ranges are used as-is. While [`Self::is_stale`],
+    /// the tree is the previous one with the pending edits applied via
+    /// `tree.edit()`, so a range is clamped to `text`'s length and each end
+    /// rounded down to a char boundary; a range that becomes empty is
+    /// dropped (`None`). A host can then slice `text` with any span it is
+    /// given, stale or not.
+    fn capture_bounds(&self, text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+        if !self.is_stale() {
+            return Some((start, end));
+        }
+        let floor = |mut i: usize| {
+            i = i.min(text.len());
+            while !text.is_char_boundary(i) {
+                i -= 1;
+            }
+            i
+        };
+        let (start, end) = (floor(start), floor(end));
+        (start < end).then_some((start, end))
+    }
+
     /// Extract highlights from the most recent parse tree.
     /// This is the expensive part — O(number of captures in the file).
     pub fn extract_highlights(&self, text: &str) -> Vec<(usize, usize, String)> {
@@ -897,8 +913,11 @@ impl Syntax {
 
         while let Some(m) = matches.next() {
             for capture in m.captures {
-                let start = capture.node.start_byte();
-                let end = capture.node.end_byte();
+                let Some((start, end)) =
+                    self.capture_bounds(text, capture.node.start_byte(), capture.node.end_byte())
+                else {
+                    continue;
+                };
                 let capture_name = self.query.capture_names()[capture.index as usize].to_string();
                 highlights.push((start, end, capture_name));
             }
@@ -927,8 +946,11 @@ impl Syntax {
 
         while let Some(m) = matches.next() {
             for capture in m.captures {
-                let start = capture.node.start_byte();
-                let end = capture.node.end_byte();
+                let Some((start, end)) =
+                    self.capture_bounds(text, capture.node.start_byte(), capture.node.end_byte())
+                else {
+                    continue;
+                };
                 let capture_name = self.query.capture_names()[capture.index as usize].to_string();
                 highlights.push((start, end, capture_name));
             }
