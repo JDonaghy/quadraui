@@ -1009,7 +1009,8 @@ pub use shell::{ShellApp, ShellConfig, ShellContext};
 
 // Phase B.4 re-exports.
 pub use compose::markdown::{
-    render_markdown_to_styled, render_markdown_to_styled_wrapped, CodeBlockRange, RenderedMarkdown,
+    markdown_rows, render_markdown_to_styled, render_markdown_to_styled_wrapped,
+    wrap_rendered_markdown, CodeBlockRange, MarkdownRow, RenderedMarkdown,
 };
 #[cfg(any(
     feature = "gtk",
