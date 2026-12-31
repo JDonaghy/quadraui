@@ -539,7 +539,6 @@ fn tree_row_rename() {
                 selection_anchor: None,
                 placeholder: None,
             }),
-            actions: Vec::new(),
         }],
         selection_mode: SelectionMode::Single,
         selected_path: Some(path),

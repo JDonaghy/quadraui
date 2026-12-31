@@ -3141,7 +3141,6 @@ mod tests {
                 is_expanded: expanded,
                 decoration: crate::Decoration::Normal,
                 edit: None,
-                actions: Vec::new(),
             }
         }
         crate::TreeView {

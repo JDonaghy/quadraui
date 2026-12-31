@@ -64,7 +64,6 @@ fn tree_surface() -> Surface {
                 is_expanded: None,
                 decoration: Decoration::default(),
                 edit: None,
-                actions: Vec::new(),
             }],
             selection_mode: SelectionMode::Single,
             selected_path: None,

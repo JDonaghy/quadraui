@@ -1,4 +1,4 @@
-//! TUI runner for the `TreeRow::actions` per-row action button demo.
+//! TUI runner for the `RowActionTree` per-row action button demo.
 //!
 //! A small file list, each row carrying a pin/unpin `RowAction` at its
 //! right edge. `v` toggles between on-hover and always-shown action

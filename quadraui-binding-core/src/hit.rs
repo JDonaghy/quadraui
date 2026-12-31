@@ -289,7 +289,11 @@ pub fn widget_row_at(
         // identical way for either kind.
         quadraui::primitives::tree_table::TreeTableSubPart::from_sub_target(sub)
             .and_then(quadraui::primitives::tree_table::TreeTableSubPart::row)
-    } else if widget.downcast_ref::<quadraui::TreeView>().is_some() {
+    } else if widget.downcast_ref::<quadraui::TreeView>().is_some()
+        || widget.downcast_ref::<quadraui::RowActionTree>().is_some()
+    {
+        // `RowActionTree::sub_regions` forwards straight to its tree's
+        // own, so `sub` is encoded the identical way for either kind.
         quadraui::primitives::tree::TreeViewSubPart::from_sub_target(sub)
             .and_then(quadraui::primitives::tree::TreeViewSubPart::row)
     } else if widget.downcast_ref::<quadraui::IconGrid>().is_some() {
@@ -731,7 +735,6 @@ mod tests {
                     is_expanded: None,
                     decoration: Decoration::Normal,
                     edit: None,
-                    actions: Vec::new(),
                 },
                 quadraui::TreeRow {
                     path: vec![1],
@@ -742,7 +745,6 @@ mod tests {
                     is_expanded: None,
                     decoration: Decoration::Normal,
                     edit: None,
-                    actions: Vec::new(),
                 },
             ],
             selection_mode: quadraui::SelectionMode::Single,

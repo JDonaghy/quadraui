@@ -5715,7 +5715,6 @@ mod tests {
                     is_expanded: None,
                     decoration: crate::types::Decoration::Normal,
                     edit: None,
-                    actions: Vec::new(),
                 }],
                 selection_mode: crate::types::SelectionMode::Single,
                 selected_path: None,

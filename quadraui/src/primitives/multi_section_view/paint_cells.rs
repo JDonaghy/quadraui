@@ -553,7 +553,6 @@ mod tests {
                 is_expanded: None,
                 decoration: Default::default(),
                 edit: None,
-                actions: Vec::new(),
             })
             .collect();
         Section {
@@ -1269,9 +1268,7 @@ mod tests {
                     );
                     let inner = crate::tui::tui_tree_layout(&tree, body_area);
                     match inner.hit_test(x - body_b.x, y - body_b.y) {
-                        crate::TreeViewHit::Row(idx)
-                        | crate::TreeViewHit::Chevron(idx)
-                        | crate::TreeViewHit::Action(idx, _) => {
+                        crate::TreeViewHit::Row(idx) | crate::TreeViewHit::Chevron(idx) => {
                             self.sections[section].selected_path =
                                 Some(tree.rows[idx].path.clone());
                         }
@@ -1296,7 +1293,6 @@ mod tests {
                 is_expanded: None,
                 decoration: Default::default(),
                 edit: None,
-                actions: Vec::new(),
             })
             .collect()
     }

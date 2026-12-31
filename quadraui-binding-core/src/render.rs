@@ -156,7 +156,7 @@ fn next_band(
 /// How many text lines tall [`draw_bands`] makes `kind`'s band: the row
 /// collections get four, every other kind three.
 fn flat_band_lines(kind: &str) -> f32 {
-    if matches!(kind, "list" | "tree" | "data_table") {
+    if matches!(kind, "list" | "tree" | "row_action_tree" | "data_table") {
         4.0
     } else {
         3.0
@@ -3458,7 +3458,6 @@ mod tests {
                         is_expanded: None,
                         decoration: Decoration::default(),
                         edit: None,
-                        actions: Vec::new(),
                     })
                     .collect(),
                 selection_mode: quadraui::SelectionMode::Single,

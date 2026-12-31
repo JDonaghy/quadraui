@@ -71,7 +71,6 @@ use serde::{Deserialize, Serialize};
 ///         is_expanded: Some(true),
 ///         decoration: Default::default(),
 ///         edit: None,
-///         actions: Vec::new(),
 ///     }],
 ///     selection_mode: SelectionMode::Single,
 ///     selected_path: Some(vec![0]),
@@ -158,24 +157,16 @@ pub struct TreeRow {
     /// still rendered normally.
     #[serde(default)]
     pub edit: Option<TreeRowEditState>,
-    /// Clickable buttons at the row's right edge, before the badge — a
-    /// sidebar's per-row pin/unpin or inline Git action. Painted through
-    /// the same icon rendering every other `Icon` field uses; a click
-    /// reports [`TreeEvent::RowAction`] and nothing else (it doesn't
-    /// activate, select, or expand/collapse the row). Empty by default,
-    /// so an app that never sets this sees no visual or behavioural
-    /// change.
-    #[serde(default)]
-    pub actions: Vec<RowAction>,
 }
 
-/// One clickable action at a [`TreeRow`]'s right edge (e.g. a sidebar's
+/// One clickable action at a tree row's right edge (e.g. a sidebar's
 /// pin/unpin button), reported as [`TreeEvent::RowAction`] instead of
 /// activating, selecting, or expanding/collapsing the row.
 ///
-/// Its column is always reserved at the row's right edge, immediately
-/// left of [`TreeRow::badge`] — see [`RowActionVisibility`] for when the
-/// icon itself paints there.
+/// A [`RowActionTree`](crate::compose::RowActionTree) attaches these to its tree's rows
+/// by path ([`TreeRowActions`]). Their columns are always reserved at the
+/// row's right edge, immediately left of [`TreeRow::badge`] — see
+/// [`RowActionVisibility`] for when the icon itself paints there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RowAction {
@@ -206,6 +197,30 @@ pub enum RowActionVisibility {
     /// Painted on every row regardless of hover/selection — e.g.
     /// Beekeeper Studio's unpin button on its Pinned list.
     Always,
+}
+
+/// The [`RowAction`]s of the tree row whose [`TreeRow::path`] is `path`,
+/// as a [`RowActionTree`](crate::compose::RowActionTree) carries them alongside its
+/// [`TreeView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TreeRowActions {
+    /// The row these actions sit on.
+    pub path: TreePath,
+    /// Its buttons, left to right.
+    pub actions: Vec<RowAction>,
+}
+
+/// The actions `entries` attach to the row at `path` — empty when none
+/// does.
+pub(crate) fn row_actions_for<'a>(
+    entries: &'a [TreeRowActions],
+    path: &TreePath,
+) -> &'a [RowAction] {
+    entries
+        .iter()
+        .find(|entry| &entry.path == path)
+        .map_or(&[], |entry| entry.actions.as_slice())
 }
 
 /// Inline editing state for a tree row. When present on a `TreeRow`,
@@ -296,11 +311,6 @@ pub enum TreeViewHit {
     /// Click landed on the expand/collapse chevron of a branch row.
     /// Carries the same `row_idx` as the companion `Row` region.
     Chevron(usize),
-    /// Click landed on one of a row's [`TreeRow::actions`] buttons.
-    /// `(row_idx, action_idx)` — `action_idx` indexes into that row's
-    /// `actions`, not the flattened button list across rows. Only the
-    /// TUI rasteriser produces this today.
-    Action(usize, usize),
     /// Click landed in the viewport's empty region (below the last row).
     Empty,
 }
@@ -1447,7 +1457,6 @@ pub(crate) mod native_surface_paint {
                 is_expanded: None,
                 decoration: Decoration::Normal,
                 edit: None,
-                actions: Vec::new(),
             }
         }
 
@@ -2375,11 +2384,6 @@ pub enum TreeViewSubPart {
     /// A branch row's expand/collapse chevron. Index is into
     /// `TreeView.rows`.
     Chevron(usize),
-    /// One of a row's [`TreeRow::actions`] buttons. Index is into
-    /// `TreeView.rows`; hover/press tracking only needs to know which
-    /// *row* a pointer is over a button on, not which button, so (unlike
-    /// [`TreeViewHit::Action`]) this carries no action index.
-    Action(usize),
     /// The vertical scrollbar.
     Scrollbar,
 }
@@ -2392,7 +2396,6 @@ impl TreeViewSubPart {
             Self::Row(i) => (1u64, i as u64),
             Self::Chevron(i) => (2, i as u64),
             Self::Scrollbar => (3, 0),
-            Self::Action(i) => (4, i as u64),
         };
         crate::interactive::SubTarget((kind << 32) | (idx & 0xffff_ffff))
     }
@@ -2405,7 +2408,6 @@ impl TreeViewSubPart {
             1 => Some(Self::Row(idx)),
             2 => Some(Self::Chevron(idx)),
             3 => Some(Self::Scrollbar),
-            4 => Some(Self::Action(idx)),
             _ => None,
         }
     }
@@ -2413,7 +2415,7 @@ impl TreeViewSubPart {
     /// The row this part belongs to, if any.
     pub fn row(self) -> Option<usize> {
         match self {
-            Self::Row(i) | Self::Chevron(i) | Self::Action(i) => Some(i),
+            Self::Row(i) | Self::Chevron(i) => Some(i),
             Self::Scrollbar => None,
         }
     }
@@ -2441,13 +2443,7 @@ impl TreeView {
         rect: Rect,
         scrollbar_override: Option<bool>,
     ) -> TreeViewPrimitiveLayout {
-        let live = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
-            let state = state.and_then(|s| s.downcast_ref::<TreeViewState>());
-            match self.live(state) {
-                std::borrow::Cow::Owned(live) => Some(live),
-                std::borrow::Cow::Borrowed(_) => None,
-            }
-        });
+        let live = self.stored_live();
         let live = live.as_ref().unwrap_or(self);
         // The paint state's `scroll_px` shifts the rows and the thumb
         // exactly as the painters shift them, and wins over the
@@ -2655,7 +2651,6 @@ fn placeholder_row() -> TreeRow {
         is_expanded: None,
         decoration: Decoration::default(),
         edit: None,
-        actions: Vec::new(),
     }
 }
 
@@ -2762,6 +2757,23 @@ impl crate::primitive::Primitive for TreeView {
         cells: &mut dyn crate::CellSurface,
         env: &crate::PaintEnv,
     ) {
+        self.paint_cells_with_actions(layout, cells, env, &[]);
+    }
+}
+
+#[cfg(feature = "tui")]
+impl TreeView {
+    /// [`crate::primitive::Primitive::paint_cells`] with `row_actions`'
+    /// buttons painted at their rows' right edges — the one cell painter
+    /// both a bare tree (no actions) and a
+    /// [`RowActionTree`](crate::compose::RowActionTree) paint through.
+    pub(crate) fn paint_cells_with_actions(
+        &self,
+        layout: &TreeViewPrimitiveLayout,
+        cells: &mut dyn crate::CellSurface,
+        env: &crate::PaintEnv,
+        row_actions: &[TreeRowActions],
+    ) {
         let theme = env.theme();
         let style = env.style();
         let live = self.live(env.widget_state_as::<TreeViewState>());
@@ -2776,6 +2788,7 @@ impl crate::primitive::Primitive for TreeView {
             layout.nerd_fonts_enabled,
             scroll_px,
             pointer.hovered_row,
+            row_actions,
         );
         if let (Some(sb), Some(sb_layout)) = (&layout.vscrollbar, &layout.vscrollbar_layout) {
             crate::primitive::Primitive::paint_cells(sb, sb_layout, cells, env);
@@ -3027,6 +3040,19 @@ impl TreeView {
             });
         }
         std::borrow::Cow::Owned(live)
+    }
+
+    /// [`Self::live`] against this tree's state in the runtime's store —
+    /// what [`crate::primitive::Primitive::layout`] lays out. `None` when
+    /// that resolves to `self` unchanged.
+    pub(crate) fn stored_live(&self) -> Option<TreeView> {
+        crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
+            let state = state.and_then(|s| s.downcast_ref::<TreeViewState>());
+            match self.live(state) {
+                std::borrow::Cow::Owned(live) => Some(live),
+                std::borrow::Cow::Borrowed(_) => None,
+            }
+        })
     }
 
     /// How many rows the real collection has: the window's total when
@@ -3483,13 +3509,7 @@ impl crate::interactive::Interactive for TreeView {
         // from (internal `TreeViewState` selection wins until the app's
         // own `selected_path` catches up — see `Self::live`'s doc), so the
         // ring tracks whichever row is actually highlighted.
-        let live = crate::widget_state::with_widget_state_ref(Some(&self.id), |state| {
-            let state = state.and_then(|s| s.downcast_ref::<TreeViewState>());
-            match self.live(state) {
-                std::borrow::Cow::Owned(live) => Some(live),
-                std::borrow::Cow::Borrowed(_) => None,
-            }
-        });
+        let live = self.stored_live();
         let live = live.as_ref().unwrap_or(self);
         let (rows, selected_path) = match &layout.window {
             Some(w) => (&w.live.rows, w.live.selected_path.as_ref()),
@@ -3521,7 +3541,6 @@ impl crate::interactive::Interactive for TreeView {
                 let part = match hit {
                     TreeViewHit::Row(i) => TreeViewSubPart::Row(layout.abs_row(*i)),
                     TreeViewHit::Chevron(i) => TreeViewSubPart::Chevron(layout.abs_row(*i)),
-                    TreeViewHit::Action(i, _) => TreeViewSubPart::Action(layout.abs_row(*i)),
                     TreeViewHit::Empty => return None,
                 };
                 Some((*r, part.sub_target()))
@@ -3720,16 +3739,6 @@ impl TreeView {
                     TreeViewHit::Chevron(idx) => Handled::Event(TreeEvent::RowToggleExpand {
                         path: self.rows[idx].path.clone(),
                     }),
-                    TreeViewHit::Action(idx, action_idx) => self
-                        .rows
-                        .get(idx)
-                        .and_then(|row| row.actions.get(action_idx).map(|a| (row, a)))
-                        .map_or(Handled::Consumed, |(row, action)| {
-                            Handled::Event(TreeEvent::RowAction {
-                                path: row.path.clone(),
-                                action_id: action.id.clone(),
-                            })
-                        }),
                     TreeViewHit::Empty => Handled::Consumed,
                 }
             }
@@ -3765,9 +3774,7 @@ impl TreeView {
                     };
                 }
                 match layout.hit_test(x, y) {
-                    TreeViewHit::Row(idx)
-                    | TreeViewHit::Chevron(idx)
-                    | TreeViewHit::Action(idx, _) => {
+                    TreeViewHit::Row(idx) | TreeViewHit::Chevron(idx) => {
                         self.handle_row_press(state, idx, *button, *mods, position)
                     }
                     TreeViewHit::Empty => Handled::Ignored,
@@ -3909,11 +3916,7 @@ impl TreeView {
             TreeViewHit::Row(idx) | TreeViewHit::Chevron(idx) => {
                 self.loaded_row(layout.abs_row(idx))
             }
-            // A double-click or windowed press on an action button is not
-            // a row double-click/press — the caller's own `Action` match
-            // arm (`handle_live`) resolves those before falling back to
-            // `hit_row`.
-            TreeViewHit::Action(..) | TreeViewHit::Empty => None,
+            TreeViewHit::Empty => None,
         }
     }
 
@@ -3929,19 +3932,6 @@ impl TreeView {
         let (idx, chevron) = match hit {
             TreeViewHit::Row(idx) => (idx, false),
             TreeViewHit::Chevron(idx) => (idx, true),
-            TreeViewHit::Action(idx, action_idx) => {
-                let abs = layout.abs_row(idx);
-                return match self
-                    .loaded_row(abs)
-                    .and_then(|row| row.actions.get(action_idx).map(|a| (row, a)))
-                {
-                    Some((row, action)) => Handled::Event(TreeEvent::RowAction {
-                        path: row.path.clone(),
-                        action_id: action.id.clone(),
-                    }),
-                    None => Handled::Consumed,
-                };
-            }
             TreeViewHit::Empty => return Handled::Consumed,
         };
         let abs = layout.abs_row(idx);
@@ -4113,8 +4103,9 @@ pub enum TreeEvent {
         path: TreePath,
         position: crate::event::Point,
     },
-    /// A click landed on one of the row's [`TreeRow::actions`] buttons.
-    /// `action_id` is that action's [`RowAction::id`]. Reported instead
+    /// A click landed on one of the row's [`RowAction`] buttons (a
+    /// [`RowActionTree`](crate::compose::RowActionTree)'s). `action_id` is that action's
+    /// [`RowAction::id`]. Reported instead
     /// of `RowClicked`/`RowToggleExpand`/`SelectionChanged` — the row
     /// itself is not activated, selected, or expanded/collapsed.
     RowAction { path: TreePath, action_id: String },
@@ -4181,7 +4172,6 @@ mod multi_select_tests {
             is_expanded: None,
             decoration: Decoration::Normal,
             edit: None,
-            actions: Vec::new(),
         }
     }
 
@@ -4233,7 +4223,6 @@ mod tests {
                 is_expanded: Some(true),
                 decoration: Decoration::Normal,
                 edit: None,
-                actions: Vec::new(),
             }],
             selection_mode: SelectionMode::Single,
             selected_path: Some(vec![0]),
@@ -4299,7 +4288,6 @@ mod tests {
             is_expanded: None,
             decoration: Decoration::Normal,
             edit: None,
-            actions: Vec::new(),
         }
     }
 
@@ -4683,7 +4671,6 @@ mod primitive_parity_tests {
             is_expanded: expanded,
             decoration: Decoration::default(),
             edit: None,
-            actions: Vec::new(),
         }
     }
 
@@ -4825,7 +4812,6 @@ mod interactive_tests {
             is_expanded,
             decoration: Decoration::Normal,
             edit: None,
-            actions: Vec::new(),
         }
     }
 
