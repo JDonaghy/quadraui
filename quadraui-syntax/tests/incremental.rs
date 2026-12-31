@@ -723,4 +723,83 @@ mod budget {
         let fresh_after = fresh(SyntaxLanguage::Rust, &after);
         assert_eq!(syntax.line_highlights(), fresh_after.line_highlights());
     }
+
+    /// While stale, the exact-tree queries report their "nothing parsed"
+    /// value, and every highlight span — taken from the previous tree with
+    /// a multi-byte edit applied over it — is safe to slice the current
+    /// text with. Once the parse finishes, all of them answer again.
+    #[test]
+    fn tree_queries_while_stale_never_index_the_new_text_with_stale_ranges() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        let seed = format!(
+            "fn s() {{ let t = \"字存җ\"; }}\n{}",
+            pathological_rust(2000)
+        );
+        syntax.set_parse_budget(None);
+        assert_eq!(syntax.reparse(&seed), SyntaxReparseOutcome::Full);
+        assert!(syntax.node_at(0, 0).is_ok());
+        assert!(!syntax.top_level_scopes(&seed).is_empty());
+        assert!(syntax.fold_range_at(1).is_some());
+
+        syntax.set_parse_budget(Some(Duration::from_millis(1)));
+        syntax.set_parse_clock(Box::new(StepClock::new(0)));
+        // A large block inserted at the top needs far more parse work than
+        // the step clock allows, so it goes stale; the two edits after it
+        // (the 3-byte `存` swapped for a 4-byte emoji, a stray `<` at the
+        // top) then land on that stale tree via `tree.edit()`.
+        let block = pathological_rust(500);
+        let shift = block.matches('\n').count();
+        let mut buffer = VecBuffer::from_text(&seed);
+        for edit in [
+            Edit::insert(Pos::new(0, 0), block.as_str()),
+            Edit::delete(Range::new(Pos::new(shift, 19), Pos::new(shift, 20))),
+            Edit::insert(Pos::new(shift, 19), "🙂"),
+            Edit::insert(Pos::new(0, 0), "<"),
+        ] {
+            buffer.apply(edit.clone()).unwrap();
+            let outcome = syntax.apply_edit(&edit).unwrap();
+            assert!(
+                matches!(outcome, SyntaxReparseOutcome::Stale { edit: Some(_) }),
+                "{outcome:?}"
+            );
+        }
+        let text = buffer.text();
+        assert!(syntax.is_stale());
+        assert_eq!(syntax.text(), Some(text.as_str()));
+
+        assert!(syntax.node_at(0, 0).is_err());
+        assert!(syntax.enclosing_scopes(&text, 1, 4).is_empty());
+        assert!(syntax.children_of_scope(&text, 0).is_empty());
+        assert!(syntax.top_level_scopes(&text).is_empty());
+        assert_eq!(syntax.fold_range_at(0), None);
+
+        let lines: Vec<&str> = text.split('\n').collect();
+        let stale = syntax.line_highlights();
+        assert_eq!(stale.len(), lines.len());
+        assert!(
+            stale.iter().any(|line| !line.is_empty()),
+            "the previous tree's colours stay, moved with the text"
+        );
+        for (line, spans) in lines.iter().zip(&stale) {
+            for span in spans {
+                assert!(line.get(span.start_byte..span.end_byte).is_some());
+            }
+        }
+        for (start, end, _) in syntax.extract_highlights(&text) {
+            assert!(text.get(start..end).is_some());
+        }
+        let window = syntax.visible_line_highlights(shift, shift + 3);
+        for (line, spans) in lines[shift..].iter().zip(&window) {
+            for span in spans {
+                assert!(line.get(span.start_byte..span.end_byte).is_some());
+            }
+        }
+
+        drain_pending(&mut syntax);
+        assert!(!syntax.is_stale());
+        assert!(syntax.node_at(0, 0).is_ok());
+        assert!(syntax.fold_range_at(0).is_some());
+        let fresh_syntax = fresh(SyntaxLanguage::Rust, &text);
+        assert_eq!(syntax.line_highlights(), fresh_syntax.line_highlights());
+    }
 }
