@@ -4561,12 +4561,20 @@ pub(crate) mod native_surface_paint {
         } else {
             surface.surface_measure_text(&label)
         };
+        // An active indicator reserves its own fixed-height gap between
+        // the icon and label rows — this painter otherwise stacks them
+        // flush against each other, with no room for a bar in between.
+        let bar_h = if icon.is_some() && button.indicator.filter(|_| !button.disabled).is_some() {
+            button::native_surface_paint::INDICATOR_BAR_HEIGHT
+        } else {
+            0.0
+        };
         // The fit check counts in `surface_line_height` — the same unit
         // `Primitive::measure` reserves the stack's rows in — not the
         // glyphs' own measured heights, which a font's ascent/descent can
         // push slightly past one line.
         let rows = f32::from(u8::from(icon.is_some()) + u8::from(!label.is_empty()));
-        if rect.height + 0.5 < rows * surface.surface_line_height() {
+        if rect.height + 0.5 < rows * surface.surface_line_height() + bar_h {
             surface.surface_push_clip(rect);
             button::native_surface_paint::paint(
                 button, surface, theme, rect, style, is_hovered, is_pressed,
@@ -4582,14 +4590,25 @@ pub(crate) mod native_surface_paint {
             &chrome, surface, theme, rect, style, is_hovered, is_pressed,
         );
 
-        let top = rect.y + ((rect.height - ih - lh) / 2.0).max(0.0);
-        let label_y = (top + ih).min(rect.y + rect.height - lh);
+        let top = rect.y + ((rect.height - ih - lh - bar_h) / 2.0).max(0.0);
+        let label_y = (top + ih + bar_h).min(rect.y + rect.height - lh);
         if let Some(icon) = icon {
+            let icon_rect = Rect::new(rect.x + (rect.width - iw) / 2.0, top, iw, ih);
             surface.surface_draw_text_run(
-                Rect::new(rect.x + (rect.width - iw) / 2.0, top, iw, ih),
+                icon_rect,
                 icon,
                 button::native_surface_paint::icon_fg(button, theme),
             );
+            // `Button::indicator`'s bar sits in the gap just reserved
+            // between the icon and the label row rather than at `rect`'s
+            // own bottom edge (which the label itself occupies) — the
+            // stacked twin of `native_surface_paint::paint`'s own
+            // bottom-edge placement.
+            if let Some(color) = button.indicator.filter(|_| !button.disabled) {
+                let gap_top = top + ih;
+                let gap = Rect::new(rect.x, gap_top, rect.width, (label_y - gap_top).max(0.0));
+                button::native_surface_paint::paint_indicator_bar(surface, icon_rect, gap, color);
+            }
         }
         if !label.is_empty() {
             surface.surface_draw_text_run(
@@ -6215,6 +6234,83 @@ pub(crate) mod native_surface_paint {
             );
             let (label_rect, _, _) = run(&surface, "Paste");
             assert!(label_rect.y < 14.0);
+        }
+
+        /// [`button::Button::indicator`] on a [`button::ButtonSize::Large`]
+        /// `Action` paints a bar in the gap between the stacked icon and
+        /// label rows, spanning the icon's own painted width — never
+        /// flush with the slot's own bottom edge, which the label itself
+        /// occupies.
+        #[test]
+        fn large_action_indicator_paints_between_icon_and_label() {
+            let indicator = Color::rgb(220, 20, 20);
+            let mut button = button::Button::new(WidgetId::new("paste"), "Paste");
+            button.indicator = Some(indicator);
+            let theme = Theme::default();
+            let rect = Rect::new(0.0, 0.0, 60.0, 40.0);
+            let mut surface = RecordingSurface::default();
+
+            paint_large_action(
+                &button,
+                Some("P"),
+                "Paste",
+                rect,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                false,
+                false,
+            );
+
+            let (icon_rect, _, _) = run(&surface, "P");
+            let (label_rect, _, _) = run(&surface, "Paste");
+            let (bar, color) = surface
+                .fills
+                .iter()
+                .find(|(_, c)| *c == indicator)
+                .map(|(r, c)| (*r, *c))
+                .expect("the indicator must paint a fill in its own colour");
+
+            assert_eq!(color, indicator);
+            assert!(
+                bar.y >= icon_rect.y + icon_rect.height - 0.01,
+                "bar {bar:?} must sit at or below the icon {icon_rect:?}"
+            );
+            assert!(
+                bar.y + bar.height <= label_rect.y + 0.01,
+                "bar {bar:?} must not paint over the label {label_rect:?}"
+            );
+        }
+
+        /// A disabled `Large` action never paints its indicator bar.
+        #[test]
+        fn disabled_large_action_paints_no_indicator_bar() {
+            let mut button = button::Button::new(WidgetId::new("paste"), "Paste");
+            button.indicator = Some(Color::rgb(220, 20, 20));
+            button.disabled = true;
+            let theme = Theme::default();
+            let rect = Rect::new(0.0, 0.0, 60.0, 40.0);
+            let mut surface = RecordingSurface::default();
+
+            paint_large_action(
+                &button,
+                Some("P"),
+                "Paste",
+                rect,
+                &mut surface,
+                &theme,
+                &Style::default(),
+                false,
+                false,
+            );
+
+            assert!(
+                !surface
+                    .fills
+                    .iter()
+                    .any(|(_, c)| *c == Color::rgb(220, 20, 20)),
+                "a disabled action must not paint an indicator bar"
+            );
         }
 
         /// Regression for the caret tracking `field.cursor` rather than
