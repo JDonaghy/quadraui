@@ -15,8 +15,8 @@ use one_widget::{Apply, OneWidgetApp};
 use quadraui::primitives::cell_grid::CellEditState;
 use quadraui::tui::testing::TuiDriver;
 use quadraui::{
-    Column, ColumnAlign, ColumnWidth, DataRow, DataTable, DataTableEvent, NamedKey, Rect,
-    StyledText, UiEvent, WidgetId,
+    Column, ColumnAlign, ColumnWidth, DataRow, DataTable, DataTableEvent, ItemsWindow, NamedKey,
+    Rect, StyledText, UiEvent, WidgetId,
 };
 
 const AREA: Rect = Rect::new(0.0, 0.0, 20.0, 5.0);
@@ -37,11 +37,22 @@ fn row(name: &str, size: &str) -> DataRow {
     }
 }
 
+/// `row` rebased from an absolute index onto `table.rows`'s own slice —
+/// `row` itself for an unwindowed table, `row - items_window.start` for a
+/// windowed one, whose `rows` holds only the loaded slice (see
+/// `ItemsWindow`'s own doc).
+fn loaded_row(table: &DataTable, row: usize) -> usize {
+    match table.items_window {
+        Some(window) => row - window.start,
+        None => row,
+    }
+}
+
 /// A plain text of the cell at `(row, col)` — the seed a
 /// `CellEditRequested` answer uses, same convention
 /// `CellGridEvent::CellEditRequested`'s own host answers with.
 fn cell_text(table: &DataTable, row: usize, col: usize) -> String {
-    table.rows[row].cells[col]
+    table.rows[loaded_row(table, row)].cells[col]
         .spans
         .iter()
         .map(|s| s.text.as_str())
@@ -101,7 +112,8 @@ fn apply(table: &mut DataTable, event: &UiEvent) -> bool {
             table.editing = Some(Box::new(edit.clone()));
         }
         DataTableEvent::CellEditCommitted { row, col, text } => {
-            table.rows[*row].cells[*col] = StyledText::plain(text.clone());
+            let local = loaded_row(table, *row);
+            table.rows[local].cells[*col] = StyledText::plain(text.clone());
             table.editing = None;
         }
         DataTableEvent::CellEditCancelled { .. } => {
@@ -316,4 +328,98 @@ fn plain_typing_with_no_active_edit_does_not_start_one() {
     assert!(!applied(&driver)
         .iter()
         .any(|e| matches!(e, DataTableEvent::CellEditStarted { .. })),);
+}
+
+/// A press anywhere other than the cell being edited is inert while an
+/// edit is open: it neither moves the row/column cursor nor reaches
+/// `handle_row_press`, so the eventual Enter still commits to the cell
+/// F2 opened, not wherever the pointer last landed.
+#[test]
+fn a_press_elsewhere_during_an_edit_does_not_retarget_the_commit() {
+    let mut driver = driver();
+    select_alice_col0(&mut driver);
+    driver.press_named(NamedKey::F(2));
+    driver.type_char('X');
+    let events_before_stray_press = applied(&driver).len();
+
+    // Row 1 ("bob"), column 1 ("Size") — a different row and column from
+    // the one being edited (row 0, column 0).
+    driver.click(AREA.x + 12.0, AREA.y + 2.0);
+    assert_eq!(
+        applied(&driver).len(),
+        events_before_stray_press,
+        "a press outside the cell being edited reports no event at all"
+    );
+    assert_eq!(
+        driver.app().widget.selected_idx,
+        Some(0),
+        "the selection stays on the row being edited; the stray press is inert"
+    );
+
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(
+        applied(&driver).last(),
+        Some(&DataTableEvent::CellEditCommitted {
+            row: 0,
+            col: 0,
+            text: "Xalice".into(),
+        }),
+        "the commit still targets the cell the edit was opened on, not the stray press"
+    );
+}
+
+/// A windowed table's loaded rows are a slice of a much larger
+/// collection, laid out at band offset `0` and rebased back to the
+/// absolute index on the way out (`row_window::band_relative` /
+/// `ItemsWindow`'s own doc). `current_idx`/`handle_row_press`, which
+/// `F2` and the commit both go through, resolve against that absolute
+/// index the same as an unwindowed table's — a click on the loaded slice
+/// must still open, and commit, the edit on the real row, not the
+/// band-local one.
+#[test]
+fn a_windowed_table_edits_the_absolute_row_not_the_band_local_one() {
+    const TOTAL: usize = 20;
+    const WINDOW_START: usize = 5;
+
+    let windowed = DataTable {
+        rows: (WINDOW_START..WINDOW_START + 4)
+            .map(|abs| row(&format!("r{abs}"), "0"))
+            .collect(),
+        scroll_offset: WINDOW_START,
+        items_window: Some(ItemsWindow::new(WINDOW_START, TOTAL)),
+        ..table()
+    };
+    let mut driver = one_widget::driver(windowed, AREA, 20, 5, apply as Apply<DataTable>);
+
+    // Local body row 2 (0-indexed, below the header row) is absolute row
+    // `WINDOW_START + 2` — the third row of the loaded slice.
+    let target = WINDOW_START + 2;
+    driver.click(AREA.x + 2.0, AREA.y + 3.0);
+    assert_eq!(
+        driver.app().widget.selected_idx,
+        Some(target),
+        "the click resolves to the absolute row, not its band-local position"
+    );
+
+    driver.press_named(NamedKey::F(2));
+    assert_eq!(
+        applied(&driver).last(),
+        Some(&DataTableEvent::CellEditRequested {
+            row: target,
+            col: 0
+        }),
+        "F2 requests an edit on the absolute row the click selected"
+    );
+
+    driver.type_char('!');
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(
+        applied(&driver).last(),
+        Some(&DataTableEvent::CellEditCommitted {
+            row: target,
+            col: 0,
+            text: format!("!r{target}"),
+        }),
+        "the commit lands on the absolute row the edit was opened on"
+    );
 }
