@@ -851,6 +851,9 @@ export interface Float {
   transparent?: boolean; // Skip the background fill entirely, leaving a border-only (when `border` is set) overlay through which whatever is already painted underneath shows.
 }
 
+/** Which font a primitive paints in. */
+export type FontRole = "Chrome" | "Editor" | "Icon" | "ChromeBold";
+
 export type FontWeightValue = "normal" | "bold";
 
 /** Declarative description of a `Form` widget. */
@@ -1320,6 +1323,7 @@ export type MessageListEvent = { Scrolled: _MessageListEventScrolled; };
 /** A single row in a `MessageList`. */
 export interface MessageRow {
   fg: Color;
+  font_role?: FontRole; // Which font this row's text paints in on a pixel backend — `crate::FontRole::Chrome` (the default) for prose, `crate::FontRole::Editor` for a row that is fenced-code-block content.
   indent?: number; // Left-indent offset in surface units (cells / pixels).
   scale?: number; // Font-scale multiplier (`1.0` = body, `2.0`/`1.5`/`1.2` for H1/H2/H3).
   spans?: StyledSpan[]; // Per-span rich styling.

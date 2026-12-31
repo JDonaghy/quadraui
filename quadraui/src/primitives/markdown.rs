@@ -24,9 +24,26 @@
 //! row; lists and blockquotes keep their marker/bar on every wrapped
 //! continuation row because the renderer itself re-applies it. The wrap
 //! width is re-derived from `rect` on every [`Primitive::layout`] call, so
-//! a resize re-wraps for free. On a pixel grid (GTK) the document is
-//! passed through unwrapped — that backend's own word-wrap and scaled
-//! headings are a separate widget change.
+//! a resize re-wraps for free.
+//!
+//! **On a pixel grid (GTK and, through the same shared painter, macOS
+//! and Win), the widget composes [`MessageList`] instead of
+//! [`TextDisplay`]**: one [`MessageRow`] per rendered markdown line,
+//! carrying that line's [`RenderedMarkdown::line_scales`] factor and
+//! [`crate::FontRole::Editor`] for a fenced-code-block line
+//! ([`RenderedMarkdown::code_blocks`]), [`crate::FontRole::Chrome`]
+//! (the widget's own default — see [`Primitive::font_role`] below) for
+//! everything else. [`MessageList::layout_scaled`] stacks a heading row
+//! at `line_scales[i]` times the base row height instead of centring its
+//! enlarged glyphs into a body-sized row, and paints each row at the box
+//! that layout produced through `message_list::native_surface_paint`'s
+//! shared pixel painter — the same one [`crate::compose::Chat`]'s
+//! transcript paints through, not a second copy. A markdown heading is
+//! visibly taller than a body row, in the proportional UI font; a
+//! fenced block reads in the editor font. A fixed padding insets the
+//! rect the rows stack into from the widget's own edge. This document is
+//! not word-wrapped on a pixel grid — reflow at the widget's own width
+//! is a separate widget change.
 
 use serde::{Deserialize, Serialize};
 
@@ -36,12 +53,15 @@ use crate::compose::markdown::{
 use crate::event::Rect;
 use crate::interactive::{Interactive, SubTarget};
 use crate::primitive::{cell_grid_rect, Primitive, Units};
+use crate::primitives::message_list::{
+    MessageList, MessageListEvent, MessageListLayout, MessageRow,
+};
 use crate::primitives::text_display::{
     TextDisplay, TextDisplayEvent, TextDisplayLine, TextDisplayPrimitiveLayout, TextDisplayState,
 };
 use crate::theme::Theme;
 use crate::types::{Decoration, WidgetId};
-use crate::Handled;
+use crate::{FontRole, Handled};
 
 /// A scrollable, read-only markdown viewer.
 ///
@@ -146,6 +166,94 @@ fn tui_wrap_width(ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Option<usize
     }
 }
 
+/// How far a pixel-backend layout insets `rect` before stacking rows
+/// into it — the "leave some padding between the widget's edge and its
+/// text" requirement. A fraction of the base row height rather than a
+/// fixed pixel count, so the gutter scales with the UI font the same
+/// way the rows themselves do.
+fn markdown_pixel_padding(base_line_height: f32) -> f32 {
+    (base_line_height * 0.5).max(4.0)
+}
+
+/// `rect` inset on every side by [`markdown_pixel_padding`] — never
+/// negative; a `rect` too small for the padding on one axis collapses
+/// that axis to zero width/height rather than flipping sign.
+fn markdown_padded_rect(rect: Rect, base_line_height: f32) -> Rect {
+    let pad = markdown_pixel_padding(base_line_height);
+    let width = (rect.width - 2.0 * pad).max(0.0);
+    let height = (rect.height - 2.0 * pad).max(0.0);
+    let x = rect.x + (rect.width - width) / 2.0;
+    let y = rect.y + pad.min(rect.height / 2.0).max(0.0);
+    Rect::new(x, y, width, height)
+}
+
+/// Every line index covered by one of `rendered`'s fenced code blocks —
+/// the opening/closing fence rows plus every content row between them —
+/// so [`markdown_rows_from_rendered`] can mark each as
+/// [`crate::FontRole::Editor`].
+fn markdown_code_line_set(rendered: &RenderedMarkdown) -> std::collections::HashSet<usize> {
+    let mut set = std::collections::HashSet::new();
+    let last = rendered.lines.len().saturating_sub(1);
+    for block in &rendered.code_blocks {
+        let end = block.fence_close.unwrap_or(last);
+        for i in block.fence_open..=end.max(block.fence_open) {
+            set.insert(i);
+        }
+    }
+    set
+}
+
+/// `rendered`'s lines as the [`MessageRow`]s a pixel-backend
+/// [`MessageList`] paints: one row per rendered line, in source order,
+/// carrying that line's scale and (for a fenced-code-block line) the
+/// editor font role.
+fn markdown_rows_from_rendered(rendered: &RenderedMarkdown, theme: &Theme) -> Vec<MessageRow> {
+    let code_lines = markdown_code_line_set(rendered);
+    rendered
+        .lines
+        .iter()
+        .zip(rendered.line_scales.iter())
+        .enumerate()
+        .map(|(i, (text, &scale))| {
+            let font_role = if code_lines.contains(&i) {
+                FontRole::Editor
+            } else {
+                FontRole::Chrome
+            };
+            MessageRow {
+                font_role,
+                ..MessageRow::styled(text.clone(), theme.surface_fg, 0.0, scale)
+            }
+        })
+        .collect()
+}
+
+/// The [`MarkdownLink`]s visible in `rows_layout`, matching `rendered`'s
+/// link table the same way [`Primitive::layout`]'s cell-grid branch
+/// matches it against `TextDisplay`'s visible lines: unwrapped pixel
+/// rendering is one row per rendered line, so a row's
+/// [`crate::primitives::message_list::VisibleMessageRow::idx`] is
+/// directly a `rendered.links` line index.
+fn markdown_links_from_rows(
+    rendered: &RenderedMarkdown,
+    rows_layout: &MessageListLayout,
+) -> Vec<MarkdownLink> {
+    rows_layout
+        .visible_rows
+        .iter()
+        .filter_map(|visible| {
+            let (_, _, url) = rendered
+                .links
+                .iter()
+                .find(|(line_idx, _, _)| *line_idx == visible.idx)?;
+            Some(MarkdownLink {
+                bounds: visible.bounds,
+                url: url.clone(),
+            })
+        })
+        .collect()
+}
+
 /// One visible link: the absolute rect of the line it sits on, and its
 /// URL.
 #[derive(Debug, Clone, PartialEq)]
@@ -156,15 +264,33 @@ pub struct MarkdownLink {
     pub url: String,
 }
 
+/// A pixel-backend-only companion to [`MarkdownLayout::rows`]: the
+/// [`MessageList`] the rendered markdown lines became, and the
+/// [`MessageListLayout`] it resolved against the widget's (padded)
+/// rect via [`MessageList::layout_scaled`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarkdownRows {
+    pub list: MessageList,
+    pub layout: MessageListLayout,
+}
+
 /// [`Primitive::Layout`] for [`Markdown`]: the composed display's layout
 /// and the visible links.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct MarkdownLayout {
-    /// The composed [`TextDisplay`]'s own layout.
+    /// The composed [`TextDisplay`]'s own layout. Populated on every
+    /// backend — a cell grid paints through it directly; a pixel grid
+    /// still uses its `area`/`body` for this widget's own geometry (sub
+    /// regions, hit-test fallbacks) even though [`Self::rows`] is what
+    /// actually paints there.
     pub display: TextDisplayPrimitiveLayout,
     /// One entry per visible line carrying a link, top to bottom.
     pub links: Vec<MarkdownLink>,
+    /// `Some` on a pixel grid (GTK and, through the same shared
+    /// painter, macOS and Win), `None` on a cell grid — see this
+    /// widget's own module doc.
+    pub rows: Option<MarkdownRows>,
 }
 
 impl MarkdownLayout {
@@ -203,8 +329,13 @@ impl Primitive for Markdown {
         Some(&self.id)
     }
 
+    /// [`crate::FontRole::Chrome`] — a markdown document is prose, not
+    /// code, by default. A pixel-backend fenced-code-block row opts
+    /// into [`crate::FontRole::Editor`] on its own, per row
+    /// ([`markdown_rows_from_rendered`]); a cell grid has one font and
+    /// is unaffected either way (see [`crate::WithFontRole`]'s own doc).
     fn font_role(&self) -> crate::FontRole {
-        crate::FontRole::Editor
+        crate::FontRole::Chrome
     }
 
     fn measure(
@@ -232,12 +363,37 @@ impl Primitive for Markdown {
     ///
     /// The display lays out in this widget's own [`Primitive::font_role`]
     /// rather than the plain display's chrome default, so its rows sit on
-    /// the pitch of the font they paint in.
+    /// the pitch of the font they paint in. On a pixel grid this is also
+    /// where [`MarkdownLayout::rows`] gets built — see this widget's own
+    /// module doc — with links re-derived from that row layout instead
+    /// of from the display's, so link hits always agree with what pixel
+    /// paint actually painted.
     fn layout(&self, ctx: &crate::primitive::LayoutCtx, rect: Rect) -> MarkdownLayout {
         let wrap_width = tui_wrap_width(ctx, rect);
         let (display, rendered) = self.display_at(&Theme::default(), wrap_width);
         let display = crate::WithFontRole::new(display, self.font_role());
         let display_layout = Primitive::layout(&display, ctx, rect);
+
+        if matches!(ctx.units(), Units::Pixels) {
+            let base_line_height = ctx.line_height.max(1.0);
+            let padded = markdown_padded_rect(rect, base_line_height);
+            let list = MessageList {
+                id: self.id,
+                rows: markdown_rows_from_rendered(&rendered, &Theme::default()),
+                scroll_top: self.scroll_offset,
+            };
+            let rows_layout = list.layout_scaled(padded, base_line_height);
+            let links = markdown_links_from_rows(&rendered, &rows_layout);
+            return MarkdownLayout {
+                display: display_layout,
+                links,
+                rows: Some(MarkdownRows {
+                    list,
+                    layout: rows_layout,
+                }),
+            };
+        }
+
         let body = display_layout.body;
         let links = display_layout
             .layout
@@ -262,6 +418,7 @@ impl Primitive for Markdown {
         MarkdownLayout {
             display: display_layout,
             links,
+            rows: None,
         }
     }
 
@@ -271,6 +428,30 @@ impl Primitive for Markdown {
         surface: &mut dyn crate::paint_surface::PaintSurface,
         env: &crate::PaintEnv,
     ) {
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        if let Some(rows) = &layout.rows {
+            // Re-render with `env`'s real theme (layout built the rows
+            // against `Theme::default()`, same as the cell-grid branch
+            // below re-renders `display`) — the row count/order is a
+            // deterministic function of `self.source` alone, so
+            // `rows.layout`'s already-resolved geometry still matches.
+            let rendered = render_markdown_to_styled(&self.source, env.theme());
+            let repainted = MessageList {
+                id: self.id,
+                rows: markdown_rows_from_rendered(&rendered, env.theme()),
+                scroll_top: self.scroll_offset,
+            };
+            crate::primitives::message_list::native_surface_paint::paint(
+                &repainted,
+                surface,
+                &rows.layout,
+            );
+            return;
+        }
         let (display, _) = self.display(env.theme());
         Primitive::paint(&display, &layout.display, surface, env);
     }
@@ -346,15 +527,33 @@ impl Interactive for Markdown {
                 return Handled::Event(MarkdownAction::LinkClicked(link.url.clone()));
             }
         }
+
+        if let Some(rows) = &layout.rows {
+            // Pixel grid: route through the composed `MessageList`'s own
+            // wheel math against `rows.layout` — the variable-row-height
+            // stack pixel paint actually painted — rather than
+            // `TextDisplay`'s unwrapped, uniform-height one, so a wheel
+            // notch scrolls by exactly the rows paint agrees it scrolled
+            // by. `MarkdownAction::Display` keeps the same wire shape
+            // either way: `MessageListEvent::Scrolled::scroll_top` is the
+            // same row index `TextDisplayEvent::Scrolled::new_offset` is.
+            return match rows.list.handle(&mut (), event, &rows.layout, cx) {
+                Handled::Event(MessageListEvent::Scrolled { scroll_top, .. }) => {
+                    Handled::Event(MarkdownAction::Display(TextDisplayEvent::Scrolled {
+                        new_offset: scroll_top,
+                    }))
+                }
+                Handled::Consumed => Handled::Consumed,
+                Handled::Ignored => Handled::Ignored,
+            };
+        }
+
         // `layout.display.area` is the rect `Primitive::layout` resolved
         // this widget's wrap width from; re-deriving it here from the
         // same area (rather than from `cx.units()` alone) keeps the
         // `TextDisplay` routing scroll/key events the same row count the
         // one that was actually painted.
-        let wrap_width = match cx.units() {
-            Units::Cells => Some(layout.display.area.width.max(0.0) as usize),
-            Units::Pixels => None,
-        };
+        let wrap_width = Some(layout.display.area.width.max(0.0) as usize);
         let (display, _) = self.display_at(&Theme::default(), wrap_width);
         match display.handle(state, event, &layout.display, cx) {
             Handled::Event(event) => Handled::Event(MarkdownAction::Display(event)),
@@ -379,11 +578,26 @@ mod tests {
     }
 
     fn run(md: &Markdown, layout: &MarkdownLayout, event: RoutedEvent) -> Handled<MarkdownAction> {
+        run_in(md, layout, event, Units::Cells)
+    }
+
+    fn run_in(
+        md: &Markdown,
+        layout: &MarkdownLayout,
+        event: RoutedEvent,
+        units: Units,
+    ) -> Handled<MarkdownAction> {
         let mut state = TextDisplayState::default();
-        crate::compose::widget_host::with_cx(md.id, crate::primitive::Units::Cells, |cx| {
+        crate::compose::widget_host::with_cx(md.id, units, |cx| {
             md.handle(&mut state, &event, layout, cx)
         })
         .0
+    }
+
+    /// A pixel-grid `LayoutCtx` — `line_height > 1.0` is what
+    /// [`crate::primitive::LayoutCtx::units`] reads as [`Units::Pixels`].
+    fn pixel_ctx() -> LayoutCtx<'static> {
+        LayoutCtx::new(16.0, 8.0, false)
     }
 
     #[test]
@@ -434,6 +648,102 @@ mod tests {
             run(&md, &layout, wheel),
             Handled::Event(MarkdownAction::Display(TextDisplayEvent::Scrolled {
                 new_offset: 1
+            }))
+        );
+    }
+
+    #[test]
+    fn pixel_layout_gives_a_heading_row_a_taller_box_than_a_body_row() {
+        let md = md();
+        let layout = Primitive::layout(&md, &pixel_ctx(), Rect::new(0.0, 0.0, 400.0, 400.0));
+        let rows = layout.rows.expect("a pixel-grid layout carries rows");
+        // Row 0 is the `# Title` heading (scale 2.0); row 2 is `plain
+        // line` (scale 1.0, body) — see `md()`'s source.
+        let heading = rows
+            .layout
+            .visible_rows
+            .iter()
+            .find(|r| r.idx == 0)
+            .unwrap();
+        let body = rows
+            .layout
+            .visible_rows
+            .iter()
+            .find(|r| r.idx == 2)
+            .unwrap();
+        assert!(
+            heading.bounds.height > body.bounds.height,
+            "heading {} vs body {}",
+            heading.bounds.height,
+            body.bounds.height
+        );
+    }
+
+    #[test]
+    fn pixel_a_press_on_a_link_below_several_headings_hits_where_it_painted() {
+        let md = Markdown::new(
+            WidgetId::new("md"),
+            "# H1\n\n## H2\n\n### H3\n\nsee [docs](https://example.com/docs)\n",
+        );
+        let layout = Primitive::layout(&md, &pixel_ctx(), Rect::new(0.0, 0.0, 400.0, 400.0));
+        assert_eq!(layout.links.len(), 1);
+        let link = layout.links[0].bounds;
+        let press = |y: f32| RoutedEvent::Pointer {
+            kind: PointerKind::Down(MouseButton::Left),
+            sub: None,
+            local: Point::new(link.x + 1.0, y),
+            mods: Default::default(),
+        };
+        assert_eq!(
+            run_in(&md, &layout, press(link.y), Units::Pixels),
+            Handled::Event(MarkdownAction::LinkClicked(
+                "https://example.com/docs".into()
+            ))
+        );
+        assert!(!matches!(
+            run_in(&md, &layout, press(0.0), Units::Pixels),
+            Handled::Event(MarkdownAction::LinkClicked(_))
+        ));
+    }
+
+    #[test]
+    fn pixel_fenced_code_block_rows_use_the_editor_font_role_body_text_does_not() {
+        let md = Markdown::new(
+            WidgetId::new("md"),
+            "body line\n\n```rust\nfn main() {}\n```\n",
+        );
+        let layout = Primitive::layout(&md, &pixel_ctx(), Rect::new(0.0, 0.0, 400.0, 400.0));
+        let rows = layout.rows.expect("a pixel-grid layout carries rows");
+        assert_eq!(rows.list.rows[0].font_role, FontRole::Chrome, "body line");
+        assert!(
+            rows.list
+                .rows
+                .iter()
+                .skip(1)
+                .any(|r| r.font_role == FontRole::Editor),
+            "the fenced block's own lines must be editor-font rows"
+        );
+    }
+
+    #[test]
+    fn pixel_wheel_scrolls_through_the_composed_message_list() {
+        let mut md = md();
+        md.source = (0..40).map(|i| format!("line {i}\n\n")).collect();
+        let layout = Primitive::layout(&md, &pixel_ctx(), Rect::new(0.0, 0.0, 400.0, 80.0));
+        let wheel = RoutedEvent::Wheel {
+            dx: 0.0,
+            dy: -1.0,
+            local: Point::new(1.0, 1.0),
+            mods: Default::default(),
+        };
+        // `MessageList`'s own wheel notch is 3 rows (unlike
+        // `TextDisplay`'s 1-row notch the cell-grid test above exercises
+        // through `md().handle`) — this is the composed-`MessageList`
+        // row-stack math, not a re-derivation of `TextDisplay`'s.
+        assert_eq!(
+            run_in(&md, &layout, wheel, Units::Pixels),
+            Handled::Event(MarkdownAction::Display(TextDisplayEvent::Scrolled {
+                new_offset: 3
             }))
         );
     }

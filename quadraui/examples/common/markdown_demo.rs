@@ -6,22 +6,26 @@
 //! link click to it the same way a real host would. The document is long
 //! and deliberately wide enough to exercise:
 //!
-//! - a heading, rendered bold on one row;
+//! - two headings (`# Markdown widget demo`, `## See also`) at different
+//!   scales;
 //! - a nested bullet list (three levels, a different marker glyph per
 //!   level);
 //! - a pipe table (aligned columns, bold header, box-drawing borders —
 //!   never the raw `|---|` separator line);
+//! - a fenced code block;
 //! - a long paragraph that word-wraps at the widget's own width and
 //!   re-wraps on resize;
-//! - a link, clickable through [`UiEvent::RichTextLinkClicked`];
+//! - a link, below both headings, clickable through
+//!   [`UiEvent::RichTextLinkClicked`];
 //! - a distinctive last line, so scrolling to the bottom of the document
 //!   is visibly verifiable.
 //!
 //! The same `AppLogic` drives every backend; the per-backend runner files
 //! are ~3 lines each. On TUI the document is pre-wrapped to the terminal's
-//! own column width (`Markdown`'s own story — see
-//! `quadraui::primitives::markdown`'s module doc); on GTK it paints
-//! unwrapped today (a separate widget change).
+//! own column width; on GTK (and, through the same shared painter, macOS
+//! and Win) headings paint at their scaled size in rows tall enough for
+//! them, body text in the proportional UI font and the fenced block in
+//! the editor font — see `quadraui::primitives::markdown`'s module doc.
 //!
 //! - mouse wheel — scroll (the widget is reached by pointer, not focus)
 //! - click the link — reports `UiEvent::RichTextLinkClicked`
@@ -50,6 +54,12 @@ word boundaries rather than mid-word.
 |---|---|
 | alpha  | 1     |
 | beta   | 2     |
+
+```rust
+fn main() {}
+```
+
+## See also
 
 See [the quadraui repo](https://example.com/quadraui) for more.
 

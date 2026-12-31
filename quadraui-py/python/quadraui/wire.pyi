@@ -845,6 +845,9 @@ class Float(TypedDict):
     id: WidgetId
     transparent: NotRequired[bool]  # Skip the background fill entirely, leaving a border-only (when `border` is set) overlay through which whatever is already painted underneath shows.
 
+# Which font a primitive paints in.
+FontRole = Literal['Chrome', 'Editor', 'Icon', 'ChromeBold']
+
 FontWeightValue = Literal['normal', 'bold']
 
 class Form(TypedDict):
@@ -1359,6 +1362,7 @@ class MessageListEvent(TypedDict):
 class MessageRow(TypedDict):
     """A single row in a `MessageList`."""
     fg: Color
+    font_role: NotRequired[FontRole]  # Which font this row's text paints in on a pixel backend — `crate::FontRole::Chrome` (the default) for prose, `crate::FontRole::Editor` for a row that is fenced-code-block content.
     indent: NotRequired[float]  # Left-indent offset in surface units (cells / pixels).
     scale: NotRequired[float]  # Font-scale multiplier (`1.0` = body, `2.0`/`1.5`/`1.2` for H1/H2/H3).
     spans: NotRequired[List[StyledSpan]]  # Per-span rich styling.
