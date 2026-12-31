@@ -435,7 +435,7 @@ Pick the backends you ship; `terminal` is independent of them.
 
 ## What's in the box
 
-**60 primitive modules**, one each under `quadraui/src/primitives/`.
+**61 primitive modules**, one each under `quadraui/src/primitives/`.
 Each is a widget: a declarative description that implements `Primitive`
 and `Interactive`, painted on every backend by that one implementation.
 The exceptions are the two shared-math modules `layout_metrics` and
@@ -451,7 +451,8 @@ widget of their own. Among them:
   `PaintSurface` seam).
 - Chrome: `TabBar`, `StatusBar`, `MenuBar`, `ActivityBar`, `Toolbar`,
   `CommandCenter`, `Scrollbar`.
-- Containers: `Split`, `SplitTree`, `SidebarPanel`, `MultiSectionView`.
+- Containers: `Split`, `SplitTree`, `SidebarPanel`, `MultiSectionView`,
+  `Container` (arbitrary children behind a Row/Column/Grid flow).
 - Overlays: `Dialog`, `Palette`, `ContextMenu`, `Tooltip`, `Float`
   (anchored overlay above the main layout, stacked via `ModalStack`
   with focus vs. non-focus floats), `Completions`, `FindReplace`,
