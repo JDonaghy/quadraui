@@ -653,7 +653,7 @@ export function Scroll(content: Renderable, options: ScrollOptions = {}): Node {
   return sized({ kind: "scroll", id, callbacks: {}, children: { content }, build }, options);
 }
 
-interface TabSpec {
+export interface TabSpec {
   content: Renderable;
   title: string;
   id?: string;

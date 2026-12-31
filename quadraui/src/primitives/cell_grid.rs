@@ -97,7 +97,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "tui")]
 pub(crate) mod paint_cells;
 
-mod keymap_edit;
+pub(crate) mod keymap_edit;
 pub use keymap_edit::{CellEditKeymap, KeymapEditSlot};
 
 fn default_true() -> bool {

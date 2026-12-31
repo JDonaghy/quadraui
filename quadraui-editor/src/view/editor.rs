@@ -494,6 +494,25 @@ impl Editor {
         }
     }
 
+    /// Drains every key chord `view`'s active keymap declined since the
+    /// last call — [`Keymap::last_key_outcome`]'s own
+    /// [`quadraui_text::KeyOutcome::Unhandled`], recorded by
+    /// [`Self::drive_view_keymap`] for a typed key, a mapping's own
+    /// `Rhs::Keys` replay and each step of a macro/dot-repeat replay
+    /// alike. Each entry is one chord in the order it was reported —
+    /// usually one key (an unbound `K`), occasionally more (`ZZ`, `ZQ`).
+    /// A key [`Self::dispatch_key`]'s own mapping-table buffering is
+    /// still waiting on, or one a host-owned prompt
+    /// ([`Keymap::host_may_open_prompt`]) intercepted before it ever
+    /// reached the keymap, never appears here: only a key the keymap
+    /// itself actually saw and declined does.
+    pub fn take_unhandled_keys(&mut self, view: ViewId) -> Vec<Vec<(Key, Modifiers)>> {
+        self.views
+            .get_mut(&view)
+            .map(|v| std::mem::take(&mut v.unhandled_keys))
+            .unwrap_or_default()
+    }
+
     /// [`Self::handle_key_stepped`]/[`Self::step_replay`]'s shared body:
     /// syncs the viewport in, runs `f` against `view`'s keymap, copies the
     /// scroll position back, propagates the edits and applies default
@@ -546,6 +565,11 @@ impl Editor {
             doc.set_cursor_state(Some((view.0, v.selections.clone())));
             effects
         });
+        if let Some(v) = self.views.get_mut(&view) {
+            if let quadraui_text::KeyOutcome::Unhandled(chord) = v.keymap.last_key_outcome() {
+                v.unhandled_keys.push(chord);
+            }
+        }
         let restores_a_snapshot = effects
             .iter()
             .any(|e| matches!(e, Effect::Undo { .. } | Effect::Redo { .. }));
@@ -1341,6 +1365,34 @@ mod tests {
             editor.view(view).unwrap().selections().primary().head,
             Pos::new(1, 0)
         );
+    }
+
+    /// `ZZ` (a dead end in vim's own grammar: `quadraui-vim` only binds
+    /// `ZZ`/`ZQ` for a host to interpret itself) reports as one two-key
+    /// chord through [`Editor::take_unhandled_keys`], not once per key —
+    /// `Z` alone is still [`quadraui_text::KeyOutcome::Pending`], so only
+    /// the second key's own call appends anything. A plain `x` right
+    /// after reports nothing at all.
+    #[test]
+    fn an_unhandled_chord_is_reported_once_through_take_unhandled_keys() {
+        let mut editor = Editor::new();
+        let doc = editor.open_document("hi", UndoKind::Linear);
+        let view = editor.new_view(doc, Box::new(VimKeymap::new(VimHostContext::default())));
+        let mut host = NullHost;
+
+        editor.handle_key(&mut host, view, Key::Char('Z'), Modifiers::default());
+        assert_eq!(editor.take_unhandled_keys(view), Vec::<Vec<_>>::new());
+        editor.handle_key(&mut host, view, Key::Char('Z'), Modifiers::default());
+        assert_eq!(
+            editor.take_unhandled_keys(view),
+            vec![vec![
+                (Key::Char('Z'), Modifiers::default()),
+                (Key::Char('Z'), Modifiers::default())
+            ]]
+        );
+        // Draining clears it, and a consumed key after adds nothing new.
+        editor.handle_key(&mut host, view, Key::Char('x'), Modifiers::default());
+        assert_eq!(editor.take_unhandled_keys(view), Vec::<Vec<_>>::new());
     }
 
     /// Same cross-document setup as the exact-mark test above, but with

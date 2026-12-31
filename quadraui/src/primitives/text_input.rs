@@ -517,11 +517,12 @@ impl TextInputMetrics {
 }
 
 /// Border (1 cell/px) + horizontal padding (1 char column) inset shared by
-/// [`TextInput::layout`] (which uses it to compute `content_bounds`) and
+/// [`TextInput::layout`] (which uses it to compute `content_bounds`),
 /// [`TextInput::content_cols`] (which uses it to compute a pre-wrap column
-/// budget) — kept as one function so the two computations can't drift
-/// apart.
-fn content_x_inset(char_w: f32) -> f32 {
+/// budget), and [`crate::compose::chat`] (which uses it to line up the
+/// hint line with the box's content) — kept as one function so those
+/// computations can't drift apart.
+pub(crate) fn content_x_inset(char_w: f32) -> f32 {
     let border = 1.0;
     let pad_x = char_w;
     border + pad_x

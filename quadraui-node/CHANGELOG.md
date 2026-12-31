@@ -17,6 +17,12 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Added
 
+- `App`'s `AppOptions.onWindowClose` and `App.setOnWindowClose`: an app can
+  now veto a `WindowClose` event (returning `true`) to keep the window open
+  -- e.g. to confirm via `App.confirm`/`App.showDialog` before calling
+  `App.quit()` -- instead of the window always closing regardless of what
+  `AppOptions.onEvent` returned for it. With no handler registered the
+  window still closes exactly as before (#4085).
 - `QuiApp.cellStyle(x, y)` and the test harness's `Harness.cellStyle(x, y)`
   / `Harness.styleOf(text)`: the per-cell colour readback `cellColors`
   already gave, plus the glyph and ratatui's own text modifiers (`bold`,
@@ -46,6 +52,13 @@ fragment step for this package (that mechanism, and
   so a registered handler (e.g. an Edit > Paste menu action) can read the
   system clipboard without the native-borrow error calling `QuiApp`'s own
   clipboard methods directly from inside a handler raises (#3931).
+- `ShellOptions.config` (`@quadraui/node/app`) is typed as
+  `ShellConfigDescriptor` instead of `Record<string, unknown>`, so a typo'd
+  or misspelt field is a compile error instead of a runtime one. `TabSpec`
+  (returned by `Tab(...)`) and `progress` (the sanctioned wake for an
+  out-of-band state change such as a poller) are now exported from
+  `@quadraui/node/app` itself, not only from the deep `@quadraui/node/app/runtime`
+  path (#3752).
 
 ### Fixed
 
@@ -68,6 +81,9 @@ fragment step for this package (that mechanism, and
   from the `showOverlay` call itself, instead of only once a later,
   unrelated `step()` applies the queued action and raises
   `DecodeFailedError` (#3699).
+- The test harness's `Tab.title` now also reads a raw `tab_bar` leaf's
+  `label` field, falling back to it when `title` is absent, instead of
+  always returning an empty string for a `TabItem` wire entry (#3703).
 
 ## [0.26.0] - 2026-12-28
 ### Added

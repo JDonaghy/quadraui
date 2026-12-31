@@ -214,7 +214,14 @@ A `UiEvent` the app's event callback receives takes one of two JSON shapes:
 
 1. **Bare string** -- `WindowClose`, `DisplaysChanged`, and
    `ContextMenuDismissed` carry no payload at all, so they're the literal
-   JSON string `"WindowClose"` etc., not an object.
+   JSON string `"WindowClose"` etc., not an object. `WindowClose` is also the
+   one event a handler's return value can veto: a raw `QuiApp.setHandler`
+   (or `quadraui-py`'s `App._dispatch`) returning `true` keeps the window
+   open instead of ending the run, the opposite of every other event's
+   no-opinion default (`quadraui_binding_core::host::window_close_reaction`).
+   `@quadraui/node`'s typed `App` layer exposes this as
+   `AppOptions.onWindowClose`/`App.setOnWindowClose` rather than a raw
+   `true`/`false` return from `onEvent`.
 2. **Single-key tagged object** -- every other variant is
    `{"<Tag>": <payload>}`, optionally alongside a sibling `"hit"` key (the
    hit-tested sub-region a pointer landed on, when the binding attached one

@@ -234,6 +234,37 @@ test("a hidden tab is invisible to a query until asked for", () => {
   );
 });
 
+// A raw `tab_bar` leaf (the wire-typed node, `TabBar.tabs` entries) carries
+// its text in `label`, not `title` -- unlike a composed `Tabs`/`Tab` node,
+// whose `TabItem` wire payload is keyed `title`. `Tab.title` falls back to
+// `label` so a `tab_bar` leaf's titles are queryable the same way.
+function rawTabBar(id: string, labels: string[], activeIndex: number) {
+  return {
+    kind: "tab_bar",
+    id,
+    callbacks: {},
+    children: {},
+    layout: { size: { Fixed: 16 } },
+    build: (nodeId: string) => ({
+      id: nodeId,
+      tab_bar: {
+        id: nodeId,
+        tabs: labels.map((label, i) => ({ label, is_active: i === activeIndex, is_closable: true })),
+      },
+    }),
+  };
+}
+
+test("a raw tab_bar leaf's tab titles read from its label, not title", () => {
+  const app = new App(40, 4, { view: () => Column([rawTabBar("bar", ["aa", "bb"], 0), Text("BODY")]) });
+  const h = harness(app);
+
+  assert.deepEqual(
+    h.find({ id: "bar" }).tabs.map((tab: any) => tab.title),
+    ["aa", "bb"],
+  );
+});
+
 // --- acting ------------------------------------------------------------------
 
 test("row actions dispatch the event each gesture delivers", () => {

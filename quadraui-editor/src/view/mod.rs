@@ -91,6 +91,14 @@ pub struct View {
     /// position/scroll for a paint or a motion, not a state change of
     /// its own).
     pub(crate) wrap_cache: RefCell<WrapCache>,
+    /// Every key chord [`Keymap::last_key_outcome`] reported as
+    /// [`quadraui_text::KeyOutcome::Unhandled`] for this view since
+    /// [`Editor::take_unhandled_keys`] was last called, in the order
+    /// they were dispatched — [`Editor::drive_view_keymap`] is the one
+    /// place that appends to this, so a typed key, a mapping's own
+    /// `Rhs::Keys` replay and a macro/dot-repeat replay step all report
+    /// here the same way.
+    pub(crate) unhandled_keys: Vec<Vec<(quadraui_text::Key, quadraui_text::Modifiers)>>,
 }
 
 impl View {
@@ -111,6 +119,7 @@ impl View {
             linebreak: false,
             replay_undo_open: false,
             wrap_cache: RefCell::new(WrapCache::default()),
+            unhandled_keys: Vec::new(),
         }
     }
 
