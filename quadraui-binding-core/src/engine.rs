@@ -1775,32 +1775,14 @@ impl InteractionEngine {
         at: Point,
         backend: &mut dyn Backend,
     ) {
-        self.open_context_menu_anchored(
-            items,
-            Rect::new(at.x, at.y, 0.0, 0.0),
-            ContextMenuPlacement::AnchorPoint,
-            backend,
-        );
+        let anchor = Rect::new(at.x, at.y, 0.0, 0.0);
+        self.open_context_menu_at(items, anchor, ContextMenuPlacement::AnchorPoint, backend);
     }
 
-    /// Rect-anchor variant of [`Self::open_context_menu`]: `anchor` is the
-    /// trigger element's own bounds (e.g. a toolbar button's rect) rather
-    /// than a single point, and `placement` (`Below`/`Above`) opens the
-    /// menu flush against the trigger's bottom or top edge, auto-flipping
-    /// to the other side when there's no room -- see
-    /// [`quadraui::ContextMenu::layout_at`] and
-    /// [`ContextMenuController::open_at`].
+    /// [`Self::open_context_menu`] anchored to a trigger rect (e.g. a toolbar
+    /// button): `placement` `Below`/`Above` opens flush against that edge,
+    /// flipping when there's no room ([`ContextMenuController::open_at`]).
     pub fn open_context_menu_at(
-        &mut self,
-        items: Vec<ContextMenuItem>,
-        anchor: Rect,
-        placement: ContextMenuPlacement,
-        backend: &mut dyn Backend,
-    ) {
-        self.open_context_menu_anchored(items, anchor, placement, backend);
-    }
-
-    fn open_context_menu_anchored(
         &mut self,
         items: Vec<ContextMenuItem>,
         anchor: Rect,
