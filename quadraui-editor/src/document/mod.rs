@@ -845,11 +845,26 @@ impl Document {
             match syntax.apply_edit(&edit) {
                 Ok(SyntaxReparseOutcome::Incremental {
                     edit: input_edit, ..
+                })
+                // A cancelled (stale) parse still reports the same
+                // `InputEdit` an uncancelled one would have — `tree.edit()`
+                // already applied it, so it is just as exact to record
+                // here for a later `Self::restore` replay as it would
+                // have been had the parse not been cancelled; staleness
+                // only affects whether *highlights* are current, not
+                // whether this recorded edit is.
+                | Ok(SyntaxReparseOutcome::Stale {
+                    edit: Some(input_edit),
                 }) => {
                     self.pending_group_syntax_edits.push(input_edit);
                 }
                 Ok(SyntaxReparseOutcome::Unchanged) => {}
-                Ok(SyntaxReparseOutcome::Full) | Err(_) => {
+                // `Full` and a stale first parse (`edit: None` — nothing
+                // to diff against at all) record no `InputEdit`; same
+                // bucket as an error, for the same reason: this step's
+                // log can no longer be trusted to replay the edit exactly.
+                Ok(SyntaxReparseOutcome::Full | SyntaxReparseOutcome::Stale { edit: None })
+                | Err(_) => {
                     self.pending_group_syntax_edits_trustworthy = false;
                 }
             }
@@ -2208,7 +2223,19 @@ mod tests {
             }
 
             let mut doc = Document::from_text(&text, UndoKind::Linear);
-            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+            // This test is about the exact-edit-log undo fast path, not
+            // about `Syntax`'s own parse budget (covered on its own in
+            // `quadraui-syntax/tests/incremental.rs`'s `budget` module): a
+            // debug build is slow enough that the default budget can
+            // leave even this file's very first parse incomplete, and
+            // nothing drives it to completion here (no `EditorWidget` —
+            // see `Syntax::continue_parse`'s own doc for what that needs).
+            // Without a finished tree to diff against, every edit falls
+            // back to the slow whole-document path this test exists to
+            // rule out.
+            let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+            syntax.set_parse_budget(None);
+            doc.attach_syntax(syntax);
 
             let mid_line = text[..text.len() / 2].matches('\n').count();
             doc.apply(Edit::insert(pos(mid_line, 0), "    // x\n"))
