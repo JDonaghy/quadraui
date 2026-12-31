@@ -18856,7 +18856,7 @@ fn toolbar_stack_degrades_icon_only_then_flat() {
     );
 }
 
-// ── `TreeRow::actions` per-row buttons (`tui_tree_row_actions`) ───────────
+// ── `RowActionTree` per-row buttons (`tui_tree_row_actions`) ──────────────
 
 /// On startup (default `OnHover` visibility, no hover or selection yet)
 /// no row's pin action paints. Hovering a row reveals its own pin
