@@ -53,6 +53,7 @@ fn flat_rows(n: usize) -> Vec<TreeRow> {
             is_expanded: None,
             decoration: Decoration::Normal,
             edit: None,
+            actions: Vec::new(),
         })
         .collect()
 }
@@ -71,6 +72,7 @@ fn grouped_rows() -> Vec<TreeRow> {
             is_expanded: None,
             decoration: Decoration::Header,
             edit: None,
+            actions: Vec::new(),
         });
         for match_idx in 0..2 {
             rows.push(TreeRow {
@@ -82,6 +84,7 @@ fn grouped_rows() -> Vec<TreeRow> {
                 is_expanded: None,
                 decoration: Decoration::Normal,
                 edit: None,
+                actions: Vec::new(),
             });
         }
     }

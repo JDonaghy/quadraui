@@ -673,6 +673,8 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`Rect`](#wire-rect)
 - [`RenderFrameDict`](#wire-renderframedict)
 - [`RenderOutput`](#wire-renderoutput)
+- [`RowAction`](#wire-rowaction)
+- [`RowActionVisibility`](#wire-rowactionvisibility)
 - [`RowAlign`](#wire-rowalign)
 - [`ScrollAxis`](#wire-scrollaxis)
 - [`ScrollAxisValue`](#wire-scrollaxisvalue)
@@ -1038,6 +1040,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_ToolbarItemWidthFlex`](#wire-_toolbaritemwidthflex)
 - [`_TreeEventContextMenuRequested`](#wire-_treeeventcontextmenurequested)
 - [`_TreeEventKeyPressed`](#wire-_treeeventkeypressed)
+- [`_TreeEventRowAction`](#wire-_treeeventrowaction)
 - [`_TreeEventRowActivated`](#wire-_treeeventrowactivated)
 - [`_TreeEventRowClicked`](#wire-_treeeventrowclicked)
 - [`_TreeEventRowDoubleClicked`](#wire-_treeeventrowdoubleclicked)
@@ -3753,6 +3756,25 @@ What a render callback returns: a layout tree, or a flat frame with one optional
 
 Alias for `LayoutNode | RenderFrameDict`.
 
+<a id="wire-rowaction"></a>
+#### `RowAction`
+
+One clickable action at a `TreeRow`'s right edge (e.g. a sidebar's pin/unpin button), reported as `TreeEvent::RowAction` instead of activating, selecting, or expanding/collapsing the row.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `icon` | `Icon` | yes | Painted through the same glyph/fallback resolution every other `Icon` field uses — `Icon::fallback` is what a TUI cell grid paints. |
+| `id` | `string` | yes | Stable identifier reported back in `TreeEvent::RowAction` — an app distinguishes "pin" from "unpin" (or several actions on the same row) by this, not by position. |
+| `tooltip` | `string \| null` | no | Shown as a hover tooltip on backends that paint one (TUI has none to show it in). |
+| `visibility` | `RowActionVisibility` | no |  |
+
+<a id="wire-rowactionvisibility"></a>
+#### `RowActionVisibility`
+
+When a `RowAction`'s icon actually paints.
+
+Alias for `"OnHover" | "Always"`.
+
 <a id="wire-rowalign"></a>
 #### `RowAlign`
 
@@ -4728,6 +4750,7 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | `RowActivated` | `_TreeEventRowActivated` | Enter was pressed on the selected row (typically "open"). |
 | `ScrollChanged` | `_TreeEventScrollChanged` | A wheel, scrollbar or keyboard move scrolled the viewport: the app should store `scroll_offset` as the tree's new `TreeView::scroll_offset`. |
 | `ContextMenuRequested` | `_TreeEventContextMenuRequested` | Right-click on a row. |
+| `RowAction` | `_TreeEventRowAction` | A click landed on one of the row's `TreeRow::actions` buttons. |
 
 <a id="wire-treerow"></a>
 #### `TreeRow`
@@ -4736,6 +4759,7 @@ One visible row in a `TreeView`.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `actions` | `RowAction[]` | no | Clickable buttons at the row's right edge, before the badge — a sidebar's per-row pin/unpin or inline Git action. |
 | `badge` | `Badge \| null` | no | Right-aligned status indicator (e.g. |
 | `decoration` | `Decoration` | no |  |
 | `edit` | `TreeRowEditState \| null` | no | When `Some`, backends render an inline text input in place of `text` and `badge`. |
@@ -7324,6 +7348,14 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `key` | `string` | yes |  |
 | `modifiers` | `Modifiers` | yes |  |
+
+<a id="wire-_treeeventrowaction"></a>
+#### `_TreeEventRowAction`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `action_id` | `string` | yes |  |
+| `path` | `number[]` | yes |  |
 
 <a id="wire-_treeeventrowactivated"></a>
 #### `_TreeEventRowActivated`

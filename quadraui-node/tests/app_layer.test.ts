@@ -137,6 +137,41 @@ test("tree row click and toggle-expand dispatch to their own callback", () => {
   assert.deepEqual(toggled, [[0]]);
 });
 
+test("tree row action dispatches to onRowAction, not onClick or onToggleExpand", () => {
+  const clicked: unknown[] = [];
+  const toggled: unknown[] = [];
+  const acted: unknown[] = [];
+
+  const app = new App(20, 5, {
+    view: () =>
+      Tree(
+        [
+          {
+            path: [0],
+            indent: 0,
+            icon: null,
+            text: { spans: [] },
+            badge: null,
+            is_expanded: false,
+            actions: [{ id: "pin", icon: { glyph: "p", fallback: "P" }, tooltip: null, visibility: "Always" }],
+          },
+        ],
+        {
+          id: "t:tree",
+          onClick: (path: unknown, button: unknown) => clicked.push([path, button]),
+          onToggleExpand: (path: unknown) => toggled.push(path),
+          onRowAction: (path: unknown, actionId: string) => acted.push([path, actionId]),
+        },
+      ),
+  });
+
+  app.pushEvent({ Tree: ["t:tree", { RowAction: { path: [0], action_id: "pin" } }] });
+  app.step();
+  assert.deepEqual(acted, [[[0], "pin"]]);
+  assert.deepEqual(clicked, []);
+  assert.deepEqual(toggled, []);
+});
+
 test("table row double-clicked dispatches onActivate, not onSelect", () => {
   const activated: unknown[] = [];
   const selected: unknown[] = [];

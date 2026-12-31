@@ -309,6 +309,7 @@ fn tall_tree() -> TreeView {
                 is_expanded: Some(i % 2 == 0),
                 decoration: Decoration::Normal,
                 edit: None,
+                actions: Vec::new(),
             })
             .collect(),
         selection_mode: SelectionMode::Single,

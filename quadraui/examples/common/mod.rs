@@ -284,6 +284,13 @@ pub mod tooltip_demo;
     feature = "win",
     all(feature = "macos", target_os = "macos")
 ))]
+pub mod tree_row_actions_demo;
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub mod tree_table_text_transform_demo;
 #[cfg(any(
     feature = "gtk",

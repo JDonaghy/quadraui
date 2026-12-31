@@ -322,6 +322,7 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "SelectionSet": ("on_selection", lambda p: (p["paths"],)),
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["path"], p["position"])),
         "ScrollChanged": ("on_scroll", lambda p: (p["scroll_offset"],)),
+        "RowAction": ("on_row_action", lambda p: (p["path"], p["action_id"])),
     },
     "DataTable": {
         # `RowDoubleClicked`/`RowActivated`/`ContextMenuRequested`/

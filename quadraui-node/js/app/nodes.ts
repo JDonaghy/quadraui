@@ -910,6 +910,12 @@ export interface TreeOptions extends Omit<LayoutOptions, "style"> {
   onSelect?: (path: TreePath) => void;
   onSelection?: (paths: TreePath[]) => void;
   onContextMenu?: (path: TreePath, position: Point) => void;
+  /**
+   * Fires on `RowAction`: a click on one of that row's
+   * `TreeRowDescriptor.actions` buttons. The row itself is not
+   * activated, selected, or expanded/collapsed.
+   */
+  onRowAction?: (path: TreePath, actionId: string) => void;
   /** `onScroll(scrollOffset)` fires on `ScrollChanged` -- see `scrollOffset`'s own doc. */
   onScroll?: (scrollOffset: number) => void;
   /**
@@ -931,8 +937,9 @@ export interface TreeOptions extends Omit<LayoutOptions, "style"> {
  * `onActivate` on `RowDoubleClicked`; `onSelect` on `SelectionChanged`;
  * `onSelection(paths)` on `SelectionSet` (with `selectionMode: "Multi"`, a
  * Ctrl/Cmd or Shift click); `onContextMenu(path, position)` on
- * `ContextMenuRequested` (a right-click); `onScroll(scrollOffset)` on
- * `ScrollChanged` -- see `scrollOffset`'s own doc.
+ * `ContextMenuRequested` (a right-click); `onRowAction(path, actionId)` on
+ * `RowAction` (a click on a row's `actions` button); `onScroll(scrollOffset)`
+ * on `ScrollChanged` -- see `scrollOffset`'s own doc.
  *
  * With `window` set, the tree asks for more rows through
  * `onRowsRequested(start, count)` (`RowsRequested`), the same protocol
@@ -955,6 +962,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     onSelect,
     onSelection,
     onContextMenu,
+    onRowAction,
     onScroll,
     onRowsRequested,
   } = options;
@@ -981,6 +989,7 @@ export function Tree(rows: TreeRowDescriptor[], options: TreeOptions = {}): Node
     on_select: onSelect as AnyCallback | undefined,
     on_selection: onSelection as AnyCallback | undefined,
     on_context_menu: onContextMenu as AnyCallback | undefined,
+    on_row_action: onRowAction as AnyCallback | undefined,
     on_scroll: onScroll as AnyCallback | undefined,
     on_rows_requested: onRowsRequested as AnyCallback | undefined,
   });

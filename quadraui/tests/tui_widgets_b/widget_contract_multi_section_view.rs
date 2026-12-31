@@ -67,6 +67,7 @@ fn file_rows(n: usize) -> Vec<TreeRow> {
             is_expanded: None,
             decoration: Default::default(),
             edit: None,
+            actions: Vec::new(),
         })
         .collect()
 }

@@ -3458,6 +3458,7 @@ mod tests {
                         is_expanded: None,
                         decoration: Decoration::default(),
                         edit: None,
+                        actions: Vec::new(),
                     })
                     .collect(),
                 selection_mode: quadraui::SelectionMode::Single,

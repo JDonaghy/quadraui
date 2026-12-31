@@ -242,6 +242,7 @@ impl SidebarSearchApp {
                 is_expanded: Some(expanded),
                 decoration: Decoration::Header,
                 edit: None,
+                actions: Vec::new(),
             });
             if expanded {
                 for (mi, text) in matches.iter().enumerate() {
@@ -254,6 +255,7 @@ impl SidebarSearchApp {
                         is_expanded: None,
                         decoration: Decoration::Normal,
                         edit: None,
+                        actions: Vec::new(),
                     });
                 }
             }

@@ -1350,6 +1350,7 @@ mod tests {
             is_expanded: None,
             decoration,
             edit: None,
+            actions: Vec::new(),
         }
     }
 

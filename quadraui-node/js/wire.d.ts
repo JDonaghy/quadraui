@@ -1622,6 +1622,17 @@ export interface RenderFrameDict {
 /** What a render callback returns: a layout tree, or a flat frame with one optional descriptor per widget kind. */
 export type RenderOutput = LayoutNode | RenderFrameDict;
 
+/** One clickable action at a `TreeRow`'s right edge (e.g. a sidebar's pin/unpin button), reported as `TreeEvent::RowAction` instead of activating, selecting, or expanding/collapsing the row. */
+export interface RowAction {
+  icon: Icon; // Painted through the same glyph/fallback resolution every other `Icon` field uses — `Icon::fallback` is what a TUI cell grid paints.
+  id: string; // Stable identifier reported back in `TreeEvent::RowAction` — an app distinguishes "pin" from "unpin" (or several actions on the same row) by this, not by position.
+  tooltip?: string | null; // Shown as a hover tooltip on backends that paint one (TUI has none to show it in).
+  visibility?: RowActionVisibility;
+}
+
+/** When a `RowAction`'s icon actually paints. */
+export type RowActionVisibility = "OnHover" | "Always";
+
 /** How an item-bearing `FieldKind`'s items (`ToggleGroup` / `ButtonRow` / `SegmentedControl` / `Toolbar`) pack within their row's available width — the space between `items_start_x` (from the field's `FormFieldMeasure`) and the row's right edge. Set on `FormSpacing::row_align` as the form-wide default, or on `FormField::row_align` to override a single field. */
 export type RowAlign = "Start" | "Center" | "End" | "Stretch";
 
@@ -2184,10 +2195,11 @@ export interface ToolbarOverflowPriorityEntry {
 export type ToolbarVAlign = "Top" | "Center" | "Bottom";
 
 /** Events a `TreeView` emits back to the app. */
-export type TreeEvent = { RowClicked: _TreeEventRowClicked; } | { RowDoubleClicked: _TreeEventRowDoubleClicked; } | { RowToggleExpand: _TreeEventRowToggleExpand; } | { SelectionChanged: _TreeEventSelectionChanged; } | { KeyPressed: _TreeEventKeyPressed; } | { SelectionSet: _TreeEventSelectionSet; } | { RowRenameChanged: _TreeEventRowRenameChanged; } | { RowRenameCommitted: _TreeEventRowRenameCommitted; } | { RowRenameCancelled: _TreeEventRowRenameCancelled; } | { RowActivated: _TreeEventRowActivated; } | { ScrollChanged: _TreeEventScrollChanged; } | { ContextMenuRequested: _TreeEventContextMenuRequested; };
+export type TreeEvent = { RowClicked: _TreeEventRowClicked; } | { RowDoubleClicked: _TreeEventRowDoubleClicked; } | { RowToggleExpand: _TreeEventRowToggleExpand; } | { SelectionChanged: _TreeEventSelectionChanged; } | { KeyPressed: _TreeEventKeyPressed; } | { SelectionSet: _TreeEventSelectionSet; } | { RowRenameChanged: _TreeEventRowRenameChanged; } | { RowRenameCommitted: _TreeEventRowRenameCommitted; } | { RowRenameCancelled: _TreeEventRowRenameCancelled; } | { RowActivated: _TreeEventRowActivated; } | { ScrollChanged: _TreeEventScrollChanged; } | { ContextMenuRequested: _TreeEventContextMenuRequested; } | { RowAction: _TreeEventRowAction; };
 
 /** One visible row in a `TreeView`. */
 export interface TreeRow {
+  actions?: RowAction[]; // Clickable buttons at the row's right edge, before the badge — a sidebar's per-row pin/unpin or inline Git action.
   badge?: Badge | null; // Right-aligned status indicator (e.g.
   decoration?: Decoration;
   edit?: TreeRowEditState | null; // When `Some`, backends render an inline text input in place of `text` and `badge`.
@@ -3644,6 +3656,11 @@ export interface _TreeEventContextMenuRequested {
 export interface _TreeEventKeyPressed {
   key: string;
   modifiers: Modifiers;
+}
+
+export interface _TreeEventRowAction {
+  action_id: string;
+  path: number[];
 }
 
 export interface _TreeEventRowActivated {

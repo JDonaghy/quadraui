@@ -149,6 +149,7 @@ impl WindowApp {
                         is_expanded: None,
                         decoration: Default::default(),
                         edit: None,
+                        actions: Vec::new(),
                     })
                     .collect(),
                 selection_mode: SelectionMode::Single,

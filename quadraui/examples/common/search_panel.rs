@@ -84,6 +84,7 @@ impl SearchPanelApp {
                 is_expanded: Some(file.expanded),
                 decoration: quadraui::Decoration::Header,
                 edit: None,
+                actions: Vec::new(),
             });
             if file.expanded {
                 for (mi, m) in file.matches.iter().enumerate() {
@@ -109,6 +110,7 @@ impl SearchPanelApp {
                         is_expanded: None,
                         decoration: quadraui::Decoration::Normal,
                         edit: None,
+                        actions: Vec::new(),
                     });
                 }
             }
@@ -431,6 +433,8 @@ impl AppLogic for SearchPanelApp {
                                             }
                                         }
                                     }
+                                    // This demo's rows never set `actions`.
+                                    TreeViewHit::Action(..) => {}
                                     TreeViewHit::Empty => {
                                         self.last_message = "Empty area".into();
                                     }

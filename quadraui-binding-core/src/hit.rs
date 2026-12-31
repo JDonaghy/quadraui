@@ -731,6 +731,7 @@ mod tests {
                     is_expanded: None,
                     decoration: Decoration::Normal,
                     edit: None,
+                    actions: Vec::new(),
                 },
                 quadraui::TreeRow {
                     path: vec![1],
@@ -741,6 +742,7 @@ mod tests {
                     is_expanded: None,
                     decoration: Decoration::Normal,
                     edit: None,
+                    actions: Vec::new(),
                 },
             ],
             selection_mode: quadraui::SelectionMode::Single,

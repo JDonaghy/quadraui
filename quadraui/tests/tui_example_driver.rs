@@ -283,6 +283,8 @@ mod toast_actions_app;
 mod toast_app;
 #[path = "../examples/common/tooltip_demo.rs"]
 mod tooltip_demo;
+#[path = "../examples/common/tree_row_actions_demo.rs"]
+mod tree_row_actions_demo;
 #[path = "../examples/common/tree_table_text_transform_demo.rs"]
 mod tree_table_text_transform_demo;
 #[path = "../examples/common/tree_text_transform_demo.rs"]
@@ -384,6 +386,7 @@ use text_transform_demo::TextTransformDemo;
 use toast_actions_app::ToastActionsApp;
 use toast_app::ToastApp;
 use tooltip_demo::TooltipDemo;
+use tree_row_actions_demo::TreeRowActionsDemo;
 use tree_table_text_transform_demo::TreeTableTextTransformDemo;
 use tree_text_transform_demo::TreeTextTransformDemo;
 use wide_tab_bar_demo::WideTabBarDemo;
@@ -18851,4 +18854,70 @@ fn toolbar_stack_degrades_icon_only_then_flat() {
         driver.find_bounds("#").map(|b| b.y),
         "flat Cut paints on the bar's first row, beside Paste:\n{screen}"
     );
+}
+
+// ── `TreeRow::actions` per-row buttons (`tui_tree_row_actions`) ───────────
+
+/// On startup (default `OnHover` visibility, no hover or selection yet)
+/// no row's pin action paints. Hovering a row reveals its own pin
+/// button and no other row's; clicking it fires `RowAction`, flips that
+/// row's pinned state and leaves selection untouched.
+#[test]
+fn tree_row_actions_demo_shows_a_row_s_action_only_once_hovered() {
+    let mut driver = TuiDriver::new(TreeRowActionsDemo::new(), 40, 10);
+    let screen = driver.screen();
+    assert!(
+        !screen.contains("PIN"),
+        "no row is hovered or selected yet, so no pin button paints:\n{screen}"
+    );
+
+    let (_, main_y) = driver.find("main.rs").expect("main.rs visible");
+    driver.mouse_move(5.0, main_y);
+    assert!(
+        driver.screen_contains("PIN"),
+        "hovering main.rs reveals its pin button"
+    );
+    let (_, lib_y) = driver.find("lib.rs").expect("lib.rs visible");
+    assert!(
+        !driver
+            .styled_row(lib_y as u16)
+            .iter()
+            .map(|(c, _)| *c)
+            .collect::<String>()
+            .contains("PIN"),
+        "lib.rs is not hovered, so its pin button stays hidden"
+    );
+
+    let (pin_x, pin_y) = driver.find("PIN").expect("main.rs's pin button painted");
+    assert_eq!(pin_y, main_y, "the pin button paints on main.rs's row");
+    driver.click(pin_x, pin_y);
+
+    assert!(
+        driver.app().is_pinned(0),
+        "clicking the pin button pins main.rs"
+    );
+    assert!(!driver.app().is_pinned(1), "no other row was touched");
+}
+
+/// `v` switches every row's action to `Always`-shown, painting every
+/// row's pin button with no hover or selection needed.
+#[test]
+fn tree_row_actions_demo_v_shows_every_row_s_action() {
+    let mut driver = TuiDriver::new(TreeRowActionsDemo::new(), 40, 10);
+    driver.type_char('v');
+    assert!(driver.app().always_shown());
+    for label in ["main.rs", "lib.rs", "types.rs", "Cargo.toml", "README.md"] {
+        let (_, y) = driver
+            .find(label)
+            .unwrap_or_else(|| panic!("{label} visible"));
+        assert!(
+            driver
+                .styled_row(y as u16)
+                .iter()
+                .map(|(c, _)| *c)
+                .collect::<String>()
+                .contains("PIN"),
+            "{label}'s row shows its pin button with Always visibility"
+        );
+    }
 }

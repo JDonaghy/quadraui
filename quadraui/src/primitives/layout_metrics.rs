@@ -1819,6 +1819,7 @@ mod tests {
             is_expanded: Some(true),
             decoration: Decoration::Normal,
             edit: None,
+            actions: Vec::new(),
         }];
         tree
     }

@@ -59,6 +59,7 @@ impl CodiconTreeDemo {
                     is_expanded: expanded,
                     decoration: Decoration::Normal,
                     edit: None,
+                    actions: Vec::new(),
                 }
             };
         vec![
