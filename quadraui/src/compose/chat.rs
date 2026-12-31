@@ -652,6 +652,7 @@ impl Chat {
                                 indent: body_indent,
                                 spans: group,
                                 scale,
+                                font_role: crate::FontRole::Chrome,
                             });
                         }
                     }

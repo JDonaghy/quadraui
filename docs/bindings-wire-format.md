@@ -578,6 +578,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`FindReplacePanel`](#wire-findreplacepanel)
 - [`FindReplaceToggle`](#wire-findreplacetoggle)
 - [`Float`](#wire-float)
+- [`FontRole`](#wire-fontrole)
 - [`FontWeightValue`](#wire-fontweightvalue)
 - [`Form`](#wire-form)
 - [`FormEvent`](#wire-formevent)
@@ -2527,6 +2528,13 @@ Declarative description of a float.
 | `id` | `WidgetId` | yes |  |
 | `transparent` | `boolean` | no | Skip the background fill entirely, leaving a border-only (when `border` is set) overlay through which whatever is already painted underneath shows. |
 
+<a id="wire-fontrole"></a>
+#### `FontRole`
+
+Which font a primitive paints in.
+
+Alias for `"Chrome" | "Editor" | "Icon" | "ChromeBold"`.
+
 <a id="wire-fontweightvalue"></a>
 #### `FontWeightValue`
 
@@ -3272,6 +3280,7 @@ A single row in a `MessageList`.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `fg` | `Color` | yes |  |
+| `font_role` | `FontRole` | no | Which font this row's text paints in on a pixel backend — `crate::FontRole::Chrome` (the default) for prose, `crate::FontRole::Editor` for a row that is fenced-code-block content. |
 | `indent` | `number` | no | Left-indent offset in surface units (cells / pixels). |
 | `scale` | `number` | no | Font-scale multiplier (`1.0` = body, `2.0`/`1.5`/`1.2` for H1/H2/H3). |
 | `spans` | `StyledSpan[]` | no | Per-span rich styling. |

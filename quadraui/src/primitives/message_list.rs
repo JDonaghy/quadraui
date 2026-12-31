@@ -42,8 +42,13 @@ pub(crate) mod paint_cells;
 /// behaviour, preserving existing callers.  When `spans` is non-empty
 /// the rasteriser applies per-span fg/bold/italic and the per-row `scale`
 /// multiplier.
+///
+/// `#[non_exhaustive]`: construct via [`Self::new`]/[`Self::styled`] (or
+/// one of those plus a field-update struct literal), so a future field
+/// here is additive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct MessageRow {
     pub text: String,
     pub fg: Color,
@@ -56,10 +61,17 @@ pub struct MessageRow {
     pub spans: Vec<StyledSpan>,
     /// Font-scale multiplier (`1.0` = body, `2.0`/`1.5`/`1.2` for H1/H2/H3).
     /// Pixel backends paint a styled row's glyphs at this multiple of the
-    /// chrome font's size; TUI ignores it (terminal cells have no
-    /// variable character size).
+    /// chrome font's size and stack this row at that multiple of the
+    /// list's base row height ([`MessageList::layout_scaled`]); TUI
+    /// ignores it (terminal cells have no variable character size).
     #[serde(default = "MessageRow::default_scale")]
     pub scale: f32,
+    /// Which font this row's text paints in on a pixel backend —
+    /// [`crate::FontRole::Chrome`] (the default) for prose,
+    /// [`crate::FontRole::Editor`] for a row that is fenced-code-block
+    /// content. TUI has one font and ignores this, same as `scale`.
+    #[serde(default)]
+    pub font_role: crate::FontRole,
 }
 
 impl MessageRow {
@@ -73,6 +85,7 @@ impl MessageRow {
             indent,
             spans: Vec::new(),
             scale: 1.0,
+            font_role: crate::FontRole::Chrome,
         }
     }
 
@@ -89,6 +102,7 @@ impl MessageRow {
             indent,
             spans: styled.spans,
             scale,
+            font_role: crate::FontRole::Chrome,
         }
     }
 
@@ -177,12 +191,14 @@ pub struct VisibleMessageRow {
 /// Fully-resolved [`MessageList`] layout — the rows that ended up at
 /// least partially visible, plus the scroll offset actually used.
 ///
-/// This is a new, [`row_stack`]-based layout that [`MessageList::hit_test`]
-/// consumes; no rasteriser paints from it yet — `tui`, `gtk`, and the
-/// shared macOS/Windows `native_surface_paint::paint` all still walk
-/// `rows.iter().skip(scroll_top)` on their own, independent of this type.
-/// Migrating them onto it (so paint and layout genuinely can't drift) is
-/// follow-up work, not yet done.
+/// A [`row_stack`]-based layout both [`MessageList::hit_test`] and the
+/// shared GTK/macOS/Win painter (`native_surface_paint::paint`, below)
+/// walk — each visible row's [`VisibleMessageRow::bounds`] is what that
+/// painter paints into, so a row stacked at a non-uniform height via
+/// [`MessageList::layout_scaled`] paints exactly where it was laid out.
+/// The TUI cell painter (`paint_cells`) still walks `rows.iter()` on its
+/// own one-row-per-cell-line basis, independent of this type — a cell
+/// grid has no row-height question for this layout to answer.
 ///
 /// `#[non_exhaustive]`: a backend-returned value, never constructed by
 /// a consumer via struct literal (same convention as
@@ -283,6 +299,45 @@ impl MessageList {
         }
         MessageListHit::Empty
     }
+
+    /// Like [`Self::layout`], but each row's height is
+    /// `base_line_height` times `row.scale` (scale clamped to at least
+    /// `1.0`, so a row never shrinks below the base) instead of a
+    /// uniform `base_line_height` for every row.
+    ///
+    /// Pixel backends use this for content whose rows carry a real
+    /// [`MessageRow::scale`] — a markdown heading row gets a box tall
+    /// enough for its enlarged glyphs, rather than painting them
+    /// squeezed into (and centred within) a body-sized row.  A cell grid
+    /// has no notion of a taller row (every terminal cell is the same
+    /// size), so nothing on that backend calls this.
+    ///
+    /// Coordinate frame: **ABSOLUTE**, matching [`Self::layout`].
+    pub fn layout_scaled(&self, rect: Rect, base_line_height: f32) -> MessageListLayout {
+        let stacked = row_stack::layout_row_stack(
+            self.scroll_top,
+            None,
+            self.rows.len(),
+            rect.x,
+            rect.y,
+            rect.y + rect.height,
+            rect.width,
+            |i| (base_line_height * self.rows[i].scale.max(1.0), ()),
+        );
+        MessageListLayout {
+            visible_rows: stacked
+                .visible
+                .into_iter()
+                .map(|row| VisibleMessageRow {
+                    idx: row.idx,
+                    bounds: row.bounds,
+                })
+                .collect(),
+            resolved_scroll_offset: stacked.resolved_scroll_offset,
+            bounds: rect,
+            line_height: base_line_height,
+        }
+    }
 }
 
 // ── Widget contract ─────────────────────────────────────────────────
@@ -375,7 +430,7 @@ impl crate::primitive::Primitive for MessageList {
             feature = "win",
             all(feature = "macos", target_os = "macos")
         ))]
-        native_surface_paint::paint(self, surface, layout.bounds, layout.line_height);
+        native_surface_paint::paint(self, surface, layout);
         #[cfg(not(any(
             feature = "gtk",
             feature = "win",
@@ -444,29 +499,47 @@ impl crate::interactive::Interactive for MessageList {
 // ── PaintSurface paint ──────────────────────────────────────────────
 //
 // `paint` below is every pixel backend's `Primitive::paint` for a
-// `MessageList`. Each row paints its `spans` one run at a time with a
-// manual x-advance, falling back to flat `row.text` + `row.fg` when a row
-// has no spans. Per-span bold goes through
+// `MessageList`, and the one paint entry point a pixel-backend
+// `Markdown` layout reuses by building its own `MessageList`/
+// `MessageListLayout` pair and calling straight into it — see
+// `primitives::markdown`'s pixel paint path. Each visible row paints at
+// its own `VisibleMessageRow::bounds` (uniform from `MessageList::layout`,
+// variable from `MessageList::layout_scaled`), its `spans` one run at a
+// time with a manual x-advance, falling back to flat `row.text` +
+// `row.fg` when a row has no spans. Per-span bold goes through
 // [`PaintSurface::surface_draw_text_run_styled`]; a surface that takes
 // that verb's default drops the style rather than failing.
 //
+// A row whose `font_role` is [`crate::FontRole::Editor`] (a markdown
+// fenced-code-block line) paints through
+// [`PaintSurface::surface_draw_text_run_with_role`] instead, so it reads
+// in the user's editor font regardless of the ambient role the rest of
+// the widget paints in. That verb carries italic but not bold/underline
+// — acceptable here because renderer-produced code-block content is
+// never emphasis-parsed (see `compose::markdown::render_code_content`),
+// so no code-block span is ever bold or underlined in the first place.
+//
 // Not carried:
 //
-// - **Per-span italic / underline.** Passed through to
+// - **Per-span italic / underline on a `Chrome` row.** Passed through to
 //   `surface_draw_text_run_styled`; a surface adapter that does not wire
 //   an italic format or underline attribute drops them.
 // - **Underline on a scaled row.** A styled row whose `scale` is not
 //   `1.0` (a markdown heading) paints as one shaped line through
 //   [`PaintSurface::surface_draw_text_line`], with every span's run at
-//   `row.scale` times the chrome font's size, so the glyphs grow rather
+//   `row.scale` times the role font's size, so the glyphs grow rather
 //   than stretch. [`crate::paint_surface::TextRunStyle`] has no
 //   underline, so an underlined span on such a row paints without it.
-//   The row keeps the list's uniform `line_height`; the enlarged line is
-//   centred on it, as a heading row always has been.
+//   The row's own box is already `row.scale` times the base row height
+//   (see [`MessageList::layout_scaled`]), so the enlarged line fills it
+//   with no slack to centre into; a uniform-height layout
+//   ([`MessageList::layout`]) still centres it the way a heading row
+//   always has.
 //
-// **Zero-size guard**: `paint` takes no width and needs only
-// `line_height > 0.0`; `draw_primitive` clips the paint to the widget's
-// rect.
+// **Zero-size guard**: a row whose own `bounds.height` is `<= 0.0` is
+// skipped without touching `surface` — `MessageList::layout`/
+// `layout_scaled` never produce one, but an empty `visible_rows` (e.g.
+// `line_height <= 0.0`) naturally paints nothing.
 #[cfg(any(
     feature = "gtk",
     feature = "win",
@@ -474,33 +547,27 @@ impl crate::interactive::Interactive for MessageList {
 ))]
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
-    use super::MessageList;
+    use super::{MessageList, MessageListLayout};
     use crate::event::{Point, Rect};
     use crate::paint_surface::{PaintSurface, TextRunStyle};
+    use crate::FontRole;
 
-    /// Paint a [`MessageList`] into `rect` on `surface` — see the comment
-    /// above this module for what it carries. `rect.width` is unused (see the doc's "Zero-size
-    /// guard" note); only `rect.x`, `rect.y`, and `rect.height` (via
-    /// `rect.y + rect.height` as the bottom clip) matter.
-    ///
-    /// A `line_height <= 0.0` short-circuits to a no-paint call without
-    /// touching `surface` at all.
+    /// Paint `list` on `surface` at the row positions `layout` already
+    /// resolved — see the comment above this module for what it carries.
     pub(crate) fn paint(
         list: &MessageList,
         surface: &mut dyn PaintSurface,
-        rect: Rect,
-        line_height: f32,
+        layout: &MessageListLayout,
     ) {
-        if line_height <= 0.0 {
-            return;
-        }
-        let max_y = rect.y + rect.height;
-
-        for (i, row) in list.rows.iter().skip(list.scroll_top).enumerate() {
-            let ry = rect.y + i as f32 * line_height;
-            if ry + line_height > max_y {
-                break;
+        for visible in &layout.visible_rows {
+            if visible.bounds.height <= 0.0 {
+                continue;
             }
+            let Some(row) = list.rows.get(visible.idx) else {
+                continue;
+            };
+            let row_rect = visible.bounds;
+            let role = row.font_role;
 
             if !row.spans.is_empty() && (row.scale - 1.0).abs() > f32::EPSILON {
                 // ── Scaled styled path (heading rows) ───────────────────
@@ -516,40 +583,52 @@ pub(crate) mod native_surface_paint {
                     runs.push(run);
                 }
                 let (_, sh) = surface.surface_measure_text(&text);
-                let sy = ry + (line_height - sh * row.scale) / 2.0;
+                let sy = row_rect.y + (row_rect.height - sh * row.scale).max(0.0) / 2.0;
                 surface.surface_draw_text_line(
-                    Point::new(rect.x + row.indent, sy),
+                    Point::new(row_rect.x + row.indent, sy),
                     &text,
                     &runs,
-                    crate::FontRole::Chrome,
+                    role,
                 );
             } else if !row.spans.is_empty() {
                 // ── Styled path ─────────────────────────────────────────
-                let mut cursor_x = rect.x + row.indent;
+                let mut cursor_x = row_rect.x + row.indent;
                 for span in &row.spans {
                     let span_fg = span.fg.unwrap_or(row.fg);
                     let (sw, sh) = surface.surface_measure_text_styled(&span.text, span.bold);
-                    let sy = ry + (line_height - sh) / 2.0;
-                    surface.surface_draw_text_run_styled(
-                        Rect::new(cursor_x, sy, sw.max(1.0), sh.max(1.0)),
-                        &span.text,
-                        span_fg,
-                        span.bold,
-                        span.italic,
-                        span.underline,
-                        1.0,
-                    );
+                    let sy = row_rect.y + (row_rect.height - sh).max(0.0) / 2.0;
+                    let rect = Rect::new(cursor_x, sy, sw.max(1.0), sh.max(1.0));
+                    if role == FontRole::Editor {
+                        surface.surface_draw_text_run_with_role(
+                            rect,
+                            &span.text,
+                            span_fg,
+                            role,
+                            span.italic,
+                        );
+                    } else {
+                        surface.surface_draw_text_run_styled(
+                            rect,
+                            &span.text,
+                            span_fg,
+                            span.bold,
+                            span.italic,
+                            span.underline,
+                            1.0,
+                        );
+                    }
                     cursor_x += sw;
                 }
             } else {
                 // ── Flat path (unchanged from before spans were added) ───
                 let (sw, sh) = surface.surface_measure_text(&row.text);
-                let sy = ry + (line_height - sh) / 2.0;
-                surface.surface_draw_text_run(
-                    Rect::new(rect.x + row.indent, sy, sw.max(1.0), sh.max(1.0)),
-                    &row.text,
-                    row.fg,
-                );
+                let sy = row_rect.y + (row_rect.height - sh).max(0.0) / 2.0;
+                let rect = Rect::new(row_rect.x + row.indent, sy, sw.max(1.0), sh.max(1.0));
+                if role == FontRole::Editor {
+                    surface.surface_draw_text_run_with_role(rect, &row.text, row.fg, role, false);
+                } else {
+                    surface.surface_draw_text_run(rect, &row.text, row.fg);
+                }
             }
         }
     }
@@ -558,9 +637,17 @@ pub(crate) mod native_surface_paint {
     mod tests {
         use super::*;
         use crate::backend::ImagePaintResult;
-        use crate::primitives::message_list::MessageRow;
+        use crate::primitives::message_list::{MessageListMeasure, MessageRow};
         use crate::types::{Color, StyledSpan, WidgetId};
         use crate::Image;
+
+        /// `list.layout(rect, MessageListMeasure::new(line_height))` —
+        /// every test below builds the layout `paint` now reads rows'
+        /// bounds from, rather than passing `rect`/`line_height` to
+        /// `paint` directly.
+        fn layout_of(list: &MessageList, rect: Rect, line_height: f32) -> MessageListLayout {
+            list.layout(rect, MessageListMeasure::new(line_height))
+        }
 
         /// Records every surface verb this primitive's paint uses —
         /// mirrors `primitives::command_line`'s identical test double, so
@@ -661,9 +748,11 @@ pub(crate) mod native_surface_paint {
                     StyledSpan::plain(" here"),
                 ],
                 scale: 2.0,
+                font_role: FontRole::Chrome,
             }];
             let mut surface = RecordingSurface::default();
-            paint(&list, &mut surface, Rect::new(0.0, 0.0, 200.0, 100.0), 40.0);
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            paint(&list, &mut surface, &layout_of(&list, rect, 40.0));
             assert!(surface.styled_runs.is_empty());
             assert!(surface.text_runs.is_empty());
             assert_eq!(surface.text_lines.len(), 1);
@@ -693,7 +782,8 @@ pub(crate) mod native_surface_paint {
         fn flat_rows_paint_via_plain_text_run() {
             let list = sample_list();
             let mut surface = RecordingSurface::default();
-            paint(&list, &mut surface, Rect::new(0.0, 0.0, 200.0, 100.0), 16.0);
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            paint(&list, &mut surface, &layout_of(&list, rect, 16.0));
             assert_eq!(surface.text_runs.len(), 2);
             assert!(surface.styled_runs.is_empty());
             assert_eq!(surface.text_runs[0].1, "You:");
@@ -722,9 +812,11 @@ pub(crate) mod native_surface_paint {
                     StyledSpan::plain(" text"),
                 ],
                 scale: 1.0,
+                font_role: FontRole::Chrome,
             }];
             let mut surface = RecordingSurface::default();
-            paint(&list, &mut surface, Rect::new(0.0, 0.0, 200.0, 100.0), 16.0);
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            paint(&list, &mut surface, &layout_of(&list, rect, 16.0));
             assert!(surface.text_runs.is_empty());
             assert_eq!(surface.styled_runs.len(), 2);
             assert_eq!(surface.styled_runs[0].1, "bold");
@@ -740,7 +832,8 @@ pub(crate) mod native_surface_paint {
             let mut list = sample_list();
             list.scroll_top = 1;
             let mut surface = RecordingSurface::default();
-            paint(&list, &mut surface, Rect::new(0.0, 0.0, 200.0, 100.0), 16.0);
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            paint(&list, &mut surface, &layout_of(&list, rect, 16.0));
             assert_eq!(surface.text_runs.len(), 1);
             assert_eq!(surface.text_runs[0].1, "hi there");
         }
@@ -757,7 +850,8 @@ pub(crate) mod native_surface_paint {
             }
             let mut surface = RecordingSurface::default();
             // Only 3 rows worth of height available.
-            paint(&list, &mut surface, Rect::new(0.0, 0.0, 200.0, 48.0), 16.0);
+            let rect = Rect::new(0.0, 0.0, 200.0, 48.0);
+            paint(&list, &mut surface, &layout_of(&list, rect, 16.0));
             assert_eq!(surface.text_runs.len(), 3);
         }
 
@@ -765,9 +859,129 @@ pub(crate) mod native_surface_paint {
         fn zero_line_height_paints_nothing() {
             let list = sample_list();
             let mut surface = RecordingSurface::default();
-            paint(&list, &mut surface, Rect::new(0.0, 0.0, 200.0, 100.0), 0.0);
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            paint(&list, &mut surface, &layout_of(&list, rect, 0.0));
             assert!(surface.text_runs.is_empty());
             assert!(surface.styled_runs.is_empty());
+        }
+
+        #[test]
+        fn layout_scaled_gives_a_heading_row_a_taller_box_than_a_body_row() {
+            let list = MessageList {
+                id: WidgetId::new("ml"),
+                rows: vec![
+                    MessageRow {
+                        scale: 2.0,
+                        ..MessageRow::new("Heading", Color::rgb(0, 0, 0), 0.0)
+                    },
+                    MessageRow::new("body", Color::rgb(0, 0, 0), 0.0),
+                ],
+                scroll_top: 0,
+            };
+            let layout = list.layout_scaled(Rect::new(0.0, 0.0, 200.0, 100.0), 16.0);
+            assert_eq!(layout.visible_rows.len(), 2);
+            assert_eq!(layout.visible_rows[0].bounds.height, 32.0);
+            assert_eq!(layout.visible_rows[1].bounds.height, 16.0);
+            // The second row starts right after the first's taller box,
+            // not at a uniform `16.0` pitch.
+            assert_eq!(layout.visible_rows[1].bounds.y, 32.0);
+        }
+
+        #[test]
+        fn paint_places_a_scaled_row_at_its_own_variable_height_box() {
+            let mut list = sample_list();
+            list.rows[0].scale = 2.0;
+            list.rows[0].spans = vec![StyledSpan::plain("You:")];
+            let layout = list.layout_scaled(Rect::new(0.0, 0.0, 200.0, 100.0), 16.0);
+            let mut surface = RecordingSurface::default();
+            paint(&list, &mut surface, &layout);
+            assert_eq!(surface.text_lines.len(), 1, "the scaled row paints once");
+            assert_eq!(
+                surface.text_runs.len(),
+                1,
+                "the unscaled second row still paints its own flat run"
+            );
+            // The second (unscaled, `scale == 1.0`) row paints at
+            // `y == 32.0` — right after the first row's doubled-height
+            // box, not at a uniform `16.0` pitch.
+            assert_eq!(layout.visible_rows[1].bounds.y, 32.0);
+        }
+
+        #[test]
+        fn an_editor_role_row_paints_through_the_role_aware_verb() {
+            #[derive(Default)]
+            struct RoleSurface {
+                role_calls: Vec<(String, crate::FontRole)>,
+                plain_calls: usize,
+            }
+            impl PaintSurface for RoleSurface {
+                fn surface_begin_frame(&mut self, _viewport: crate::Viewport) {}
+                fn surface_end_frame(&mut self) {}
+                fn surface_viewport(&self) -> crate::Viewport {
+                    crate::Viewport::new(200.0, 100.0, 1.0)
+                }
+                fn surface_line_height(&self) -> f32 {
+                    16.0
+                }
+                fn surface_char_width(&self) -> f32 {
+                    8.0
+                }
+                fn surface_measure_text(&self, text: &str) -> (f32, f32) {
+                    (text.chars().count() as f32 * 8.0, 16.0)
+                }
+                fn surface_fill_rect(&mut self, _rect: Rect, _color: Color) {}
+                fn surface_fill_rounded_rect(&mut self, _rect: Rect, _radius: f32, _color: Color) {}
+                fn surface_stroke_rect(&mut self, _rect: Rect, _color: Color, _stroke_width: f32) {}
+                fn surface_draw_text_run(&mut self, _rect: Rect, _text: &str, _color: Color) {
+                    self.plain_calls += 1;
+                }
+                fn surface_draw_text_run_with_role(
+                    &mut self,
+                    _rect: Rect,
+                    text: &str,
+                    _color: Color,
+                    role: crate::FontRole,
+                    _italic: bool,
+                ) {
+                    self.role_calls.push((text.to_string(), role));
+                }
+                fn surface_draw_line(
+                    &mut self,
+                    _from: crate::Point,
+                    _to: crate::Point,
+                    _color: Color,
+                    _stroke_width: f32,
+                ) {
+                }
+                fn surface_push_clip(&mut self, _rect: Rect) {}
+                fn surface_pop_clip(&mut self) {}
+                fn surface_draw_image(&mut self, _rect: Rect, _image: &Image) -> ImagePaintResult {
+                    ImagePaintResult::Unsupported
+                }
+            }
+
+            let list = MessageList {
+                id: WidgetId::new("ml"),
+                rows: vec![MessageRow {
+                    font_role: crate::FontRole::Editor,
+                    ..MessageRow::new("code line", Color::rgb(0, 0, 0), 0.0)
+                }],
+                scroll_top: 0,
+            };
+            let layout = list.layout(
+                Rect::new(0.0, 0.0, 200.0, 100.0),
+                MessageListMeasure::new(16.0),
+            );
+            let mut surface = RoleSurface::default();
+            paint(&list, &mut surface, &layout);
+            assert_eq!(
+                surface.plain_calls, 0,
+                "an editor-role row must not use the plain verb"
+            );
+            assert_eq!(
+                surface.role_calls,
+                vec![("code line".to_string(), crate::FontRole::Editor)]
+            );
         }
     }
 }
