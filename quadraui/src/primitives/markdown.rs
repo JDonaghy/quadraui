@@ -62,9 +62,12 @@
 //! other pixel-layout primitive in this crate already trusts to agree
 //! (see `quadraui::primitives::data_table`'s own layout/paint split).
 //! A fenced code block and a table are never wrapped, same as the
-//! cell-grid story; a heading wraps at its own, larger scale; a wrapped
-//! list item or blockquote keeps its own indent/bar on every
-//! continuation row.
+//! cell-grid story; a heading wraps at its own, larger scale, and every
+//! row it wraps into keeps that scale too; a wrapped list item or
+//! blockquote keeps its own indent/bar on every continuation row. Every
+//! heading and `**bold**` run measures [`BOLD_WIDTH_ALLOWANCE`] wider
+//! than its regular weight, in both `width_of` closures, so a bold run
+//! wraps before it would otherwise overflow the padded width.
 
 use serde::{Deserialize, Serialize};
 
@@ -187,6 +190,24 @@ fn tui_wrap_width(ctx: &crate::primitive::LayoutCtx, rect: Rect) -> Option<usize
     }
 }
 
+/// A bold run's width allowance over its regular-weight measurement, for
+/// [`markdown_pixel_rows`]'s `width_of` on both the layout and paint
+/// call sites.
+///
+/// [`crate::primitive::LayoutCtx::text_width`] has no bold-aware
+/// measurer (it takes a [`FontRole`], not a weight), so a wrap pass
+/// built on it alone under-measures every heading and `**bold**` run —
+/// a bold proportional glyph is reliably wider than its regular-weight
+/// twin. Rather than measuring paint's bold runs through the live,
+/// backend-real [`crate::paint_surface::PaintSurface::surface_measure_text_styled`]
+/// while layout keeps guessing, both call sites apply this same fixed
+/// allowance, so they keep agreeing on where a row breaks — see this
+/// widget's own module doc on why layout and paint must always wrap to
+/// the same rows. `1.13` sits at the wide end of a regular/bold pair's
+/// typical width difference in a proportional UI font, so a bold run
+/// wraps a little early rather than ever overflowing the padded width.
+const BOLD_WIDTH_ALLOWANCE: f32 = 1.13;
+
 /// How far a pixel-backend layout insets `rect` before stacking rows
 /// into it — the "leave some padding between the widget's edge and its
 /// text" requirement. A fraction of the base row height rather than a
@@ -279,7 +300,7 @@ fn markdown_pixel_rows(
     rect: Rect,
     base_line_height: f32,
     scroll_offset: usize,
-    width_of: &dyn Fn(char) -> f32,
+    width_of: &dyn Fn(char, bool) -> f32,
 ) -> (MessageList, MessageListLayout, Vec<MarkdownLink>) {
     let padded = markdown_padded_rect(rect, base_line_height);
     let wrapped = crate::compose::markdown::wrap_rendered_markdown_px(
@@ -447,9 +468,14 @@ impl Primitive for Markdown {
         if matches!(ctx.units(), Units::Pixels) {
             let base_line_height = ctx.line_height.max(1.0);
             let role = self.font_role();
-            let width_of = |c: char| -> f32 {
+            let width_of = |c: char, bold: bool| -> f32 {
                 let mut buf = [0u8; 4];
-                ctx.text_width(c.encode_utf8(&mut buf), role)
+                let w = ctx.text_width(c.encode_utf8(&mut buf), role);
+                if bold {
+                    w * BOLD_WIDTH_ALLOWANCE
+                } else {
+                    w
+                }
             };
             let (list, rows_layout, links) = markdown_pixel_rows(
                 self.id,
@@ -527,9 +553,22 @@ impl Primitive for Markdown {
             let rect = layout.display.area;
             let base_line_height = env.row_height.max(1.0);
             let surface_ref: &dyn crate::paint_surface::PaintSurface = &*surface;
-            let width_of = |c: char| -> f32 {
+            // Deliberately not `surface_measure_text_styled`: that would
+            // measure a bold run at this backend's own real bold metric
+            // while `layout`'s `width_of` above (no bold-aware
+            // `LayoutCtx` measurer to call) only applies
+            // `BOLD_WIDTH_ALLOWANCE`. Two different bold rules could wrap
+            // a heading to a different row count here than `layout`
+            // already resolved `rows.layout`'s geometry from, so paint
+            // applies the exact same allowance instead.
+            let width_of = |c: char, bold: bool| -> f32 {
                 let mut buf = [0u8; 4];
-                surface_ref.surface_measure_text(c.encode_utf8(&mut buf)).0
+                let w = surface_ref.surface_measure_text(c.encode_utf8(&mut buf)).0;
+                if bold {
+                    w * BOLD_WIDTH_ALLOWANCE
+                } else {
+                    w
+                }
             };
             let (repainted, repainted_layout, _links) = markdown_pixel_rows(
                 self.id,
