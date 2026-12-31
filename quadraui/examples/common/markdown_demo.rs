@@ -52,8 +52,8 @@ word boundaries rather than mid-word.
 
 | Column | Value |
 |---|---|
-| alpha  | 1     |
-| beta   | 2     |
+| alpha  | 10    |
+| beta   | 250   |
 
 ```rust
 fn main() {}
@@ -61,7 +61,7 @@ fn main() {}
 
 ## See also
 
-See [the quadraui repo](https://example.com/quadraui) for more.
+This project is open source; see [the quadraui repo](https://example.com/quadraui) for more.
 
 The document keeps going after the table so scrolling all the way down \
 reaches this very last line: END-OF-DOCUMENT.

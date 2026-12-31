@@ -592,7 +592,6 @@ pub(crate) mod native_surface_paint {
     use super::{MessageList, MessageListLayout};
     use crate::event::{Point, Rect};
     use crate::paint_surface::{PaintSurface, TextRunStyle};
-    use crate::FontRole;
 
     /// Paint `list` on `surface` at the row positions `layout` already
     /// resolved — see the comment above this module for what it carries.
@@ -624,31 +623,35 @@ pub(crate) mod native_surface_paint {
                     run.italic = span.italic;
                     runs.push(run);
                 }
-                let (_, sh) = surface.surface_measure_text(&text);
-                let sy = row_rect.y + (row_rect.height - sh * row.scale).max(0.0) / 2.0;
-                surface.surface_draw_text_line(
-                    Point::new(row_rect.x + row.indent, sy),
-                    &text,
-                    &runs,
-                    role,
-                );
+                crate::backend::paint_in_role(surface, role, &mut |surface| {
+                    let (_, sh) = surface.surface_measure_text(&text);
+                    let sy = row_rect.y + (row_rect.height - sh * row.scale).max(0.0) / 2.0;
+                    surface.surface_draw_text_line(
+                        Point::new(row_rect.x + row.indent, sy),
+                        &text,
+                        &runs,
+                        role,
+                    );
+                });
             } else if !row.spans.is_empty() {
                 // ── Styled path ─────────────────────────────────────────
-                let mut cursor_x = row_rect.x + row.indent;
-                for span in &row.spans {
-                    let span_fg = span.fg.unwrap_or(row.fg);
-                    let (sw, sh) = surface.surface_measure_text_styled(&span.text, span.bold);
-                    let sy = row_rect.y + (row_rect.height - sh).max(0.0) / 2.0;
-                    let rect = Rect::new(cursor_x, sy, sw.max(1.0), sh.max(1.0));
-                    if role == FontRole::Editor {
-                        surface.surface_draw_text_run_with_role(
-                            rect,
-                            &span.text,
-                            span_fg,
-                            role,
-                            span.italic,
-                        );
-                    } else {
+                //
+                // Measuring and drawing both run inside `paint_in_role`'s
+                // editor-font twin (when `role` asks for one) rather than
+                // measuring against the surface's own default (chrome)
+                // font and only switching fonts for the draw call: a
+                // cursor advanced by chrome-font widths while painting
+                // editor-font glyphs drifts off true on a proportional
+                // surface — the fault `Markdown`'s pipe tables hit before
+                // this, since a table row is several spans (borders,
+                // padding, cell content) stacked left to right.
+                crate::backend::paint_in_role(surface, role, &mut |surface| {
+                    let mut cursor_x = row_rect.x + row.indent;
+                    for span in &row.spans {
+                        let span_fg = span.fg.unwrap_or(row.fg);
+                        let (sw, sh) = surface.surface_measure_text_styled(&span.text, span.bold);
+                        let sy = row_rect.y + (row_rect.height - sh).max(0.0) / 2.0;
+                        let rect = Rect::new(cursor_x, sy, sw.max(1.0), sh.max(1.0));
                         surface.surface_draw_text_run_styled(
                             rect,
                             &span.text,
@@ -658,19 +661,17 @@ pub(crate) mod native_surface_paint {
                             span.underline,
                             1.0,
                         );
+                        cursor_x += sw;
                     }
-                    cursor_x += sw;
-                }
+                });
             } else {
                 // ── Flat path (unchanged from before spans were added) ───
-                let (sw, sh) = surface.surface_measure_text(&row.text);
-                let sy = row_rect.y + (row_rect.height - sh).max(0.0) / 2.0;
-                let rect = Rect::new(row_rect.x + row.indent, sy, sw.max(1.0), sh.max(1.0));
-                if role == FontRole::Editor {
-                    surface.surface_draw_text_run_with_role(rect, &row.text, row.fg, role, false);
-                } else {
+                crate::backend::paint_in_role(surface, role, &mut |surface| {
+                    let (sw, sh) = surface.surface_measure_text(&row.text);
+                    let sy = row_rect.y + (row_rect.height - sh).max(0.0) / 2.0;
+                    let rect = Rect::new(row_rect.x + row.indent, sy, sw.max(1.0), sh.max(1.0));
                     surface.surface_draw_text_run(rect, &row.text, row.fg);
-                }
+                });
             }
         }
     }
@@ -681,7 +682,7 @@ pub(crate) mod native_surface_paint {
         use crate::backend::ImagePaintResult;
         use crate::primitives::message_list::{MessageListMeasure, MessageRow};
         use crate::types::{Color, StyledSpan, WidgetId};
-        use crate::Image;
+        use crate::{FontRole, Image};
 
         /// `list.layout(rect, MessageListMeasure::new(line_height))` —
         /// every test below builds the layout `paint` now reads rows'
@@ -949,14 +950,23 @@ pub(crate) mod native_surface_paint {
             assert_eq!(layout.visible_rows[1].bounds.y, 32.0);
         }
 
+        /// Regression test: an editor-role row must *measure* through the
+        /// same editor-font twin it *draws* through — not measure against
+        /// the outer (chrome) surface's own metrics and only switch fonts
+        /// for the draw call. A row with styled spans (several of them,
+        /// mimicking a `Markdown` pipe table's border/padding/content
+        /// spans) advances its cursor by each span's own measured width;
+        /// measuring that width in the wrong font drifts the whole row's
+        /// columns off true on a proportional surface.
         #[test]
-        fn an_editor_role_row_paints_through_the_role_aware_verb() {
+        fn an_editor_role_row_measures_and_draws_through_the_same_editor_twin() {
+            /// The editor twin: a distinctive 10px/char, so a draw rect's
+            /// width proves which surface measured it.
             #[derive(Default)]
-            struct RoleSurface {
-                role_calls: Vec<(String, crate::FontRole)>,
-                plain_calls: usize,
+            struct EditorTwin {
+                draws: Vec<(String, Rect)>,
             }
-            impl PaintSurface for RoleSurface {
+            impl PaintSurface for EditorTwin {
                 fn surface_begin_frame(&mut self, _viewport: crate::Viewport) {}
                 fn surface_end_frame(&mut self) {}
                 fn surface_viewport(&self) -> crate::Viewport {
@@ -966,26 +976,31 @@ pub(crate) mod native_surface_paint {
                     16.0
                 }
                 fn surface_char_width(&self) -> f32 {
-                    8.0
+                    10.0
                 }
                 fn surface_measure_text(&self, text: &str) -> (f32, f32) {
-                    (text.chars().count() as f32 * 8.0, 16.0)
+                    (text.chars().count() as f32 * 10.0, 16.0)
+                }
+                fn surface_measure_text_styled(&self, text: &str, _bold: bool) -> (f32, f32) {
+                    self.surface_measure_text(text)
                 }
                 fn surface_fill_rect(&mut self, _rect: Rect, _color: Color) {}
                 fn surface_fill_rounded_rect(&mut self, _rect: Rect, _radius: f32, _color: Color) {}
                 fn surface_stroke_rect(&mut self, _rect: Rect, _color: Color, _stroke_width: f32) {}
-                fn surface_draw_text_run(&mut self, _rect: Rect, _text: &str, _color: Color) {
-                    self.plain_calls += 1;
+                fn surface_draw_text_run(&mut self, rect: Rect, text: &str, _color: Color) {
+                    self.draws.push((text.to_string(), rect));
                 }
-                fn surface_draw_text_run_with_role(
+                fn surface_draw_text_run_styled(
                     &mut self,
-                    _rect: Rect,
+                    rect: Rect,
                     text: &str,
                     _color: Color,
-                    role: crate::FontRole,
+                    _bold: bool,
                     _italic: bool,
+                    _underline: bool,
+                    _scale_x: f32,
                 ) {
-                    self.role_calls.push((text.to_string(), role));
+                    self.draws.push((text.to_string(), rect));
                 }
                 fn surface_draw_line(
                     &mut self,
@@ -1002,11 +1017,87 @@ pub(crate) mod native_surface_paint {
                 }
             }
 
+            /// The outer (chrome) surface: an 8px/char, deliberately
+            /// different from [`EditorTwin`]'s 10px/char, plus the twin
+            /// itself — so any draw that leaks through the outer
+            /// surface's own `surface_draw_text_run*` instead of the
+            /// twin's is both visible (`chrome_draws`) and measured wrong
+            /// (8px, not 10px, per char).
+            #[derive(Default)]
+            struct OuterSurface {
+                twin: EditorTwin,
+                chrome_draws: usize,
+            }
+            impl PaintSurface for OuterSurface {
+                fn surface_begin_frame(&mut self, _viewport: crate::Viewport) {}
+                fn surface_end_frame(&mut self) {}
+                fn surface_viewport(&self) -> crate::Viewport {
+                    crate::Viewport::new(200.0, 100.0, 1.0)
+                }
+                fn surface_line_height(&self) -> f32 {
+                    16.0
+                }
+                fn surface_char_width(&self) -> f32 {
+                    8.0
+                }
+                fn surface_measure_text(&self, text: &str) -> (f32, f32) {
+                    (text.chars().count() as f32 * 8.0, 16.0)
+                }
+                fn surface_measure_text_styled(&self, text: &str, _bold: bool) -> (f32, f32) {
+                    self.surface_measure_text(text)
+                }
+                fn surface_fill_rect(&mut self, _rect: Rect, _color: Color) {}
+                fn surface_fill_rounded_rect(&mut self, _rect: Rect, _radius: f32, _color: Color) {}
+                fn surface_stroke_rect(&mut self, _rect: Rect, _color: Color, _stroke_width: f32) {}
+                fn surface_draw_text_run(&mut self, _rect: Rect, _text: &str, _color: Color) {
+                    self.chrome_draws += 1;
+                }
+                fn surface_draw_text_run_styled(
+                    &mut self,
+                    _rect: Rect,
+                    _text: &str,
+                    _color: Color,
+                    _bold: bool,
+                    _italic: bool,
+                    _underline: bool,
+                    _scale_x: f32,
+                ) {
+                    self.chrome_draws += 1;
+                }
+                fn surface_draw_line(
+                    &mut self,
+                    _from: crate::Point,
+                    _to: crate::Point,
+                    _color: Color,
+                    _stroke_width: f32,
+                ) {
+                }
+                fn surface_push_clip(&mut self, _rect: Rect) {}
+                fn surface_pop_clip(&mut self) {}
+                fn surface_draw_image(&mut self, _rect: Rect, _image: &Image) -> ImagePaintResult {
+                    ImagePaintResult::Unsupported
+                }
+                fn surface_with_editor_font(
+                    &mut self,
+                    paint: &mut dyn FnMut(&mut dyn PaintSurface),
+                ) -> bool {
+                    paint(&mut self.twin);
+                    true
+                }
+            }
+
             let list = MessageList {
                 id: WidgetId::new("ml"),
                 rows: vec![MessageRow {
                     font_role: crate::FontRole::Editor,
-                    ..MessageRow::new("code line", Color::rgb(0, 0, 0), 0.0)
+                    ..MessageRow::styled(
+                        crate::types::StyledText {
+                            spans: vec![StyledSpan::plain("ab"), StyledSpan::plain("cd")],
+                        },
+                        Color::rgb(0, 0, 0),
+                        0.0,
+                        1.0,
+                    )
                 }],
                 scroll_top: 0,
             };
@@ -1014,15 +1105,25 @@ pub(crate) mod native_surface_paint {
                 Rect::new(0.0, 0.0, 200.0, 100.0),
                 MessageListMeasure::new(16.0),
             );
-            let mut surface = RoleSurface::default();
+            let mut surface = OuterSurface::default();
             paint(&list, &mut surface, &layout);
+
             assert_eq!(
-                surface.plain_calls, 0,
-                "an editor-role row must not use the plain verb"
+                surface.chrome_draws, 0,
+                "an editor-role row must never paint through the outer (chrome) surface"
             );
+            assert_eq!(surface.twin.draws.len(), 2, "both spans paint");
             assert_eq!(
-                surface.role_calls,
-                vec![("code line".to_string(), crate::FontRole::Editor)]
+                surface.twin.draws[0],
+                ("ab".to_string(), Rect::new(0.0, 0.0, 20.0, 16.0))
+            );
+            // The second span's `x` is the first span's own *editor*-measured
+            // width (20px = 2 chars * 10px/char) — had the cursor advanced
+            // by the outer surface's chrome measurement (16px = 2 * 8px)
+            // instead, this span would start 4px short of where it paints.
+            assert_eq!(
+                surface.twin.draws[1],
+                ("cd".to_string(), Rect::new(20.0, 0.0, 20.0, 16.0))
             );
         }
     }

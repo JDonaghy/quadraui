@@ -75,7 +75,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use crate::text_util::{display_width, wrap_spans, WrapPolicy};
+use crate::text_util::{char_cell_width, display_width, wrap_spans_with, WrapPolicy};
 use crate::theme::Theme;
 use crate::types::{StyledSpan, StyledText};
 
@@ -337,7 +337,111 @@ pub fn wrap_rendered_markdown(
     if width == 0 || base.lines.is_empty() {
         return base.clone();
     }
+    wrap_rendered_markdown_generic(
+        base,
+        theme,
+        &|c| char_cell_width(c) as usize,
+        &|_scale| width,
+        false,
+    )
+}
 
+/// [`wrap_rendered_markdown`], generalised from a fixed display-cell
+/// budget to `max_width` real pixels, measured through `width_of` — the
+/// caller's own font/weight advance per character (the role a pixel
+/// backend paints body text in; code and table lines are never wrapped
+/// either way, so their editor-font width never needs measuring here).
+///
+/// A line's own [`RenderedMarkdown::line_scales`] factor already
+/// multiplies its glyphs' real size on a pixel grid, so this wraps that
+/// line against `max_width / scale` in `width_of`'s own (unscaled) units
+/// rather than `max_width` directly — the row's glyphs, painted at
+/// `scale`, still land inside `max_width` once scaled up. A heading
+/// therefore wraps at its own, larger scale instead of staying one row
+/// regardless of length, unlike [`wrap_rendered_markdown`]'s cell-grid
+/// caller, where `scale` never changes a terminal cell's size.
+///
+/// A wrapped list item (bulleted or numbered) also re-indents every
+/// continuation row to the column its content starts at — blank padding
+/// the width of its marker, not the marker glyph repeated — the same
+/// treatment [`wrap_rendered_markdown_generic`] already gives a wrapped
+/// blockquote's bar. [`wrap_rendered_markdown`] does not: a terminal's
+/// cell-grid story for this widget predates this behaviour and the issue
+/// introducing it scopes the change to the pixel grid only.
+///
+/// `max_width <= 0.0` (or non-finite) returns `base` unchanged, the same
+/// no-op convention as [`wrap_rendered_markdown`]'s `width == 0`.
+pub fn wrap_rendered_markdown_px(
+    base: &RenderedMarkdown,
+    theme: &Theme,
+    max_width: f32,
+    width_of: &dyn Fn(char) -> f32,
+) -> RenderedMarkdown {
+    // Fixed-point scale so the shared integer wrap core
+    // ([`wrap_chars_by_width`]/[`wrap_chars_by_word`]) keeps sub-pixel
+    // precision instead of rounding every glyph to a whole pixel before
+    // deciding where to break.
+    const SCALE: f32 = 64.0;
+    if !max_width.is_finite() || max_width <= 0.0 || base.lines.is_empty() {
+        return base.clone();
+    }
+    let fixed_width_of = |c: char| -> usize { (width_of(c).max(0.0) * SCALE).round() as usize };
+    wrap_rendered_markdown_generic(
+        base,
+        theme,
+        &fixed_width_of,
+        &|scale| {
+            let scale = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+            ((max_width / scale).max(0.0) * SCALE).round() as usize
+        },
+        true,
+    )
+}
+
+/// Shared core of [`wrap_rendered_markdown`] and
+/// [`wrap_rendered_markdown_px`]: word-wraps every non-code, non-table
+/// line of `base`, measuring a character's width through `width_of` and
+/// a line's own wrap budget through `budget_for_scale(line_scales[i])` —
+/// both in the same, caller-chosen unit space (display cells for the
+/// cell-grid caller, fixed-point pixels for the pixel-grid one; neither
+/// this function nor its callers ever mixes the two). `reindent_lists`
+/// additionally re-indents a wrapped list item's continuation rows (see
+/// [`wrap_rendered_markdown_px`]'s own doc); the cell-grid caller passes
+/// `false` to keep its output unchanged.
+///
+/// # Behaviour
+///
+/// - Each non-code, non-table body line is wrapped at word boundaries (the
+///   last space that still fits the line's own budget). A token wider than
+///   the budget is **hard-split** rather than overflowing.
+/// - **Fenced code blocks and table blocks are never wrapped.** Every line
+///   belonging to one is copied verbatim; the
+///   [`RenderedMarkdown::code_blocks`] and [`RenderedMarkdown::tables`]
+///   side-channel indices are remapped to the new line positions so
+///   consumers remain correct.
+/// - Per-span styling (fg, bg, bold, italic, underline) is preserved when a
+///   span is split across a wrap boundary: both halves carry the original
+///   style flags.
+/// - The [`RenderedMarkdown::links`] side-channel is remapped onto the
+///   output row (and local byte range within that row's plain text) that
+///   still holds each link's text, so URL hit-testing stays correct after
+///   wrapping.
+///
+/// # All-vectors-aligned invariant
+///
+/// `lines`, `line_text`, and `line_scales` are always the same length — one
+/// entry per visual row, including wrapped continuation rows.
+fn wrap_rendered_markdown_generic(
+    base: &RenderedMarkdown,
+    theme: &Theme,
+    width_of: &dyn Fn(char) -> usize,
+    budget_for_scale: &dyn Fn(f32) -> usize,
+    reindent_lists: bool,
+) -> RenderedMarkdown {
     // Build the set of line indices that must NOT be word-wrapped: every
     // line belonging to a fenced code block or a table block is exempt.
     let mut no_wrap: HashSet<usize> = HashSet::new();
@@ -363,6 +467,7 @@ pub fn wrap_rendered_markdown(
         let styled = &base.lines[i];
         let plain = &base.line_text[i];
         let scale = base.line_scales[i];
+        let budget = budget_for_scale(scale);
 
         orig_to_out_start.push(out.lines.len());
 
@@ -371,6 +476,14 @@ pub fn wrap_rendered_markdown(
         // every visual row carries the bar glyph, as required by the acceptance
         // criteria.
         let is_blockquote = plain.starts_with('\u{2502}');
+        // A rendered bulleted/numbered list row's own indent+marker prefix
+        // byte length, when `reindent_lists` opted in — `None` otherwise, so
+        // a cell-grid caller's continuation rows stay exactly as before.
+        let list_prefix_len = if reindent_lists {
+            rendered_list_item_prefix_len(plain)
+        } else {
+            None
+        };
 
         // Rows this original line produced, as `(output_row_idx,
         // original_byte_range_covered, extra_prefix_bytes, char_map)`.
@@ -381,18 +494,19 @@ pub fn wrap_rendered_markdown(
         // a wrapped row, `None` for a row copied verbatim.
         let mut rows_for_line: Vec<(usize, Range<usize>, usize, Option<CharMap>)> = Vec::new();
 
-        if no_wrap.contains(&i) || display_width(plain) <= width {
+        let line_width: usize = plain.chars().map(width_of).sum();
+        if no_wrap.contains(&i) || line_width <= budget {
             // No wrapping needed: copy the line as-is.
             rows_for_line.push((out.lines.len(), 0..plain.len(), 0, None));
             out.lines.push(styled.clone());
             out.line_text.push(plain.clone());
             out.line_scales.push(scale);
         } else {
-            // Wrap this line into one or more visual rows. `wrap_spans`
-            // operates directly on the styled spans (display-width aware,
+            // Wrap this line into one or more visual rows. `wrap_spans_with`
+            // operates directly on the styled spans (width-aware,
             // word-boundary aware) and hands back each row already split
             // into styled chunks — no separate char-offset pass needed.
-            let groups = wrap_spans(&styled.spans, width, WrapPolicy::Word);
+            let groups = wrap_spans_with(&styled.spans, budget, WrapPolicy::Word, width_of);
             // Cursor into `plain` for locating each segment's original byte
             // range below — `seg_plain.len()` alone would under-count: a
             // `WrapPolicy::Word` break drops the single whitespace char it
@@ -408,7 +522,8 @@ pub fn wrap_rendered_markdown(
                 // Blockquote continuation rows: re-prepend │ (U+2502 + space)
                 // so the bar glyph appears on every visual row, not just the
                 // first.  The first row already carries the prefix via the
-                // base render output.
+                // base render output. A list item's continuation rows get
+                // blank padding instead — same column, no repeated marker.
                 let prefix_len = if seg_idx > 0 && is_blockquote {
                     let bq_prefix = "\u{2502} ";
                     let prefix_span = StyledSpan {
@@ -424,6 +539,31 @@ pub fn wrap_rendered_markdown(
                     out.lines.push(StyledText { spans: final_spans });
                     out.line_text.push(format!("{bq_prefix}{seg_plain}"));
                     bq_prefix.len()
+                } else if seg_idx > 0 && list_prefix_len.is_some() {
+                    let marker_chars = plain[..list_prefix_len.unwrap()].chars().count();
+                    let pad = " ".repeat(marker_chars);
+                    let pad_span = StyledSpan::plain(pad.clone());
+                    let mut final_spans = vec![pad_span];
+                    final_spans.extend(seg_styled.spans);
+                    out.lines.push(StyledText { spans: final_spans });
+                    out.line_text.push(format!("{pad}{seg_plain}"));
+                    pad.len()
+                } else if seg_idx == 0 && list_prefix_len.is_some() {
+                    // The word-wrap tokenizer drops a leading run of
+                    // literal `' '` with no word before it, so group 0
+                    // never carries this list row's own nesting indent —
+                    // its bullet/number marker survives (it's a
+                    // non-space token), but a nested item's indent past
+                    // level 0 does not. Re-prepend exactly those bytes so
+                    // the first row still nests under its own level.
+                    let indent_bytes = plain.len() - plain.trim_start_matches(' ').len();
+                    let indent = plain[..indent_bytes].to_string();
+                    let indent_span = StyledSpan::plain(indent.clone());
+                    let mut final_spans = vec![indent_span];
+                    final_spans.extend(seg_styled.spans);
+                    out.lines.push(StyledText { spans: final_spans });
+                    out.line_text.push(format!("{indent}{seg_plain}"));
+                    indent.len()
                 } else {
                     out.lines.push(seg_styled);
                     out.line_text.push(seg_plain.clone());
@@ -496,6 +636,41 @@ pub fn wrap_rendered_markdown(
     // rows are produced.
 
     out
+}
+
+/// The byte length of `plain`'s rendered list-item prefix — the leading
+/// indent spaces plus its bullet glyph or `N. ` marker, plus the one
+/// space after it, exactly the span(s) [`render_regular_line`] builds
+/// for a bulleted or numbered list row — or `None` if `plain` is not a
+/// rendered list row.
+///
+/// Works on already-rendered output (mirroring [`list_indent_level`] and
+/// [`bullet_marker`]'s own shapes) rather than raw markdown syntax, the
+/// same way [`wrap_rendered_markdown_generic`] detects a blockquote row
+/// via its rendered │ prefix instead of re-parsing `> `. A wrapped
+/// continuation row uses this to re-indent to the same column as the
+/// item's content, without repeating the marker glyph itself.
+fn rendered_list_item_prefix_len(plain: &str) -> Option<usize> {
+    let after_indent = plain.trim_start_matches(' ');
+    let indent_len = plain.len() - after_indent.len();
+    // Every rendered list row has at least one nesting level, i.e. at
+    // least 2 leading spaces (`"  ".repeat(level + 1)` with `level >= 0`).
+    if indent_len < 2 {
+        return None;
+    }
+    let mut chars = after_indent.chars();
+    let first = chars.next()?;
+    if matches!(first, '\u{2022}' | '\u{25E6}' | '\u{25AA}') {
+        return (chars.next() == Some(' ')).then_some(indent_len + first.len_utf8() + 1);
+    }
+    let digits_len = after_indent
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .count();
+    if digits_len > 0 && after_indent[digits_len..].starts_with(". ") {
+        return Some(indent_len + digits_len + 2);
+    }
+    None
 }
 
 /// `(original_byte, row_byte)` pairs, ascending — see [`align_wrapped_segment`].
@@ -2949,6 +3124,148 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A fixed per-character pixel advance — every `width_of` test below
+    /// uses this instead of a real font, so a row's expected pixel width
+    /// is exactly `8.0 * char_count` and assertions can check it directly.
+    fn px_per_char(_c: char) -> f32 {
+        8.0
+    }
+
+    #[test]
+    fn wrap_rendered_markdown_px_wraps_a_long_paragraph_at_word_boundaries() {
+        let theme = Theme::default();
+        let input = "one two three four five six seven eight nine ten";
+        let base = render_markdown_to_styled(input, &theme);
+        // 12 chars * 8px = 96px.
+        let wrapped = wrap_rendered_markdown_px(&base, &theme, 96.0, &px_per_char);
+        assert!(wrapped.lines.len() > 1, "expected multiple wrapped rows");
+        for text in &wrapped.line_text {
+            assert!(
+                text.chars().count() * 8 <= 96,
+                "row exceeds the requested pixel width: {text:?}"
+            );
+            assert!(
+                !text.starts_with(' '),
+                "row must not start with a stray space: {text:?}"
+            );
+        }
+        // Re-joining the rows with spaces reconstructs the original words.
+        let joined = wrapped.line_text.join(" ");
+        assert_eq!(
+            joined.split_whitespace().collect::<Vec<_>>().join(" "),
+            input
+        );
+    }
+
+    #[test]
+    fn wrap_rendered_markdown_px_never_wraps_a_table_row() {
+        let theme = Theme::default();
+        let md = "| a very long header that would otherwise wrap |\n|---|\n| cell |";
+        let base = render_markdown_to_styled(md, &theme);
+        let wrapped = wrap_rendered_markdown_px(&base, &theme, 80.0, &px_per_char);
+        assert_eq!(wrapped.lines.len(), 3);
+        assert_eq!(wrapped.tables.len(), 1);
+        assert_eq!(wrapped.tables[0], 0..3);
+    }
+
+    #[test]
+    fn wrap_rendered_markdown_px_is_a_noop_at_nonpositive_width() {
+        let theme = Theme::default();
+        let base = render_markdown_to_styled("a long enough line to need wrapping", &theme);
+        for width in [0.0, -1.0, f32::NAN] {
+            let wrapped = wrap_rendered_markdown_px(&base, &theme, width, &px_per_char);
+            assert_eq!(wrapped.lines.len(), base.lines.len());
+        }
+    }
+
+    /// A heading's own scale multiplies its real on-screen glyph size, so
+    /// it must wrap against `max_width / scale` in `width_of`'s own
+    /// units, not `max_width` directly — otherwise a heading twice as
+    /// tall as body text would also paint twice as wide before wrapping.
+    #[test]
+    fn wrap_rendered_markdown_px_wraps_a_heading_at_its_own_scale() {
+        let theme = Theme::default();
+        let input = "# A heading long enough to need to wrap across two rows";
+        let base = render_markdown_to_styled(input, &theme);
+        assert_eq!(base.lines.len(), 1, "sanity: one input line");
+        // scale 2.0: budget 10 chars * 8px = 80px of *scaled* glyphs, i.e.
+        // 40px = 5 chars of `width_of`'s own (unscaled) measure.
+        let wrapped = wrap_rendered_markdown_px(&base, &theme, 80.0, &px_per_char);
+        assert!(wrapped.lines.len() > 1, "expected the heading to wrap");
+        assert!((wrapped.line_scales[0] - 2.0).abs() < f32::EPSILON);
+        assert!((wrapped.line_scales[1] - 1.0).abs() < f32::EPSILON);
+        for (text, &scale) in wrapped.line_text.iter().zip(wrapped.line_scales.iter()) {
+            let scaled_px = text.chars().count() as f32 * 8.0 * scale;
+            assert!(
+                scaled_px <= 80.0 + f32::EPSILON,
+                "row {text:?} at scale {scale} paints {scaled_px}px, over the 80px budget"
+            );
+        }
+    }
+
+    #[test]
+    fn wrap_rendered_markdown_px_reindents_a_wrapped_list_item_without_repeating_its_marker() {
+        let theme = Theme::default();
+        let input = "- a bulleted item with enough words in it to wrap across more than one row";
+        let base = render_markdown_to_styled(input, &theme);
+        let wrapped = wrap_rendered_markdown_px(&base, &theme, 96.0, &px_per_char);
+        assert!(wrapped.lines.len() > 1, "expected the item to wrap");
+        // Char counts, not byte offsets — the bullet glyph is multi-byte.
+        let first_indent = wrapped.line_text[0]
+            .chars()
+            .take_while(|&c| c != 'a')
+            .count();
+        let continuation = &wrapped.line_text[1];
+        assert!(
+            !continuation.contains('\u{2022}'),
+            "a continuation row must not repeat the bullet glyph: {continuation:?}"
+        );
+        let continuation_indent = continuation.chars().take_while(|&c| c == ' ').count();
+        assert_eq!(
+            continuation_indent, first_indent,
+            "the continuation row must indent to the same column as the first row's content: \
+             first={:?} continuation={continuation:?}",
+            wrapped.line_text[0],
+        );
+    }
+
+    #[test]
+    fn wrap_rendered_markdown_px_numbered_list_continuation_also_reindents() {
+        let theme = Theme::default();
+        let input = "1. a numbered item with enough words to wrap across more than one row";
+        let base = render_markdown_to_styled(input, &theme);
+        let wrapped = wrap_rendered_markdown_px(&base, &theme, 96.0, &px_per_char);
+        assert!(wrapped.lines.len() > 1, "expected the item to wrap");
+        let continuation = &wrapped.line_text[1];
+        assert!(
+            !continuation.trim_start().starts_with("1."),
+            "a continuation row must not repeat the `N. ` marker: {continuation:?}"
+        );
+        assert!(
+            continuation.starts_with("   "),
+            "the continuation row must still indent past the marker's own column: {continuation:?}"
+        );
+    }
+
+    /// [`wrap_rendered_markdown`] is the cell-grid entry point, used
+    /// unconditionally — `reindent_lists` is always `false` there — so a
+    /// long bulleted list item's continuation rows keep the exact TUI
+    /// behaviour they always had (no re-indent) even after
+    /// [`wrap_rendered_markdown_px`] starts asking for it.
+    #[test]
+    fn wrap_rendered_markdown_cell_grid_never_reindents_a_wrapped_list_item() {
+        let theme = Theme::default();
+        let input = "- a bulleted item with enough words in it to wrap across more than one row";
+        let base = render_markdown_to_styled(input, &theme);
+        let wrapped = wrap_rendered_markdown(&base, &theme, 12);
+        assert!(wrapped.lines.len() > 1, "expected the item to wrap");
+        assert!(
+            !wrapped.line_text[1].starts_with(' '),
+            "the cell-grid wrap must not re-indent a list continuation row: {:?}",
+            wrapped.line_text[1]
+        );
     }
 }
 
