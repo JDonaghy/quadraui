@@ -148,6 +148,13 @@ struct PendingParse {
     /// in [`Syntax::reparse_with_edits_from_chunks`]'s own seed — that
     /// [`Syntax::finish_incremental`] starts its rehighlight-bound search
     /// from once the parse actually finishes.
+    ///
+    /// Always kept in the byte frame of the *current* [`Syntax::last_text`]
+    /// (the text with every edit applied so far, including the one that
+    /// just landed), never a stale snapshot of an earlier frame: every
+    /// caller that widens this shifts it through the new edit first via
+    /// [`shift_seed_through_edit`] before unioning it with that edit's own
+    /// range, which is already expressed in the same, current frame.
     seed_start: usize,
     seed_end: usize,
 }
@@ -156,11 +163,64 @@ struct PendingParse {
 /// bookkeeping every entry point does when an edit lands on top of an
 /// already-pending parse, so finishing it never forgets an earlier
 /// pending edit's own rehighlight bound. See [`PendingParse::seed_start`].
+///
+/// Both `prior` and `this` must already be in the same byte frame (the
+/// text this call's own edit produces) — callers get there by running
+/// `prior` through [`shift_seed_through_edit`] first, since
+/// [`PendingParse::seed_start`]/`seed_end` are recorded in the frame of
+/// the text *before* the new edit, not after.
 fn widen_seed(prior: Option<(usize, usize)>, this: (usize, usize)) -> (usize, usize) {
     match prior {
         Some((start, end)) => (start.min(this.0), end.max(this.1)),
         None => this,
     }
+}
+
+/// Maps a single byte offset from the frame `edit` was computed against
+/// (the text *before* it) into the frame `edit` produces (the text
+/// *after* it) — the same kind of offset adjustment `Tree::edit` itself
+/// does internally for node positions, but exposed here for a plain
+/// `usize` rehighlight-seed bound, which carries no tree node to ask.
+///
+/// A `b` at or before `edit.start_byte` is untouched by the edit and maps
+/// to itself; one at or after `edit.old_end_byte` shifts by the edit's
+/// byte delta. One strictly inside `[start_byte, old_end_byte)` — i.e.
+/// text the edit itself replaced — has no exact image in the new frame,
+/// so this picks the conservative (widening, never narrowing) side for
+/// the role being mapped: `edit.start_byte` for a range's lower bound,
+/// `edit.new_end_byte` for its upper bound. That keeps a widened seed a
+/// superset of the true answer in every case, which is all
+/// [`Syntax::finish_incremental`] needs from it.
+fn shift_byte_through_edit(b: usize, edit: &InputEdit, round_up: bool) -> usize {
+    if b <= edit.start_byte {
+        b
+    } else if b >= edit.old_end_byte {
+        if edit.new_end_byte >= edit.old_end_byte {
+            b + (edit.new_end_byte - edit.old_end_byte)
+        } else {
+            b - (edit.old_end_byte - edit.new_end_byte)
+        }
+    } else if round_up {
+        edit.new_end_byte
+    } else {
+        edit.start_byte
+    }
+}
+
+/// [`shift_byte_through_edit`] applied to both ends of a `[start, end)`
+/// seed range — what every caller of [`widen_seed`] runs a
+/// [`PendingParse`]'s own seed through before unioning it with a new
+/// edit's range, so the two halves of that union are in the same byte
+/// frame. See [`PendingParse::seed_start`] for why that matters: without
+/// this, a seed recorded against an earlier pending edit's own frame gets
+/// unioned against a later edit's frame as if the byte offsets meant the
+/// same thing in both, which they don't once the later edit has shifted
+/// anything at or after the earlier edit's own position.
+fn shift_seed_through_edit(seed: (usize, usize), edit: &InputEdit) -> (usize, usize) {
+    (
+        shift_byte_through_edit(seed.0, edit, false),
+        shift_byte_through_edit(seed.1, edit, true),
+    )
 }
 
 /// Running counters of how [`Syntax`] reparses were satisfied. See
@@ -564,7 +624,10 @@ impl Syntax {
             // resume of the cancelled attempt's own read position.
             self.parser.reset();
         }
-        let prior_seed = self.pending.take().map(|p| (p.seed_start, p.seed_end));
+        let prior_seed = self
+            .pending
+            .take()
+            .map(|p| shift_seed_through_edit((p.seed_start, p.seed_end), &edit));
         let seed = widen_seed(prior_seed, (edit.start_byte, edit.new_end_byte));
         self.try_parse(owned_text, Some(edit), seed)
     }
@@ -635,7 +698,18 @@ impl Syntax {
             [one] => (one.start_byte, one.new_end_byte),
             _ => (0, new_len),
         };
-        let prior_seed = self.pending.take().map(|p| (p.seed_start, p.seed_end));
+        // `edits` is in `Tree::edit` order, so each one's own frame is the
+        // previous one's own output frame (see this method's own doc) —
+        // shifting a prior pending seed through them in the same order
+        // walks it all the way from whatever frame it was recorded in up
+        // to `this_seed`'s own frame, the same way `reparse_with_edit`
+        // does for its single edit.
+        let mut prior_seed = self.pending.take().map(|p| (p.seed_start, p.seed_end));
+        for edit in edits {
+            if let Some(s) = prior_seed {
+                prior_seed = Some(shift_seed_through_edit(s, edit));
+            }
+        }
         let seed = widen_seed(prior_seed, this_seed);
         self.try_parse(owned_text, Some(edits[0]), seed)
     }
@@ -2890,5 +2964,110 @@ mod tests {
             .unwrap();
         assert_eq!(syntax.stats().full_parses, 1);
         assert_eq!(syntax.fold_range_at(0), Some((0, 2)));
+    }
+
+    /// A clock that reports its parse attempt already over budget from the
+    /// very first check — every [`Syntax::try_parse`] call driven by it
+    /// goes [`SyntaxReparseOutcome::Stale`] immediately, so a pending
+    /// seed inspected right after is exactly what the seed-widening logic
+    /// computed, with none of [`Syntax::finish_incremental`]'s own further
+    /// widening (that only runs once a parse actually completes).
+    struct AlwaysStale;
+
+    impl ParseClock for AlwaysStale {
+        fn start(&mut self) {}
+        fn elapsed(&mut self) -> Duration {
+            Duration::from_secs(1)
+        }
+    }
+
+    /// Reproduces the exact mix-up [`widen_seed`]'s own frame bug produced:
+    /// edit 1 inserts 10 bytes at byte 1000 and goes stale, recording its
+    /// seed in the byte frame of the text *after* that edit — `(1000,
+    /// 1010)`. Edit 2 then inserts 100 bytes at byte 0, which shifts every
+    /// byte at or after 0 (including edit 1's own bytes) forward by 100.
+    ///
+    /// The seed [`Syntax::continue_parse`] eventually resumes from must
+    /// cover edit 1's bytes at their *current* position, `[1100, 1110)`,
+    /// not the stale `[1000, 1010)` they were first recorded at — missing
+    /// that would leave `SyntaxReparseOutcome::Incremental`'s own
+    /// rehighlight bound unable to see edit 1 at all once the parse
+    /// finishes.
+    #[test]
+    fn a_pending_seed_is_shifted_through_a_later_edit_before_being_widened() {
+        // Enough statements that tree-sitter's own internal parse-action
+        // counter — which drives the progress callback every 100
+        // operations, regardless of wall time — gets checked at least
+        // once per attempt below; a short or trivial input can finish
+        // before the callback is ever consulted, which would make
+        // `AlwaysStale` a no-op.
+        let mut text = String::from("fn f() {\n");
+        for i in 0..2000 {
+            text.push_str(&format!("    let v{i} = {i};\n"));
+        }
+        text.push_str("}\n");
+
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        // Builds a base tree with the budget off, so this first parse
+        // always completes no matter how the progress callback would
+        // answer — only the two edits below need to go stale.
+        syntax.set_parse_budget(None);
+        assert_eq!(syntax.reparse(&text), SyntaxReparseOutcome::Full);
+
+        syntax.set_parse_budget(Some(Duration::from_millis(1)));
+        syntax.set_parse_clock(Box::new(AlwaysStale));
+
+        // Byte-splice directly (every char here is ASCII, so any index is
+        // a char boundary) and reparse by diffing text — avoids any
+        // row/column arithmetic, so the inserted byte offsets below are
+        // exact. The inserted markers (`~`, `#`) appear nowhere else in
+        // `text`, so `compute_edit`'s own longest-common-prefix/suffix
+        // scan can't accidentally extend past the real edit boundary.
+        let mut after_edit1 = text.clone();
+        after_edit1.insert_str(1000, "~~~~~~~~~~");
+        assert!(matches!(
+            syntax.reparse_incremental(&after_edit1),
+            SyntaxReparseOutcome::Stale { .. }
+        ));
+        assert_eq!(
+            syntax.pending.map(|p| (p.seed_start, p.seed_end)),
+            Some((1000, 1010)),
+            "edit 1's own seed, in the frame of the text it produced"
+        );
+
+        let mut after_edit2 = after_edit1.clone();
+        after_edit2.insert_str(0, &"#".repeat(100));
+        assert!(matches!(
+            syntax.reparse_incremental(&after_edit2),
+            SyntaxReparseOutcome::Stale { .. }
+        ));
+        assert_eq!(
+            syntax.pending.map(|p| (p.seed_start, p.seed_end)),
+            Some((0, 1110)),
+            "must cover edit 1's bytes shifted by edit 2's own 100-byte insert, \
+             not the stale (0, 1010) an unshifted union would produce"
+        );
+    }
+
+    #[test]
+    fn shift_byte_through_edit_passes_through_untouched_offsets() {
+        let edit = InputEdit {
+            start_byte: 10,
+            old_end_byte: 20,
+            new_end_byte: 15,
+            start_position: Point::new(0, 10),
+            old_end_position: Point::new(0, 20),
+            new_end_position: Point::new(0, 15),
+        };
+        // At or before the edit's own start: untouched either way.
+        assert_eq!(shift_byte_through_edit(5, &edit, false), 5);
+        assert_eq!(shift_byte_through_edit(10, &edit, true), 10);
+        // At or after the edit's old end: shifted by its byte delta (here
+        // a deletion, so the shift is backward).
+        assert_eq!(shift_byte_through_edit(30, &edit, false), 25);
+        // Strictly inside the replaced span has no exact image in the new
+        // frame; pick the conservative (widening) side per role.
+        assert_eq!(shift_byte_through_edit(12, &edit, false), 10);
+        assert_eq!(shift_byte_through_edit(12, &edit, true), 15);
     }
 }
