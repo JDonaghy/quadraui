@@ -32,6 +32,15 @@ one you depend on at once (#4048).
 
 ### Added
 
+- `Syntax::fold_range_at`: the foldable `(start_line, end_line)` range
+  headed by a given line, read from this `Syntax`'s own parse tree —
+  functions/blocks and multi-line comments for Rust, functions/classes
+  and multi-line strings for Python, objects/arrays for JSON, and
+  sections/fenced code blocks for Markdown. Reads the tree directly
+  rather than caching a separate fold-range list, so it stays correct
+  through `apply_edit`/`reparse_incremental`'s own incremental reparse
+  without any extra bookkeeping on every edit (#4104).
+
 - Published to crates.io: `readme`, `documentation`, `keywords`,
   `categories`, a declared `rust-version` floor (matching quadraui's
   own, since this crate is a member of quadraui's cargo workspace and

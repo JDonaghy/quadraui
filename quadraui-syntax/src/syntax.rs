@@ -687,6 +687,72 @@ impl Syntax {
         result
     }
 
+    /// The foldable range headed by `line`, if the parse tree has one —
+    /// what an editor's `za`/`zf`/gutter-click reaches for once nothing is
+    /// already folded there (see `quadraui_editor::view::folds::View::toggle_fold`).
+    /// `None` either when this language defines no foldable node kinds
+    /// ([`language::SyntaxLanguage::fold_node_kinds`]), nothing has been
+    /// parsed yet, or no foldable node *starts* on `line` with at least
+    /// one more source line inside it.
+    ///
+    /// Finds the smallest node enclosing the *end* of `line` — not its
+    /// start — and walks upward through its ancestors — the same
+    /// traversal [`Self::enclosing_scopes`] uses — stopping at the first
+    /// (innermost) one whose own kind is foldable and whose
+    /// `start_position.row` is exactly `line`. The end of the line, rather
+    /// than its first column, is what actually lands inside a header's own
+    /// opening construct: the token that opens a foldable body (`{`, `[`,
+    /// a markdown heading's text) is typically the *last* thing on its
+    /// header line, with everything to its left — indentation, a key, a
+    /// `:` — still belonging to an outer node that starts on an earlier
+    /// row. Reads straight off this `Syntax`'s current tree — already kept
+    /// incrementally up to date by
+    /// [`Self::apply_edit`]/[`Self::reparse_incremental`] — rather than
+    /// scanning or caching a separate fold-range list, so a keystroke
+    /// anywhere in a large file costs this one bounded tree descent, not a
+    /// whole-document recompute.
+    pub fn fold_range_at(&self, line: usize) -> Option<(usize, usize)> {
+        let fold_kinds = self.language.fold_node_kinds();
+        if fold_kinds.is_empty() {
+            return None;
+        }
+        let tree = self.last_tree.as_ref()?;
+        let text = self.last_text.as_deref().unwrap_or("");
+        let point = line_end_point(text, line)?;
+        let mut cur = tree.root_node().descendant_for_point_range(point, point);
+        while let Some(n) = cur {
+            let start = n.start_position();
+            if start.row == line {
+                if let Some((_, exclude_last_row)) =
+                    fold_kinds.iter().find(|(kind, _)| *kind == n.kind())
+                {
+                    let end = n.end_position();
+                    // tree-sitter's own convention: an end position at
+                    // column 0 means the node's content stops at the end
+                    // of the *previous* row — that row, not `end.row`
+                    // itself, is the node's true last content line (e.g.
+                    // a markdown `section` that ends exactly where the
+                    // next sibling heading begins).
+                    let content_end_row = if end.column == 0 && end.row > 0 {
+                        end.row - 1
+                    } else {
+                        end.row
+                    };
+                    let fold_end = if *exclude_last_row {
+                        content_end_row.wrapping_sub(1)
+                    } else {
+                        content_end_row
+                    };
+                    if fold_end > start.row && fold_end != usize::MAX {
+                        return Some((start.row, fold_end));
+                    }
+                }
+            }
+            cur = n.parent();
+        }
+        None
+    }
+
     /// Extract a human-readable name from a scope node.
     fn extract_node_name(node: &tree_sitter::Node, text: &str) -> String {
         // Try `name` field first (works for most node kinds)
@@ -1056,6 +1122,22 @@ fn byte_for_pos(text: &str, pos: Pos) -> Option<usize> {
     let line = &text[line_start..line_end];
     let mut chars = line.char_indices().map(|(i, _)| i).chain(Some(line.len()));
     chars.nth(pos.col).map(|i| line_start + i)
+}
+
+/// The tree-sitter [`Point`] at the end of `line` in `text` — its byte
+/// length, the column just past its last character and before any
+/// newline. [`Syntax::fold_range_at`] anchors its tree lookup here rather
+/// than at column 0; see that method's own doc for why. `None` if `line`
+/// is past `text`'s last line, same contract as [`byte_for_pos`].
+fn line_end_point(text: &str, line: usize) -> Option<Point> {
+    let mut line_start = 0;
+    for _ in 0..line {
+        line_start += text[line_start..].find('\n')? + 1;
+    }
+    let line_end = text[line_start..]
+        .find('\n')
+        .map_or(text.len(), |i| line_start + i);
+    Some(Point::new(line, line_end - line_start))
 }
 
 /// Compute the single [`InputEdit`] describing how `old` text became `new`
@@ -2337,5 +2419,117 @@ mod tests {
 
         assert_eq!(by_ref.text(), owned.text());
         assert_eq!(by_ref.line_highlights(), owned.line_highlights());
+    }
+
+    #[test]
+    fn fold_range_at_rust_function_body_hides_the_body_keeps_closing_brace() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax.reparse("fn main() {\n    let x = 1;\n    let y = 2;\n}\nafter\n");
+        assert_eq!(syntax.fold_range_at(0), Some((0, 2)));
+        // The closing brace's own line (3) isn't itself a fold header.
+        assert_eq!(syntax.fold_range_at(3), None);
+    }
+
+    #[test]
+    fn fold_range_at_rust_struct_fields_and_block_comment() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax.reparse(
+            "fn main() {\n    let x = 1;\n    /* multi\n    line\n    comment */\n}\n\nstruct Foo {\n    a: u32,\n}\n",
+        );
+        // The multi-line block comment folds independently of the
+        // function body that contains it.
+        assert_eq!(syntax.fold_range_at(2), Some((2, 3)));
+        // Struct fields fold the same way a function body does.
+        assert_eq!(syntax.fold_range_at(7), Some((7, 8)));
+    }
+
+    #[test]
+    fn fold_range_at_rust_single_line_or_empty_block_is_not_foldable() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax.reparse("fn f() {}\n\nfn g() {\n}\n");
+        // A single-line block has no body to hide.
+        assert_eq!(syntax.fold_range_at(0), None);
+        // Nor does an empty, two-line block — the closing brace sits
+        // right under the header with nothing in between.
+        assert_eq!(syntax.fold_range_at(2), None);
+    }
+
+    #[test]
+    fn fold_range_at_python_function_and_class_hide_the_whole_colon_block() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Python);
+        syntax.reparse(
+            "def hello():\n    x = 1\n    return x\n\nclass Foo:\n    def bar(self):\n        pass\n",
+        );
+        // Python has no dedicated closing-delimiter line, so the whole
+        // body — including its last line — is hidden.
+        assert_eq!(syntax.fold_range_at(0), Some((0, 2)));
+        assert_eq!(syntax.fold_range_at(4), Some((4, 6)));
+        // The nested `def bar(self):` is itself a header line too, for
+        // the single statement inside it.
+        assert_eq!(syntax.fold_range_at(5), Some((5, 6)));
+    }
+
+    #[test]
+    fn fold_range_at_python_multiline_string() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Python);
+        syntax.reparse("x = '''multi\nline\nstring'''\nafter\n");
+        assert_eq!(syntax.fold_range_at(0), Some((0, 2)));
+    }
+
+    #[test]
+    fn fold_range_at_json_object_and_array_keep_the_closing_delimiter_visible() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Json);
+        syntax.reparse("{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {\n    \"c\": 1\n  }\n}\n");
+        assert_eq!(syntax.fold_range_at(0), Some((0, 7)));
+        assert_eq!(syntax.fold_range_at(1), Some((1, 3)));
+        assert_eq!(syntax.fold_range_at(5), Some((5, 6)));
+    }
+
+    #[test]
+    fn fold_range_at_markdown_sections_nest_and_swallow_a_trailing_blank_line() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Markdown);
+        syntax.reparse("# Title\n\nSome text\n\n## Sub\n\nMore text\n\n# Title2\nend\n");
+        assert_eq!(syntax.fold_range_at(0), Some((0, 7)));
+        assert_eq!(syntax.fold_range_at(4), Some((4, 7)));
+        assert_eq!(syntax.fold_range_at(8), Some((8, 9)));
+    }
+
+    #[test]
+    fn fold_range_at_markdown_fenced_code_block_keeps_its_closing_fence_visible() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Markdown);
+        syntax.reparse("# T\n\n```rust\nfn f() {}\nlet x = 1;\n```\n\ntext\n");
+        assert_eq!(syntax.fold_range_at(2), Some((2, 4)));
+    }
+
+    #[test]
+    fn fold_range_at_is_none_before_any_parse() {
+        let syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        assert_eq!(syntax.fold_range_at(0), None);
+    }
+
+    #[test]
+    fn fold_range_at_is_none_for_a_language_with_no_fold_kinds() {
+        // Lua has no `fold_node_kinds` entries (yet); every line reports
+        // no fold rather than, say, panicking on an unhandled kind.
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Lua);
+        syntax.reparse("function hello()\n    local x = 42\nend\n");
+        assert_eq!(syntax.fold_range_at(0), None);
+    }
+
+    #[test]
+    fn fold_range_at_tracks_an_incremental_edit_without_a_full_reparse() {
+        let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+        syntax.reparse("fn main() {\n    let x = 1;\n}\nafter\n");
+        assert_eq!(syntax.fold_range_at(0), Some((0, 1)));
+
+        // Insert a second statement into the body through the same
+        // incremental path every keystroke uses; the fold range must grow
+        // to match the now-longer body, read straight off the
+        // incrementally reparsed tree rather than any stale cache.
+        syntax
+            .apply_edit(&Edit::insert(Pos::new(1, 14), "\n    let y = 2;"))
+            .unwrap();
+        assert_eq!(syntax.stats().full_parses, 1);
+        assert_eq!(syntax.fold_range_at(0), Some((0, 2)));
     }
 }

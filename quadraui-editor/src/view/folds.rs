@@ -123,9 +123,10 @@ impl View {
     /// closed fold (its header or any hidden line), opens the outermost
     /// one — the fold actually drawn there; otherwise closes the
     /// innermost defined fold containing it, or — when nothing is defined
-    /// there yet — detects and closes an indent-derived range via
-    /// [`detect_indent_fold_range`]. Returns `true` if the view's fold
-    /// state changed.
+    /// there yet — closes whatever range [`Document::fold_range_at`]
+    /// detects there (the attached `Syntax`'s tree, or
+    /// [`detect_indent_fold_range`] with none attached). Returns `true` if
+    /// the view's fold state changed.
     pub fn toggle_fold(&mut self, doc: &Document, line: usize) -> bool {
         if let Some(closed) = self.enclosing_closed_fold(line).copied() {
             self.open_fold(closed.start);
@@ -135,7 +136,7 @@ impl View {
             self.close_fold(def.start, def.end);
             return true;
         }
-        if let Some((start, end)) = detect_indent_fold_range(doc, line) {
+        if let Some((start, end)) = doc.fold_range_at(line) {
             self.close_fold(start, end);
             return true;
         }
@@ -483,5 +484,70 @@ mod tests {
         let doc = Document::from_text("if x {\n    a\n\n    b\n}\nafter", UndoKind::Linear);
         assert_eq!(detect_indent_fold_range(&doc, 0), Some((0, 3)));
         assert_eq!(detect_indent_fold_range(&doc, 4), None);
+    }
+
+    #[cfg(feature = "syntax")]
+    mod syntax_derived_fold_ranges {
+        use super::*;
+        use quadraui_syntax::{Syntax, SyntaxLanguage};
+
+        /// A block comment is indented no deeper than its own first line,
+        /// so [`detect_indent_fold_range`] alone never finds it — a
+        /// `Syntax`-derived range must take priority over that fallback
+        /// at the same call site, not just apply when indentation finds
+        /// nothing.
+        #[test]
+        fn toggle_fold_uses_the_syntax_derived_range_when_one_is_attached() {
+            let mut doc = Document::from_text(
+                "fn main() {\n    let x = 1;\n    /* multi\n    line\n    comment */\n}\nafter",
+                UndoKind::Linear,
+            );
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+            assert_eq!(detect_indent_fold_range(&doc, 2), None);
+
+            let mut v = view();
+            assert!(v.toggle_fold(&doc, 2));
+            assert_eq!(v.fold_at(2), Some(&FoldRegion { start: 2, end: 3 }));
+        }
+
+        /// The same document, with no `Syntax` attached at all, falls all
+        /// the way back to [`detect_indent_fold_range`] — which can't see
+        /// the block comment's own boundaries — so `za` on that line finds
+        /// nothing to fold.
+        #[test]
+        fn toggle_fold_falls_back_to_indentation_without_an_attached_syntax() {
+            let doc = Document::from_text(
+                "fn main() {\n    let x = 1;\n    /* multi\n    line\n    comment */\n}\nafter",
+                UndoKind::Linear,
+            );
+            let mut v = view();
+            assert!(!v.toggle_fold(&doc, 2));
+        }
+
+        /// Two views over the same `Syntax`-attached document each keep
+        /// their own closed/open state — the same independence
+        /// indent-derived folds already have, now also true when the
+        /// range came from the parse tree instead.
+        #[test]
+        fn two_views_over_one_syntax_attached_document_fold_independently() {
+            let mut doc =
+                Document::from_text("fn main() {\n    let x = 1;\n}\nafter", UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+
+            let mut a = view();
+            let mut b = view();
+            assert!(a.toggle_fold(&doc, 0));
+            assert_eq!(a.fold_at(0), Some(&FoldRegion { start: 0, end: 1 }));
+            assert!(b.fold_at(0).is_none());
+            assert!(!b.is_line_hidden(1));
+
+            assert!(b.toggle_fold(&doc, 0));
+            assert_eq!(b.fold_at(0), Some(&FoldRegion { start: 0, end: 1 }));
+
+            // Reopening `a`'s fold leaves `b`'s own copy closed.
+            assert!(a.toggle_fold(&doc, 0));
+            assert!(a.fold_at(0).is_none());
+            assert_eq!(b.fold_at(0), Some(&FoldRegion { start: 0, end: 1 }));
+        }
     }
 }
