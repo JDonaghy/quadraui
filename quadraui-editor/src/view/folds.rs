@@ -10,6 +10,8 @@
 //! vimcode's: neither list is part of a document's own state, so it isn't
 //! persisted or shared across [`View`]s on the same document.
 
+use std::collections::HashMap;
+
 use quadraui_text::{Edit, FoldAction, Pos, Range};
 
 use crate::document::marks::shift_pos_for_edit;
@@ -249,22 +251,39 @@ impl View {
     /// whatever [`Document::fold_range_at`] would detect) reads
     /// `Some(false)`; `None` when `line` isn't a fold header at all.
     /// Read-only: unlike `toggle_fold` this never defines or closes
-    /// anything, so painting a frame's gutter can call it on every visible
-    /// row with no side effect.
-    ///
-    /// The "is this a header at all" question goes through
-    /// [`Document::is_fold_header`], not [`Document::fold_range_at`]:
-    /// this only needs to know whether `line` *starts* a block, never
-    /// where that block ends, and the two cost differently on an
-    /// indent-derived range — see that method's own doc.
+    /// anything. A frame painting many rows asks [`Self::fold_markers`]
+    /// instead, which answers the same question for a batch of lines.
     pub fn fold_marker_at(&self, doc: &Document, line: usize) -> Option<bool> {
-        if self.fold_at(line).is_some() {
-            return Some(true);
-        }
-        if let Some(def) = self.enclosing_fold_def(line) {
-            return (def.start == line).then_some(false);
-        }
-        doc.is_fold_header(line).then_some(false)
+        self.fold_markers(doc, &[line]).pop().flatten()
+    }
+
+    /// [`Self::fold_marker_at`] for every line in `lines`, in the same
+    /// order — what a frame's gutter asks once for all of its visible
+    /// rows. Each buffer line is read at most once for the whole batch:
+    /// the indent check for one row ("is the next non-blank line indented
+    /// deeper?") reads the line below it, which is usually the next row's
+    /// own line, so a batch of consecutive rows costs about one rope read
+    /// per row rather than three. The "is this a header at all" question
+    /// never asks where a block ends, so no line's answer depends on its
+    /// block's length.
+    pub fn fold_markers(&self, doc: &Document, lines: &[usize]) -> Vec<Option<bool>> {
+        let total = doc.line_count();
+        let mut shapes: HashMap<usize, LineShape> = HashMap::new();
+        let mut shape = |idx: usize| *shapes.entry(idx).or_insert_with(|| line_shape(doc, idx));
+        lines
+            .iter()
+            .map(|&line| {
+                if self.fold_at(line).is_some() {
+                    return Some(true);
+                }
+                if let Some(def) = self.enclosing_fold_def(line) {
+                    return (def.start == line).then_some(false);
+                }
+                let header = doc.syntax_is_fold_header(line)
+                    || indent_fold_header_exists_with(total, line, &mut shape);
+                header.then_some(false)
+            })
+            .collect()
     }
 
     /// Re-maps every closed fold and fold definition by `edit`, so a
@@ -696,10 +715,12 @@ fn detect_enclosing_fold_range(doc: &impl FoldLines, line: usize) -> Option<(usi
 /// A line's indentation, counting a tab as 4 columns — the same measure
 /// [`detect_indent_fold_range`] compares consecutive lines by.
 fn line_indent(doc: &impl FoldLines, line: usize) -> usize {
+    doc.line(line).map_or(0, |text| indent_of(&text))
+}
+
+/// [`line_indent`] of an already-read line's text.
+fn indent_of(text: &str) -> usize {
     const TAB_WIDTH: usize = 4;
-    let Some(text) = doc.line(line) else {
-        return 0;
-    };
     let mut indent = 0usize;
     for ch in text.chars() {
         match ch {
@@ -724,33 +745,56 @@ pub fn detect_indent_fold_range(doc: &Document, start_line: usize) -> Option<(us
 
 /// Cheap existence counterpart to [`detect_indent_fold_range`]: whether
 /// `start_line` heads an indent-derived fold, without walking to find
-/// where the block ends. [`Document::is_fold_header`] calls this once per
-/// visible row on every frame, so it has to cost that — never the block's
-/// own length.
-pub(crate) fn indent_has_fold_header(doc: &Document, start_line: usize) -> bool {
-    indent_fold_header_exists(doc, start_line)
+/// where the block ends.
+#[cfg(test)]
+fn indent_fold_header_exists(doc: &impl FoldLines, start_line: usize) -> bool {
+    indent_fold_header_exists_with(doc.line_count(), start_line, &mut |idx| {
+        line_shape(doc, idx)
+    })
 }
 
-/// [`indent_has_fold_header`] over any [`FoldLines`]. [`indent_fold_range`]
+/// [`indent_fold_header_exists`] reading each line's [`LineShape`]
+/// through `shape`, so a caller checking many lines at once
+/// ([`View::fold_markers`]) can memoise the reads. [`indent_fold_range`]
 /// only ever extends the range while the next non-blank line stays
 /// indented deeper than the header, and stops the moment one isn't — so
 /// the very first non-blank line after `start_line` already answers the
 /// question the whole walk would. Reads only as many lines as there are
 /// leading blank ones, not the block's length.
-fn indent_fold_header_exists(doc: &impl FoldLines, start_line: usize) -> bool {
-    let total = doc.line_count();
+fn indent_fold_header_exists_with(
+    total: usize,
+    start_line: usize,
+    shape: &mut impl FnMut(usize) -> LineShape,
+) -> bool {
     if start_line + 1 >= total {
         return false;
     }
-    let base_indent = line_indent(doc, start_line);
+    let base_indent = shape(start_line).indent;
     for idx in (start_line + 1)..total {
-        let text = doc.line(idx).unwrap_or_default();
-        if text.trim().is_empty() {
+        let next = shape(idx);
+        if next.blank {
             continue;
         }
-        return line_indent(doc, idx) > base_indent;
+        return next.indent > base_indent;
     }
     false
+}
+
+/// What the indent fold check needs from one line: its
+/// [`line_indent`] and whether it is blank (whitespace only).
+#[derive(Clone, Copy)]
+struct LineShape {
+    indent: usize,
+    blank: bool,
+}
+
+/// One line's [`LineShape`] from a single read of its text.
+fn line_shape(doc: &impl FoldLines, line: usize) -> LineShape {
+    let text = doc.line(line).unwrap_or_default();
+    LineShape {
+        indent: indent_of(&text),
+        blank: text.trim().is_empty(),
+    }
 }
 
 /// [`detect_indent_fold_range`] over any [`FoldLines`].
@@ -972,26 +1016,44 @@ mod tests {
         assert_eq!(v.fold_marker_at(&doc, 0), Some(false));
     }
 
-    /// [`Document::is_fold_header`] agrees with [`Document::fold_range_at`]
+    /// The indent header check agrees with [`Document::fold_range_at`]
     /// about which lines are headers, without ever being asked where a
-    /// block ends — the existence-only question [`View::fold_marker_at`]
+    /// block ends — the existence-only question [`View::fold_markers`]
     /// needs on every visible row each frame.
     #[test]
-    fn is_fold_header_agrees_with_fold_range_at_about_which_lines_head_a_block() {
+    fn indent_header_check_agrees_with_fold_range_at_about_which_lines_head_a_block() {
         let doc = Document::from_text(
             "fn main() {\n    let x = 1;\n    let y = 2;\n}\nafter",
             UndoKind::Linear,
         );
-        assert!(doc.is_fold_header(0));
+        assert!(indent_fold_header_exists(&doc, 0));
         assert_eq!(doc.fold_range_at(0), Some((0, 2)));
 
-        assert!(!doc.is_fold_header(1));
+        assert!(!indent_fold_header_exists(&doc, 1));
         assert_eq!(doc.fold_range_at(1), None);
 
         // The last line has nothing after it to be indented deeper than,
         // so it's not a header either.
-        assert!(!doc.is_fold_header(4));
+        assert!(!indent_fold_header_exists(&doc, 4));
         assert_eq!(doc.fold_range_at(4), None);
+    }
+
+    #[test]
+    fn fold_markers_matches_fold_marker_at_line_by_line() {
+        let doc = Document::from_text(
+            "fn main() {\n    if x {\n\n        a\n    }\n}\nafter\n  tail",
+            UndoKind::Linear,
+        );
+        let mut v = view();
+        v.close_fold(1, 3);
+        let lines: Vec<usize> = (0..doc.line_count()).chain([1, 0]).collect();
+        let batch = v.fold_markers(&doc, &lines);
+        let single: Vec<_> = lines.iter().map(|&l| v.fold_marker_at(&doc, l)).collect();
+        assert_eq!(batch, single);
+        assert_eq!(batch[0], Some(false));
+        assert_eq!(batch[1], Some(true));
+        assert_eq!(batch[6], Some(false), "`after` heads the indented `tail`");
+        assert_eq!(batch[7], None);
     }
 
     #[test]

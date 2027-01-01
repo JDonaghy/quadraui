@@ -3478,11 +3478,21 @@ impl EditorWidget {
         // there's no attached `Syntax` (or the `syntax` feature is off), or
         // an explicit `with_highlighter` overrides it.
         let syntax_lines = self.syntax_lines(&doc, &rows_plan);
+        // Asked once for the whole visible window, not per row: the batch
+        // reads each buffer line at most once, where a per-row query
+        // re-reads the line below every row for its indent check.
+        let fold_markers = if self.line_numbers {
+            let lines: Vec<usize> = rows_plan.iter().map(|row| row.line).collect();
+            view.fold_markers(&doc, &lines)
+        } else {
+            vec![None; rows_plan.len()]
+        };
         editor.lines = rows_plan
             .iter()
-            .map(|row| {
+            .zip(fold_markers)
+            .map(|(row, fold_marker)| {
                 self.editor_line_for_row(
-                    &view,
+                    fold_marker,
                     &doc,
                     row,
                     digits,
@@ -3586,10 +3596,13 @@ impl EditorWidget {
     /// body below it, and a wrap segment shows just its own slice of the
     /// buffer line's text, with the highlighter/syntax/search spans
     /// computed over the full line clipped and shifted onto it.
+    /// `fold_marker` is `row.line`'s entry from
+    /// [`quadraui_editor::view::View::fold_markers`], which the caller
+    /// resolves for the whole visible window at once.
     #[allow(clippy::too_many_arguments)]
     fn editor_line_for_row(
         &self,
-        view: &SessionView,
+        fold_marker: Option<bool>,
         doc: &Document,
         row: &quadraui_editor::view::VisualRow,
         digits: usize,
@@ -3664,7 +3677,7 @@ impl EditorWidget {
             // than in front of it.
             gutter_text: if self.line_numbers && !is_wrap_continuation {
                 let digits = format!("{:>digits$}", row.line + 1);
-                match view.fold_marker_at(doc, row.line) {
+                match fold_marker {
                     Some(true) => format!("{digits}+"),
                     Some(false) => format!("{digits}-"),
                     None => digits,
@@ -4972,9 +4985,9 @@ mod tests {
     }
 
     /// The same one-block document, but with line numbers (and so the
-    /// gutter's fold markers) on: every visible row now also asks
-    /// [`quadraui_editor::view::View::fold_marker_at`] for its own
-    /// indent-derived range, the cost the gutter marker adds on top of
+    /// gutter's fold markers) on: every frame now also asks
+    /// [`quadraui_editor::view::View::fold_markers`] whether each visible
+    /// row heads an indent-derived block, the cost the gutter marker adds on top of
     /// [`insert_then_frame_cost_inside_one_large_indented_block_does_not_grow_with_document_size`]'s
     /// own bound. Every middle line's own indent matches its neighbours'
     /// (none is a fold header), so each of those probes resolves in O(1)
@@ -4995,15 +5008,12 @@ mod tests {
     /// [`insert_then_frame_cost_with_fold_markers_does_not_grow_with_document_size`],
     /// but with the cursor (and so the view's scroll position) at the top
     /// of the file instead of the middle, keeping the block's own header
-    /// row on screen every frame. That's the case the sibling test's own
-    /// doc comment calls out as missing: with the header scrolled out of
-    /// view, `View::fold_marker_at` is never asked about it, and the
-    /// indent fallback it resolves through (`Document::fold_range_at`)
-    /// only costs `O(1)` for a line in the block's *middle* anyway — see
-    /// that method's own doc. On the header, the naive range detector
-    /// walks the rest of the block to find where it ends, so a header on
-    /// screen in a multi-hundred-thousand-line block is exactly the case
-    /// that must not grow with the document's size.
+    /// row on screen every frame. With the header scrolled out of view,
+    /// `View::fold_markers` is never asked about it; on the header, a
+    /// check that resolved the block's whole range would walk the rest of
+    /// the block to find where it ends, so a header on screen in a
+    /// multi-hundred-thousand-line block is exactly the case that must
+    /// not grow with the document's size.
     #[test]
     fn insert_then_frame_cost_with_a_visible_fold_header_does_not_grow_with_document_size() {
         // Column 1, not 0: column 0 of line 1 sits just inside the `{`
