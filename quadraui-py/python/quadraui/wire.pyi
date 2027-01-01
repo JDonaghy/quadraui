@@ -948,7 +948,7 @@ HelpOverlayAction = Literal['Opened', 'Closed']
 # The sub-region of a primitive an incoming pointer event landed on, attached to the enriched event's `"hit"` key (alongside `widget`, the primitive's own id) so the binding's own event handler can react to "row 3" or "the divider" without re-deriving hit geometry itself.
 HitDetail = Union[_HitDetailSplitFirstPane, _HitDetailSplitSecondPane, _HitDetailSplitDivider, _HitDetailSplitTreeDivider, _HitDetailWidgetBody, _HitDetailWidgetPart, _HitDetailScrollBody, _HitDetailScrollScrollbarTrackBefore, _HitDetailScrollScrollbarThumb, _HitDetailScrollScrollbarTrackAfter, _HitDetailRow, _HitDetailContainerBody]
 
-# `Icon`'s two accepted wire shapes. `serde` tries an `#[serde(untagged)]` enum's variants in declaration order, so `Codicon` (the only shape with a `codicon` field) is listed first.
+# `Icon`'s two accepted wire shapes. `serde` tries an `#[serde(untagged)]` enum's variants in declaration order, so `Codicon` (the only shape with a `codicon` field) is listed first. Both shapes accept an optional `image` key carrying `Self::image`'s wire form — see `Icon::image`'s doc for why a `None` icon still round-trips through its original two-/three-field JSON.
 Icon = Union[_Icon1, _Icon2]
 
 class IconGrid(TypedDict):
@@ -3118,11 +3118,13 @@ class _Icon1(TypedDict):
     codicon: str
     color: NotRequired[Optional[Color]]
     fallback: str
+    image: NotRequired[Optional[ImageSource]]
 
 class _Icon2(TypedDict):
     color: NotRequired[Optional[Color]]
     fallback: str
     glyph: str
+    image: NotRequired[Optional[ImageSource]]
 
 class _IconGridEventContextMenuRequested(TypedDict):
     idx: int

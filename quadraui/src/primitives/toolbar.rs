@@ -79,15 +79,17 @@
 //! For an icon outside the bundled codicon font's coverage, set
 //! [`ToolbarButton::Action::spec`] to a [`crate::primitives::button::ButtonSpec`]
 //! whose `icon` is [`Icon::from_image`]. GTK/macOS/Win paint it through
-//! [`crate::primitives::button::native_surface_paint::paint`] for a
-//! `Normal`-size action (the same painter a `spec`-backed action already
-//! uses) and through [`large_stacked_icon_image`]'s own
-//! `paint_large_action` call for a `ButtonSize::Large` one — either way
 //! [`crate::PaintSurface::surface_draw_image`], never the glyph text
-//! run; TUI has no inline per-glyph graphics slot in its
-//! `[ icon label (k) ]` cell run, so set `Action::icon` (the plain
-//! string field above) to the same fallback text — TUI reads that
-//! field directly and never consults `spec.icon`.
+//! run: [`crate::primitives::button::native_surface_paint::paint`] for
+//! a `Normal`-size action (the same painter a `spec`-backed action
+//! already uses), or `paint_large_action`, gated on
+//! [`large_stacked_icon_image`], for a `ButtonSize::Large` one. TUI has
+//! no inline per-glyph graphics slot in its `[ icon label (k) ]` cell
+//! run, so set `Action::icon` (the plain string field above) to the
+//! same fallback text — TUI reads that field directly and never
+//! consults `spec.icon`, and on a pixel backend the decoded image still
+//! wins over that same string whenever both are set, so the TUI-only
+//! fallback never pre-empts the image it exists to degrade from.
 
 // The cell-grid half of this widget, split out of one file because the
 // terminal rasteriser is the largest single painter here: `cell_layout`
@@ -2873,27 +2875,24 @@ pub(crate) fn large_stacked_content<'a>(
 
 /// The full [`crate::types::Icon`] a [`crate::primitives::button::ButtonSize::Large`]
 /// `Action`'s stacked icon row paints as a decoded image instead of
-/// [`large_stacked_content`]'s glyph text run — `Some` only when `icon`
-/// (the `Action`/`SplitButton` legacy string field, same precedence
-/// [`large_stacked_content`] itself applies) is unset, so an explicit
-/// legacy override still wins over `spec.icon`, and `spec.icon` itself
-/// carries a decoded [`crate::types::Icon::image`] — `None` for an
-/// ordinary glyph-only icon, so the caller keeps painting
-/// [`large_stacked_content`]'s text run exactly as before.
-/// `native_surface_paint::paint_large_action` is the one caller, so it
-/// shares that module's feature gate.
+/// [`large_stacked_content`]'s glyph text run — `Some` whenever
+/// `spec.icon` carries a decoded [`crate::types::Icon::image`], `None`
+/// for an ordinary glyph-only icon. The image wins on this function's
+/// pixel-backend callers even when the `Action`/`SplitButton` legacy
+/// `icon` string is also set: that string exists for TUI's mandatory
+/// text fallback (see this module's doc), and a pixel backend that let
+/// it pre-empt a decoded image here would defeat that fallback design
+/// by always showing text instead of the image it was meant to degrade
+/// from. `native_surface_paint::paint_large_action` is the one caller,
+/// so it shares that module's feature gate.
 #[cfg(any(
     feature = "gtk",
     feature = "win",
     all(feature = "macos", target_os = "macos")
 ))]
-pub(crate) fn large_stacked_icon_image<'a>(
-    icon: Option<&str>,
-    spec: &'a crate::primitives::button::ButtonSpec,
-) -> Option<&'a crate::types::Icon> {
-    if icon.is_some() {
-        return None;
-    }
+pub(crate) fn large_stacked_icon_image(
+    spec: &crate::primitives::button::ButtonSpec,
+) -> Option<&crate::types::Icon> {
     spec.icon.as_ref().filter(|icon| icon.image.is_some())
 }
 
@@ -4280,7 +4279,7 @@ pub(crate) mod native_surface_paint {
                         if spec.size == button::ButtonSize::Large {
                             let (icon_text, label) =
                                 super::large_stacked_content(label, icon.as_deref(), spec);
-                            let icon_image = super::large_stacked_icon_image(icon.as_deref(), spec);
+                            let icon_image = super::large_stacked_icon_image(spec);
                             paint_large_action(
                                 &resolved_button,
                                 icon_text,
@@ -4950,7 +4949,7 @@ pub(crate) mod native_surface_paint {
                 if spec.size == button::ButtonSize::Large && !stacked {
                     let (icon_text, label) =
                         super::large_stacked_content(label, icon.as_deref(), spec);
-                    let icon_image = super::large_stacked_icon_image(icon.as_deref(), spec);
+                    let icon_image = super::large_stacked_icon_image(spec);
                     paint_large_action(
                         &resolved_button,
                         icon_text,
@@ -5426,6 +5425,46 @@ pub(crate) mod native_surface_paint {
                 !surface.text_runs.iter().any(|(_, t, _)| t == "V"),
                 "an image-backed icon must not also paint its glyph/fallback \
                  as a text run; text runs were {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// The module doc's recommended setup for a pixel-backend
+        /// image with a TUI text fallback: a `Large` `Action` carrying
+        /// both the legacy `icon` string (for TUI, which never reads
+        /// `spec`) and a `spec.icon` with a decoded image. On a pixel
+        /// backend the image must win — painting the legacy string
+        /// here too would mean a caller who follows the module doc
+        /// never sees the image on GTK/macOS/Win.
+        #[test]
+        fn large_action_image_wins_over_legacy_icon_string() {
+            let source = crate::ImageSource::Bytes(vec![7, 8, 9]);
+            let mut spec = crate::primitives::button::ButtonSpec::new("View");
+            spec.size = button::ButtonSize::Large;
+            spec.icon = Some(crate::types::Icon::from_image(source.clone(), "V"));
+            let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("tb:view"),
+                label: String::new(),
+                icon: Some("\u{eb17}".to_string()),
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }]);
+            let (_, surface) = paint_measured(&bar, None);
+
+            assert!(
+                surface.images.iter().any(|(_, s)| *s == source),
+                "a Large action's image-backed spec.icon must paint through \
+                 surface_draw_image even when the legacy icon string is also \
+                 set; images were {:?}",
+                surface.images,
+            );
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t == "\u{eb17}"),
+                "the legacy icon string must not also paint as a text run \
+                 once the image wins; text runs were {:?}",
                 surface.text_runs,
             );
         }

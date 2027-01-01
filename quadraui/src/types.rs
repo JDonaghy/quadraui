@@ -254,9 +254,11 @@ impl StyledText {
 ///
 /// A third source, [`Self::from_image`], carries a [`crate::ImageSource`]
 /// instead of either of the above, for an icon the bundled codicon font
-/// has no coverage for. It has no dedicated wire shape yet — a Rust
-/// caller builds it directly — so the two wire shapes above are
-/// unaffected.
+/// has no coverage for. Both wire shapes above also accept an optional
+/// `image` key (the same [`crate::ImageSource`] wire form, e.g.
+/// `{"Bytes": [...]}` / `{"Path": "..."}`) carrying [`Self::image`]; a
+/// Python/JS caller sets it directly in the descriptor dict the same way
+/// [`Self::from_image`] sets it in Rust.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Icon {
     /// Nerd Font / icon-font glyph string. Equal to [`Self::fallback`]
@@ -281,7 +283,8 @@ pub struct Icon {
     #[serde(default)]
     pub color: Option<Color>,
     /// Decoded-image source backing this icon instead of a font glyph —
-    /// set only by [`Self::from_image`]; `None` for every other
+    /// set by [`Self::from_image`] in Rust, or by an `image` key in
+    /// either wire shape (see the struct doc); `None` for every other
     /// constructor. A painter that honours this field (today:
     /// [`crate::primitives::button::native_surface_paint::paint`], a
     /// [`crate::primitives::button::ButtonSpec`]-backed
@@ -292,12 +295,11 @@ pub struct Icon {
     /// painting [`Self::glyph`]/[`Self::fallback`] as text — harmless,
     /// since [`Self::from_image`] sets `glyph == fallback`.
     ///
-    /// `skip_serializing_if`: the manual [`Deserialize`] impl below has
-    /// no wire shape that reads this field back (see [`Self::from_image`]'s
-    /// doc), so a `None` icon — every existing one — round-trips through
-    /// the exact two-field/three-field JSON shape it always has; only an
-    /// image-backed icon's serialized form carries a key its own
-    /// `Deserialize` can't consume.
+    /// `skip_serializing_if`: omits the `image` key entirely when `None`,
+    /// so a plain icon — every existing one — still round-trips through
+    /// the exact two-field/three-field JSON shape it always has; the
+    /// manual [`Deserialize`] impl below reads the key back via
+    /// `#[serde(default)]` when it is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<crate::ImageSource>,
 }
@@ -413,7 +415,10 @@ impl Icon {
 
 /// [`Icon`]'s two accepted wire shapes. `serde` tries an
 /// `#[serde(untagged)]` enum's variants in declaration order, so `Codicon`
-/// (the only shape with a `codicon` field) is listed first.
+/// (the only shape with a `codicon` field) is listed first. Both shapes
+/// accept an optional `image` key carrying [`Self::image`]'s wire form —
+/// see [`Icon::image`]'s doc for why a `None` icon still round-trips
+/// through its original two-/three-field JSON.
 #[derive(Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
@@ -423,12 +428,16 @@ enum IconWire {
         fallback: String,
         #[serde(default)]
         color: Option<Color>,
+        #[serde(default)]
+        image: Option<crate::ImageSource>,
     },
     Glyph {
         glyph: String,
         fallback: String,
         #[serde(default)]
         color: Option<Color>,
+        #[serde(default)]
+        image: Option<crate::ImageSource>,
     },
 }
 
@@ -451,16 +460,18 @@ impl<'de> Deserialize<'de> for Icon {
                 glyph,
                 fallback,
                 color,
+                image,
             } => Ok(Icon {
                 glyph,
                 fallback,
                 color,
-                image: None,
+                image,
             }),
             IconWire::Codicon {
                 codicon,
                 fallback,
                 color,
+                image,
             } => {
                 let glyph = crate::codicon_names::codepoint(&codicon).ok_or_else(|| {
                     serde::de::Error::custom(format!(
@@ -471,7 +482,7 @@ impl<'de> Deserialize<'de> for Icon {
                     glyph: glyph.to_string(),
                     fallback,
                     color,
-                    image: None,
+                    image,
                 })
             }
         }
@@ -1625,18 +1636,43 @@ mod tests {
         assert!(!json.contains("\"image\""), "got {json}");
     }
 
-    /// [`Icon::image`] has no wire shape yet (see [`Icon::from_image`]'s
-    /// doc): serializing an image-backed icon and deserializing it back
-    /// drops the image, since `IconWire` has no variant that reads it —
-    /// a known, documented gap rather than a silent data-loss surprise.
+    /// [`Icon::image`] round-trips through both wire shapes — `IconWire`
+    /// carries an `image` key alongside `glyph`/`codicon` — so a
+    /// Python/JS caller can set it directly in a descriptor dict without
+    /// going through [`Icon::from_image`] in Rust.
     #[test]
-    fn from_image_icon_does_not_round_trip_through_wire_json_yet() {
+    fn from_image_icon_round_trips_through_wire_json() {
         let source = crate::ImageSource::Path("/tmp/bold.svg".into());
         let icon = Icon::from_image(source, "B");
         let json = serde_json::to_string(&icon).unwrap();
         assert!(json.contains("\"image\""));
         let round_tripped: Icon = serde_json::from_str(&json).unwrap();
-        assert_eq!(round_tripped.image, None);
-        assert_eq!(round_tripped.glyph, "B");
+        assert_eq!(round_tripped, icon);
+    }
+
+    /// The exact wire payload a Python/JS binding sends for an
+    /// image-backed icon — `image: {"Bytes": [...]}` alongside
+    /// `glyph`/`fallback` — decodes `Icon::image` rather than silently
+    /// dropping the key.
+    #[test]
+    fn icon_deserializes_the_image_wire_key_from_the_glyph_shape() {
+        let icon: Icon = serde_json::from_str(
+            r#"{"glyph": "\ueb17", "fallback": "V", "image": {"Bytes": [1, 2, 3]}}"#,
+        )
+        .unwrap();
+        assert_eq!(icon.image, Some(crate::ImageSource::Bytes(vec![1, 2, 3])));
+    }
+
+    /// Same wire key, on the `codicon` shape instead of `glyph`.
+    #[test]
+    fn icon_deserializes_the_image_wire_key_from_the_codicon_shape() {
+        let icon: Icon = serde_json::from_str(
+            r#"{"codicon": "folder", "fallback": "DIR", "image": {"Path": "/tmp/x.png"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            icon.image,
+            Some(crate::ImageSource::Path("/tmp/x.png".into()))
+        );
     }
 }
