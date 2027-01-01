@@ -41,7 +41,7 @@
 
 use crate::event::{Point, Rect};
 use crate::popup::OpenPopup;
-use crate::primitive::DynWidget;
+use crate::primitive::{DynWidget, PrimitiveLayout};
 use crate::types::WidgetId;
 
 /// One [`crate::interactive::Interactive`] widget's current-frame
@@ -190,6 +190,98 @@ impl FrameTree {
     pub fn find(&self, id: &WidgetId) -> Option<&FrameTreeNode> {
         self.nodes.iter().find(|node| &node.id == id)
     }
+}
+
+/// The deepest [`DynWidget`] reached by recursing into a node's own
+/// [`DynWidget::children`] — the node itself when it has none
+/// (`children` defaults to empty, so a flat [`FrameTree::push`] tree's
+/// answer is always that node), or a descendant however many levels
+/// down, addressed by its own id/rect exactly as a root node would be.
+///
+/// `parent` is the immediate container id the answer was reached
+/// through (`None` for a root node with no match inside it) — an
+/// internal seam for the ancestor-bubbling walk a later slice of the
+/// container epic adds (`docs/decisions/DECISIONS.md` D-041), not read
+/// by this one.
+pub(crate) struct DeepHit<'a> {
+    pub(crate) id: WidgetId,
+    pub(crate) rect: Rect,
+    pub(crate) widget: &'a dyn DynWidget,
+    #[allow(dead_code)]
+    pub(crate) parent: Option<WidgetId>,
+}
+
+/// Recurse from `widget`'s own resolved `layout` (already known to place
+/// `widget` at `rect`, under `id`) into [`DynWidget::children`], in
+/// reverse — topmost-first, the same "last pushed paints on top, hit-test
+/// picks it" rule [`FrameTree::hit_test`] itself follows — for the
+/// deepest one whose own rect contains `point` and carries an id of its
+/// own, recursing again into *its* children before accepting it so a
+/// grandchild answers before its parent does. Falls back to `(id, rect,
+/// widget)` — `widget` itself — when no child matches, including every
+/// childless widget via `DynWidget::children`'s empty default: the
+/// gap-between-children and flat-tree case.
+///
+/// A child with no id of its own ([`DynWidget::id`] answering `None`) is
+/// not addressable, so it is skipped rather than matched — routing falls
+/// through to whatever is behind it, or to `widget` itself.
+pub(crate) fn deepest_in_node<'a>(
+    id: WidgetId,
+    rect: Rect,
+    widget: &'a dyn DynWidget,
+    layout: &'a dyn PrimitiveLayout,
+    parent: Option<WidgetId>,
+    point: Point,
+) -> DeepHit<'a> {
+    for child in widget.children(layout).into_iter().rev() {
+        if !child.rect.contains(point) {
+            continue;
+        }
+        if let Some(&child_id) = child.widget.id() {
+            return deepest_in_node(
+                child_id,
+                child.rect,
+                child.widget,
+                child.layout,
+                Some(id),
+                point,
+            );
+        }
+    }
+    DeepHit {
+        id,
+        rect,
+        widget,
+        parent,
+    }
+}
+
+/// Resolve `target`'s current rect + widget value by recursing into
+/// `widget`'s own [`DynWidget::children`] — the by-id counterpart of
+/// [`deepest_in_node`], for re-addressing an id it reported on an
+/// earlier event (a hover's previous target, say) without re-hit-testing
+/// by point. `None` when `target` names neither `widget` nor any of its
+/// descendants.
+pub(crate) fn resolve_in_node<'a>(
+    id: WidgetId,
+    rect: Rect,
+    widget: &'a dyn DynWidget,
+    layout: &'a dyn PrimitiveLayout,
+    target: &WidgetId,
+) -> Option<(Rect, &'a dyn DynWidget)> {
+    if id == *target {
+        return Some((rect, widget));
+    }
+    for child in widget.children(layout) {
+        if let Some(&child_id) = child.widget.id() {
+            if let Some(found) =
+                resolve_in_node(child_id, child.rect, child.widget, child.layout, target)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
