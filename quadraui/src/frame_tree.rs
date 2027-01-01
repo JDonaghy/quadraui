@@ -42,7 +42,16 @@
 use crate::event::{Point, Rect};
 use crate::popup::OpenPopup;
 use crate::primitive::DynWidget;
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "macos", target_os = "macos"),
+    feature = "win"
+))]
+use crate::primitive::PrimitiveLayout;
 use crate::types::WidgetId;
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 /// One [`crate::interactive::Interactive`] widget's current-frame
 /// placement: its own id, screen rect (in the backend's native units —
@@ -73,6 +82,15 @@ pub struct FrameTree {
     nodes: Vec<FrameTreeNode>,
     popups: Vec<OpenPopup>,
     containers: Vec<FrameTreeContainer>,
+    /// Immediate-parent id for every descendant `deepest_in_node` or
+    /// `resolve_in_node` has walked through this frame — one entry per
+    /// recursion step, not just the final answer, so a later ancestor
+    /// walk (`docs/decisions/DECISIONS.md` D-041) can climb from any
+    /// discovered node back to its root. A root [`Self::push`] node has
+    /// no entry — there is nothing to record it under. `RefCell`: the
+    /// index is filled in by `&self` hit-testing/routing calls, which
+    /// never hold `&mut FrameTree`.
+    parents: RefCell<HashMap<WidgetId, WidgetId>>,
 }
 
 /// A clickable container's current-frame placement: an id and the area
@@ -189,6 +207,215 @@ impl FrameTree {
     /// of [`Self::hit_test`].
     pub fn find(&self, id: &WidgetId) -> Option<&FrameTreeNode> {
         self.nodes.iter().find(|node| &node.id == id)
+    }
+
+    /// Record that `deepest_in_node`/`resolve_in_node` reached `child`
+    /// one recursion step below `parent` — the internal index those two
+    /// functions populate as they walk a node's own
+    /// [`DynWidget::children`]; never called for a root [`Self::push`]
+    /// node, which has no parent to record.
+    #[cfg(any(
+        feature = "tui",
+        feature = "gtk",
+        all(feature = "macos", target_os = "macos"),
+        feature = "win"
+    ))]
+    pub(crate) fn record_parent(&self, child: WidgetId, parent: WidgetId) {
+        self.parents.borrow_mut().insert(child, parent);
+    }
+
+    /// The immediate parent `id` was last reached through, if any —
+    /// `None` for a root node, or any node `deepest_in_node`/
+    /// `resolve_in_node` haven't walked through yet this frame. The
+    /// seam a later ancestor-bubbling walk
+    /// (`docs/decisions/DECISIONS.md` D-041) climbs with; not read by
+    /// this slice's own routing.
+    pub fn parent_of(&self, id: &WidgetId) -> Option<WidgetId> {
+        self.parents.borrow().get(id).copied()
+    }
+}
+
+/// The deepest [`DynWidget`] reached by recursing into a node's own
+/// [`DynWidget::children`] — the node itself when it has none
+/// (`children` defaults to empty, so a flat [`FrameTree::push`] tree's
+/// answer is always that node), or a descendant however many levels
+/// down, addressed by its own id/rect exactly as a root node would be.
+///
+/// `layout` is the answer's own resolved layout (not its parent's) —
+/// what [`crate::primitive::DynWidget::sub_region_tooltip_for`] and
+/// every other `layout`-taking `DynWidget` method need to address this
+/// exact widget, the same way [`crate::primitive::DynWidget::paint`]
+/// would have been called with it this frame.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "macos", target_os = "macos"),
+    feature = "win"
+))]
+pub(crate) struct DeepHit<'a> {
+    pub(crate) id: WidgetId,
+    pub(crate) rect: Rect,
+    pub(crate) widget: &'a dyn DynWidget,
+    pub(crate) layout: &'a dyn PrimitiveLayout,
+}
+
+/// Recurse from `widget`'s own resolved `layout` (already known to place
+/// `widget` at `rect`, under `id`) into [`DynWidget::children`], in
+/// reverse — topmost-first, the same "last pushed paints on top, hit-test
+/// picks it" rule [`FrameTree::hit_test`] itself follows — for the
+/// deepest one whose own rect contains `point` and carries an id of its
+/// own, recursing again into *its* children before accepting it so a
+/// grandchild answers before its parent does. Falls back to `(id, rect,
+/// widget, layout)` — `widget` itself — when no child matches, including
+/// every childless widget via `DynWidget::children`'s empty default: the
+/// gap-between-children and flat-tree case.
+///
+/// A child with no id of its own ([`DynWidget::id`] answering `None`) is
+/// not addressable, so it is skipped rather than matched — routing falls
+/// through to whatever is behind it, or to `widget` itself.
+///
+/// Every recursion step records the child's immediate parent into
+/// `tree`'s own [`FrameTree::record_parent`] index, not just the final
+/// answer's — so a later ancestor walk can climb from any node this
+/// descent passed through, not only the deepest one.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "macos", target_os = "macos"),
+    feature = "win"
+))]
+pub(crate) fn deepest_in_node<'a>(
+    tree: &FrameTree,
+    id: WidgetId,
+    rect: Rect,
+    widget: &'a dyn DynWidget,
+    layout: &'a dyn PrimitiveLayout,
+    point: Point,
+) -> DeepHit<'a> {
+    for child in widget.children(layout).into_iter().rev() {
+        if !child.rect.contains(point) {
+            continue;
+        }
+        if let Some(&child_id) = child.widget.id() {
+            tree.record_parent(child_id, id);
+            return deepest_in_node(
+                tree,
+                child_id,
+                child.rect,
+                child.widget,
+                child.layout,
+                point,
+            );
+        }
+    }
+    DeepHit {
+        id,
+        rect,
+        widget,
+        layout,
+    }
+}
+
+/// Resolve `target`'s current rect + widget + layout by recursing into
+/// `widget`'s own [`DynWidget::children`] — the by-id counterpart of
+/// [`deepest_in_node`], for re-addressing an id it reported on an
+/// earlier event (a hover's previous target, say) without re-hit-testing
+/// by point. `None` when `target` names neither `widget` nor any of its
+/// descendants.
+///
+/// Records every explored child's immediate parent into `tree`'s
+/// [`FrameTree::record_parent`] index, the same way [`deepest_in_node`]
+/// does, regardless of whether `target` is found beneath it.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "macos", target_os = "macos"),
+    feature = "win"
+))]
+pub(crate) fn resolve_in_node<'a>(
+    tree: &FrameTree,
+    id: WidgetId,
+    rect: Rect,
+    widget: &'a dyn DynWidget,
+    layout: &'a dyn PrimitiveLayout,
+    target: &WidgetId,
+) -> Option<(Rect, &'a dyn DynWidget, &'a dyn PrimitiveLayout)> {
+    if id == *target {
+        return Some((rect, widget, layout));
+    }
+    for child in widget.children(layout) {
+        if let Some(&child_id) = child.widget.id() {
+            tree.record_parent(child_id, id);
+            if let Some(found) = resolve_in_node(
+                tree,
+                child_id,
+                child.rect,
+                child.widget,
+                child.layout,
+                target,
+            ) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "macos", target_os = "macos"),
+    feature = "win"
+))]
+impl FrameTree {
+    /// The hover tooltip for whichever node `point` lands on — a root
+    /// node, or, via the same [`deepest_in_node`] descent
+    /// [`Self::hit_test`]'s callers in `crate::runtime` use for press and
+    /// hover, a nested descendant reached through its own
+    /// [`DynWidget::children`]. The answer is addressed under *that*
+    /// widget's own id, never its container's — the "tooltip works per
+    /// child" half of the container-routing contract [`Self::hit`]'s own
+    /// recursion already gives press and hover.
+    ///
+    /// Reads [`DynWidget::sub_region_tooltip_for`] against the found
+    /// widget's own id: the same lookup a composite already uses to
+    /// answer a tooltip for one of its [`crate::interactive::Interactive::sub_regions`],
+    /// applied to the widget's own id so a leaf with no sub-regions of
+    /// its own can still describe a tooltip for itself by naming itself
+    /// as the one region [`crate::interactive::Interactive::sub_region_id`]
+    /// resolves to.
+    ///
+    /// `None` when `point` lands on no node, or the widget it lands on
+    /// (at any depth) has no tooltip for itself. The returned [`Rect`] is
+    /// in the same backend-native coordinates every other `Rect` in this
+    /// module uses — already offset by the found widget's own rect, not
+    /// widget-local.
+    pub fn tooltip_at(
+        &self,
+        point: Point,
+        backend: &dyn crate::Backend,
+    ) -> Option<(WidgetId, String, Rect)> {
+        let node = self.hit_test(point)?;
+        let layout = crate::backend::layout_like_paint(backend, node.widget.as_ref(), node.rect);
+        let hit = deepest_in_node(
+            self,
+            node.id,
+            node.rect,
+            node.widget.as_ref(),
+            layout.as_ref(),
+            point,
+        );
+        let (text, local) = hit.widget.sub_region_tooltip_for(hit.layout, &hit.id)?;
+        Some((
+            hit.id,
+            text,
+            Rect::new(
+                hit.rect.x + local.x,
+                hit.rect.y + local.y,
+                local.width,
+                local.height,
+            ),
+        ))
     }
 }
 
