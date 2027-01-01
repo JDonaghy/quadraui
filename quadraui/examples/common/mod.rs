@@ -137,6 +137,7 @@ pub mod clipboard_demo;
 ))]
 pub mod codicon_tree_demo;
 pub mod command_line_selection_demo;
+pub mod context_menu_anchor_demo;
 pub mod context_menu_style_demo;
 pub mod controls;
 #[cfg(any(
@@ -328,6 +329,7 @@ pub use clipboard_demo::ClipboardDemo;
 ))]
 pub use codicon_tree_demo::CodiconTreeDemo;
 pub use command_line_selection_demo::CommandLineSelectionDemo;
+pub use context_menu_anchor_demo::ContextMenuAnchorDemo;
 pub use context_menu_style_demo::ContextMenuStyleDemo;
 pub use controls::ControlsApp;
 #[cfg(any(

@@ -127,6 +127,8 @@ mod command_line_selection_demo;
 mod container_chrome_ex;
 #[path = "../examples/common/container_click.rs"]
 mod container_click_ex;
+#[path = "../examples/common/context_menu_anchor_demo.rs"]
+mod context_menu_anchor_demo;
 #[path = "../examples/common/context_menu_style_demo.rs"]
 mod context_menu_style_demo;
 #[path = "../examples/common/controls.rs"]
@@ -318,6 +320,7 @@ use chat_demo::ChatDemo;
 use clipboard_demo::ClipboardDemo;
 use codicon_tree_demo::CodiconTreeDemo;
 use command_line_selection_demo::CommandLineSelectionDemo;
+use context_menu_anchor_demo::ContextMenuAnchorDemo;
 use context_menu_style_demo::ContextMenuStyleDemo;
 use controls::ControlsApp;
 use data_table_app::DataTableApp;
@@ -12691,6 +12694,59 @@ fn context_menu_style_demo_m_cycles_requested_style() {
         driver.screen_contains("style=Auto"),
         "'m' should cycle Custom -> Auto:\n{}",
         driver.screen()
+    );
+}
+
+// ─── ContextMenuAnchorDemo: rect-anchored menu clears its own trigger ──────
+
+/// Clicking the "Top" trigger (flush against the viewport's top row,
+/// plenty of room underneath) opens its menu `Below`. The painted popup's
+/// border ring must sit flush against the trigger's own bottom edge
+/// rather than overlapping it — the trigger's label stays visible.
+#[test]
+fn context_menu_anchor_demo_top_trigger_menu_does_not_cover_it() {
+    let mut driver = TuiDriver::new(ContextMenuAnchorDemo::new(), 40, 10);
+    assert!(driver.screen_contains("Top"), "{}", driver.screen());
+
+    let (x, y) = driver
+        .find("Top")
+        .unwrap_or_else(|| panic!("the Top trigger must be visible:\n{}", driver.screen()));
+    driver.click(x, y);
+
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("Cut"),
+        "clicking the trigger should open the menu:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("Top"),
+        "the Top trigger's own row must stay visible once its menu is open, \
+         not be covered by the menu's border ring:\n{screen}"
+    );
+}
+
+/// Clicking the "Bottom" trigger (flush against the viewport's last row,
+/// no room underneath) opens its menu `Below`, which auto-flips `Above`.
+/// The painted popup's border ring must sit flush against the trigger's
+/// own top edge rather than overlapping it — the trigger's label stays
+/// visible.
+#[test]
+fn context_menu_anchor_demo_bottom_trigger_menu_does_not_cover_it() {
+    let mut driver = TuiDriver::new(ContextMenuAnchorDemo::new(), 40, 10);
+    let (x, y) = driver
+        .find("Bottom")
+        .unwrap_or_else(|| panic!("the Bottom trigger must be visible:\n{}", driver.screen()));
+    driver.click(x, y);
+
+    let screen = driver.screen();
+    assert!(
+        driver.screen_contains("Cut"),
+        "clicking the trigger should open the menu:\n{screen}"
+    );
+    assert!(
+        driver.screen_contains("Bottom"),
+        "the Bottom trigger's own row must stay visible once its flipped-Above \
+         menu is open, not be covered by the menu's border ring:\n{screen}"
     );
 }
 
