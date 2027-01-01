@@ -309,6 +309,20 @@ enum InputKind {
     Scroll {
         lines: isize,
     },
+    /// A left click on the gutter's fold-marker column — [`Self::node`]'s
+    /// own `on_leaf` closure (and [`EditorWidget::handle_ui_event_at`]/
+    /// [`EditorWidget::translate_input`]) only produce this for
+    /// [`EditorHit::Gutter`]'s own marker column, never for a click
+    /// anywhere else in the gutter. `line` isn't necessarily a fold
+    /// header: the producer has no view or document to check against, so
+    /// it fires for any row in that column. [`EditorWidget::update`]
+    /// checks [`EditorWidget::fold_marker_at`] before resolving this
+    /// through [`quadraui_editor::view::View::toggle_fold`] (vim's `za`);
+    /// a click on a row with no marker places the cursor there instead,
+    /// like a click anywhere else in the gutter.
+    ToggleFold {
+        line: usize,
+    },
     /// Text that arrived from outside the process — a terminal's
     /// bracketed paste, a native Ctrl-V/Cmd-V, or a GTK/macOS/Win paste
     /// menu item — to insert at the primary cursor as one undo step,
@@ -1691,9 +1705,10 @@ impl EditorWidget {
     /// The node showing this editor. `message` wraps each input it
     /// reports in the view's own message type.
     pub fn node<M: 'static>(&self, message: impl Fn(EditorInput) -> M + 'static) -> Node<M> {
+        let fold_col = self.gutter_cells().saturating_sub(1);
         widget::<M, Editor>(self.descriptor(Rect::default())).on_leaf(move |cx, event| {
             let (rows, cols) = cx.cells();
-            let kind = input_for(cx.id, cx.focused, event)?;
+            let kind = input_for(cx.id, cx.focused, event, fold_col)?;
             Some(message(EditorInput {
                 kind,
                 viewport: Some((rows, cols)),
@@ -1770,6 +1785,25 @@ impl EditorWidget {
             InputKind::Scroll { lines } => {
                 self.drop_pending_mapping();
                 self.scroll_by(lines);
+                return Vec::new();
+            }
+            InputKind::ToggleFold { line } => {
+                self.drop_pending_mapping();
+                // `input_for` fires this for any click in the gutter's
+                // fold column, whether or not `line` actually shows a
+                // marker there (it has no view/document to check against).
+                // Gate on the marker here, where both are reachable: a
+                // click on the blank spare column next to a fold's body
+                // line must not resolve through `View::toggle_fold`'s own
+                // enclosing-fold search, which also matches body lines and
+                // would close the fold wrapped around whatever was
+                // clicked. A click on a non-foldable row instead places
+                // the cursor there, like any other gutter click.
+                if self.fold_marker_at(line).is_some() {
+                    self.toggle_fold_at(line);
+                } else {
+                    self.place_cursor(line, 0, false);
+                }
                 return Vec::new();
             }
             InputKind::Paste(text) => {
@@ -3023,7 +3057,8 @@ impl EditorWidget {
             }
             None => event,
         };
-        let Some(kind) = input_for(self.id(), focused, event) else {
+        let fold_col = self.gutter_cells().saturating_sub(1);
+        let Some(kind) = input_for(self.id(), focused, event, fold_col) else {
             return Vec::new();
         };
         let rows = (rect.height / line_height.max(1.0)).floor().max(0.0) as usize;
@@ -3049,7 +3084,7 @@ impl EditorWidget {
     /// whether to route `event` to this widget at all before calling
     /// this. `None` for an event this widget has nothing to do with.
     pub fn translate_input(&self, event: &UiEvent) -> Option<EditorInput> {
-        let kind = input_for(self.id, true, event)?;
+        let kind = input_for(self.id, true, event, self.gutter_cells().saturating_sub(1))?;
         Some(EditorInput {
             kind,
             viewport: None,
@@ -3218,6 +3253,34 @@ impl EditorWidget {
             let left = view.scroll_left();
             view.set_scroll(top, left);
         }
+    }
+
+    /// The gutter fold marker `line` carries right now, by
+    /// [`quadraui_editor::view::View::fold_marker_at`] — `None` means
+    /// `line` isn't foldable at all, the same question [`Self::update`]'s
+    /// `ToggleFold` arm gates on before it calls [`Self::toggle_fold_at`],
+    /// so a click on the gutter's spare column next to a line that shows
+    /// no marker falls through to placing the cursor instead of resolving
+    /// through [`quadraui_editor::view::View::toggle_fold`]'s own
+    /// enclosing-fold search, which (unlike the marker) also matches a
+    /// fold's body lines.
+    fn fold_marker_at(&self, line: usize) -> Option<bool> {
+        let view = self.session_view()?;
+        let doc = self.doc(view.document())?;
+        view.fold_marker_at(&doc, line)
+    }
+
+    /// Toggles the fold headed at buffer `line`, like vim's `za` — the
+    /// gutter marker's own click target. Reached through
+    /// [`quadraui_editor::Editor::toggle_fold`] rather than
+    /// [`Self::session_view_mut`]/[`Self::doc`] separately: both borrow
+    /// the same `self.session` `RefCell`, so holding a view and its
+    /// document at once (what [`quadraui_editor::view::View::toggle_fold`]
+    /// itself needs) has to go through one call that holds the session
+    /// exclusively and reads both of its fields directly.
+    fn toggle_fold_at(&mut self, line: usize) {
+        let view = self.view;
+        self.session_mut().toggle_fold(view, line);
     }
 
     /// Scrolls just far enough to show the primary cursor.
@@ -3415,10 +3478,21 @@ impl EditorWidget {
         // there's no attached `Syntax` (or the `syntax` feature is off), or
         // an explicit `with_highlighter` overrides it.
         let syntax_lines = self.syntax_lines(&doc, &rows_plan);
+        // Asked once for the whole visible window, not per row: the batch
+        // reads each buffer line at most once, where a per-row query
+        // re-reads the line below every row for its indent check.
+        let fold_markers = if self.line_numbers {
+            let lines: Vec<usize> = rows_plan.iter().map(|row| row.line).collect();
+            view.fold_markers(&doc, &lines)
+        } else {
+            vec![None; rows_plan.len()]
+        };
         editor.lines = rows_plan
             .iter()
-            .map(|row| {
+            .zip(fold_markers)
+            .map(|(row, fold_marker)| {
                 self.editor_line_for_row(
+                    fold_marker,
                     &doc,
                     row,
                     digits,
@@ -3522,8 +3596,13 @@ impl EditorWidget {
     /// body below it, and a wrap segment shows just its own slice of the
     /// buffer line's text, with the highlighter/syntax/search spans
     /// computed over the full line clipped and shifted onto it.
+    /// `fold_marker` is `row.line`'s entry from
+    /// [`quadraui_editor::view::View::fold_markers`], which the caller
+    /// resolves for the whole visible window at once.
+    #[allow(clippy::too_many_arguments)]
     fn editor_line_for_row(
         &self,
+        fold_marker: Option<bool>,
         doc: &Document,
         row: &quadraui_editor::view::VisualRow,
         digits: usize,
@@ -3586,11 +3665,23 @@ impl EditorWidget {
 
         let mut line = EditorLine {
             raw_text: segment_text,
-            // No trailing space: the pixel painter right-aligns this
-            // inside `gutter_char_width` and keeps its own one-column gap
-            // (`Editor::gutter_text` doc, `paint_pixels::paint_gutter_row`).
+            // No trailing space on a plain row: the pixel painter
+            // right-aligns this inside `gutter_char_width` and keeps its
+            // own one-column gap (`Editor::gutter_text` doc,
+            // `paint_pixels::paint_gutter_row`). A foldable row spends
+            // that same spare column on its fold marker instead of
+            // leaving it blank — `'+'` for a closed header, `'-'` for one
+            // that's open but foldable — one column over from where a
+            // vim-style gutter usually puts it, since this gutter's spare
+            // column already sits at the line-number's own far end rather
+            // than in front of it.
             gutter_text: if self.line_numbers && !is_wrap_continuation {
-                format!("{:>digits$}", row.line + 1)
+                let digits = format!("{:>digits$}", row.line + 1);
+                match fold_marker {
+                    Some(true) => format!("{digits}+"),
+                    Some(false) => format!("{digits}-"),
+                    None => digits,
+                }
             } else {
                 String::new()
             },
@@ -3855,8 +3946,15 @@ fn pointer_position(event: &UiEvent) -> Option<crate::event::Point> {
     }
 }
 
-/// The input `event` is for the editor `id`, if any.
-fn input_for(id: WidgetId, focused: bool, event: &UiEvent) -> Option<InputKind> {
+/// The input `event` is for the editor `id`, if any. `fold_col` is the
+/// gutter column [`EditorWidget::gutter_cells`] reserves for the fold
+/// marker ([`EditorWidget::editor_line_for_row`]'s own doc) — a left
+/// click there reports [`InputKind::ToggleFold`] rather than
+/// [`InputKind::Place`], whether or not the clicked row actually shows a
+/// marker: this function has no view or document to check against, so
+/// [`EditorWidget::update`] is where that distinction (and the fall back
+/// to placing the cursor) is made.
+fn input_for(id: WidgetId, focused: bool, event: &UiEvent, fold_col: usize) -> Option<InputKind> {
     match event {
         UiEvent::KeyPressed { key, modifiers, .. } if focused => Some(InputKind::Key {
             key: key.clone(),
@@ -3868,6 +3966,29 @@ fn input_for(id: WidgetId, focused: bool, event: &UiEvent) -> Option<InputKind> 
         }),
         UiEvent::ClipboardPaste(text) if focused => Some(InputKind::Paste(text.clone())),
         UiEvent::Editor(target, event) if *target == id => match event {
+            EditorEvent::Pointer {
+                hit:
+                    EditorHit::Gutter {
+                        line_idx,
+                        gutter_col,
+                    },
+                kind: PointerKind::Down(crate::MouseButton::Left),
+                ..
+            } if *gutter_col == fold_col => Some(InputKind::ToggleFold { line: *line_idx }),
+            // A fast double-click still arrives as one `Down` (handled
+            // above) followed by this `DoubleClick`, not a second `Down`
+            // — so without this arm, clicking the fold column twice
+            // quickly toggles it once and then selects a word instead of
+            // toggling it back.
+            EditorEvent::Pointer {
+                hit:
+                    EditorHit::Gutter {
+                        line_idx,
+                        gutter_col,
+                    },
+                kind: PointerKind::DoubleClick(crate::MouseButton::Left),
+                ..
+            } if *gutter_col == fold_col => Some(InputKind::ToggleFold { line: *line_idx }),
             EditorEvent::Pointer {
                 hit,
                 col,
@@ -4523,6 +4644,156 @@ mod tests {
     }
 
     #[test]
+    fn gutter_text_carries_a_closed_and_an_open_fold_marker() {
+        let mut ed = EditorWidget::vscode("e", "fn main() {\n    let x = 1;\n}\nafter");
+        let d = ed.descriptor(Rect::default());
+        // Line 0 heads an indent-derived range (nothing closed yet): open.
+        assert_eq!(d.lines[0].gutter_text, "1-");
+        // Line 1 is inside that range, not a header of its own: plain.
+        assert_eq!(d.lines[1].gutter_text, "2");
+        // Line 3 ("after") isn't foldable at all: plain too.
+        assert_eq!(d.lines[3].gutter_text, "4");
+
+        ed.toggle_fold_at(0);
+        let folded = ed.descriptor(Rect::default());
+        assert_eq!(folded.lines[0].gutter_text, "1+");
+    }
+
+    #[test]
+    fn gutter_click_on_the_fold_marker_column_toggles_the_fold() {
+        let mut ed = EditorWidget::vscode("e", "fn main() {\n    let x = 1;\n}\nafter");
+        let id = ed.id();
+        let fold_col = ed.descriptor(Rect::default()).gutter_char_width - 1;
+        let click = UiEvent::Editor(
+            id,
+            EditorEvent::Pointer {
+                hit: EditorHit::Gutter {
+                    line_idx: 0,
+                    gutter_col: fold_col,
+                },
+                col: 0,
+                kind: PointerKind::Down(crate::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        );
+        let input = ed.translate_input(&click).expect("mapped");
+        ed.update(input);
+        assert!(
+            ed.session_view().expect("view").fold_at(0).is_some(),
+            "a click on the fold column closes the indent-derived range"
+        );
+
+        let input = ed.translate_input(&click).expect("mapped");
+        ed.update(input);
+        assert!(
+            ed.session_view().expect("view").fold_at(0).is_none(),
+            "a second click on the same column reopens it"
+        );
+    }
+
+    #[test]
+    fn double_click_on_the_fold_marker_column_toggles_the_fold_instead_of_selecting_a_word() {
+        let mut ed = EditorWidget::vscode("e", "fn main() {\n    let x = 1;\n}\nafter");
+        let id = ed.id();
+        let fold_col = ed.descriptor(Rect::default()).gutter_char_width - 1;
+        let double_click = UiEvent::Editor(
+            id,
+            EditorEvent::Pointer {
+                hit: EditorHit::Gutter {
+                    line_idx: 0,
+                    gutter_col: fold_col,
+                },
+                col: 0,
+                kind: PointerKind::DoubleClick(crate::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        );
+        let input = ed.translate_input(&double_click).expect("mapped");
+        ed.update(input);
+        assert!(
+            ed.session_view().expect("view").fold_at(0).is_some(),
+            "a double-click arriving straight on the fold column still toggles the fold"
+        );
+        assert_eq!(
+            ed.selections().expect("view").primary().head,
+            Pos::new(0, 0),
+            "and does not select a word the way a double-click elsewhere would"
+        );
+    }
+
+    #[test]
+    fn gutter_click_on_the_fold_column_for_a_reopened_folds_body_line_does_not_refold_it() {
+        // `View::enclosing_fold_def` and `View::enclosing_closed_fold`
+        // both match a fold's body lines, not just its header — and the
+        // definition survives `open_fold` (see
+        // `gutter_text_carries_a_closed_and_an_open_fold_marker`'s own
+        // reopen). A click on the gutter's spare fold column next to a
+        // body line must not resolve through that search: the marker at
+        // that line is `None`, and `EditorWidget::update` has to fall
+        // back to placing the cursor instead of closing the fold that
+        // wraps around whatever line was clicked.
+        let mut ed = EditorWidget::vscode("e", "fn main() {\n    let x = 1;\n}\nafter");
+        let id = ed.id();
+        let fold_col = ed.descriptor(Rect::default()).gutter_char_width - 1;
+        ed.toggle_fold_at(0); // close the indent-derived range over lines 0..2
+        ed.toggle_fold_at(0); // reopen it — the definition is kept
+
+        let click = UiEvent::Editor(
+            id,
+            EditorEvent::Pointer {
+                hit: EditorHit::Gutter {
+                    line_idx: 1, // a body line, not the fold's header
+                    gutter_col: fold_col,
+                },
+                col: 0,
+                kind: PointerKind::Down(crate::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        );
+        let input = ed.translate_input(&click).expect("mapped");
+        ed.update(input);
+
+        assert!(
+            ed.session_view().expect("view").fold_at(0).is_none(),
+            "clicking the blank fold column on a body line must not close the fold around it"
+        );
+        assert_eq!(
+            ed.selections().expect("view").primary().head,
+            Pos::new(1, 0),
+            "it places the cursor there instead, like any other gutter click"
+        );
+    }
+
+    #[test]
+    fn gutter_click_off_the_fold_marker_column_still_places_the_cursor() {
+        let mut ed = EditorWidget::vscode("e", "fn main() {\n    let x = 1;\n}\nafter");
+        let id = ed.id();
+        let click = UiEvent::Editor(
+            id,
+            EditorEvent::Pointer {
+                hit: EditorHit::Gutter {
+                    line_idx: 1,
+                    gutter_col: 0,
+                },
+                col: 0,
+                kind: PointerKind::Down(crate::MouseButton::Left),
+                mods: Modifiers::default(),
+            },
+        );
+        let input = ed.translate_input(&click).expect("mapped");
+        ed.update(input);
+        assert_eq!(
+            ed.selections().expect("view").primary().head,
+            Pos::new(1, 0),
+            "a click elsewhere in the gutter still just places the cursor"
+        );
+        assert!(
+            ed.session_view().expect("view").fold_at(0).is_none(),
+            "and does not also toggle a fold"
+        );
+    }
+
+    #[test]
     fn descriptor_wraps_a_long_line_into_segments_when_wrap_is_on() {
         let mut ed =
             EditorWidget::vscode("e", "aaaaaaaaaabbbbbbbbbb\nshort").with_line_numbers(false);
@@ -4685,13 +4956,17 @@ mod tests {
     /// a loaded CI runner, not a tight release number).
     #[test]
     fn insert_then_frame_cost_through_the_widget_does_not_grow_with_document_size() {
-        assert_insert_then_frame_cost_does_not_grow(|lines| {
-            let mut text = String::with_capacity(lines * 24);
-            for i in 0..lines {
-                text.push_str(&format!("line number {i} of some sample text\n"));
-            }
-            text
-        });
+        assert_insert_then_frame_cost_does_not_grow(
+            false,
+            |lines| Pos::new(lines / 2, 2),
+            |lines| {
+                let mut text = String::with_capacity(lines * 24);
+                for i in 0..lines {
+                    text.push_str(&format!("line number {i} of some sample text\n"));
+                }
+                text
+            },
+        );
     }
 
     /// The same bound on indented text: one `{` header over a body that
@@ -4702,23 +4977,88 @@ mod tests {
     /// fold command asks for it shows up as growth with the line count.
     #[test]
     fn insert_then_frame_cost_inside_one_large_indented_block_does_not_grow_with_document_size() {
-        assert_insert_then_frame_cost_does_not_grow(|lines| {
-            let mut text = String::with_capacity(lines * 16);
-            text.push_str("{\n");
-            for i in 0..lines.saturating_sub(2) {
-                text.push_str(&format!("  \"k{i}\": 1,\n"));
-            }
-            text.push_str("}\n");
-            text
-        });
+        assert_insert_then_frame_cost_does_not_grow(
+            false,
+            |lines| Pos::new(lines / 2, 2),
+            one_large_indented_block,
+        );
+    }
+
+    /// The same one-block document, but with line numbers (and so the
+    /// gutter's fold markers) on: every frame now also asks
+    /// [`quadraui_editor::view::View::fold_markers`] whether each visible
+    /// row heads an indent-derived block, the cost the gutter marker adds on top of
+    /// [`insert_then_frame_cost_inside_one_large_indented_block_does_not_grow_with_document_size`]'s
+    /// own bound. Every middle line's own indent matches its neighbours'
+    /// (none is a fold header), so each of those probes resolves in O(1)
+    /// without the per-keystroke cost growing with the document's line
+    /// count — `quadraui-editor`'s own indent detection keeps that bound;
+    /// this guards `EditorWidget`'s gutter from asking it more than once
+    /// per visible row.
+    #[test]
+    fn insert_then_frame_cost_with_fold_markers_does_not_grow_with_document_size() {
+        assert_insert_then_frame_cost_does_not_grow(
+            true,
+            |lines| Pos::new(lines / 2, 2),
+            one_large_indented_block,
+        );
+    }
+
+    /// The same one-block document and gutter-on setup as
+    /// [`insert_then_frame_cost_with_fold_markers_does_not_grow_with_document_size`],
+    /// but with the cursor (and so the view's scroll position) at the top
+    /// of the file instead of the middle, keeping the block's own header
+    /// row on screen every frame. With the header scrolled out of view,
+    /// `View::fold_markers` is never asked about it; on the header, a
+    /// check that resolved the block's whole range would walk the rest of
+    /// the block to find where it ends, so a header on screen in a
+    /// multi-hundred-thousand-line block is exactly the case that must
+    /// not grow with the document's size.
+    #[test]
+    fn insert_then_frame_cost_with_a_visible_fold_header_does_not_grow_with_document_size() {
+        // Column 1, not 0: column 0 of line 1 sits just inside the `{`
+        // header's own body, not on a bracket character itself, so
+        // `EditorWidget::descriptor`'s own bracket-match highlighting
+        // (`quadraui_editor::decorations::bracket_match::find_match`) has
+        // nothing to scan for — this test's own O(1) bound is about the
+        // gutter's fold marker, not that unrelated pass. Line 0 (the
+        // block's header) is still on screen: the cursor sitting on line 1
+        // never moves `scroll_top` off `0`.
+        assert_insert_then_frame_cost_does_not_grow(
+            true,
+            |_lines| Pos::new(1, 0),
+            one_large_indented_block,
+        );
+    }
+
+    /// One `{` header over a body that spans the whole document: the text
+    /// [`insert_then_frame_cost_inside_one_large_indented_block_does_not_grow_with_document_size`],
+    /// [`insert_then_frame_cost_with_fold_markers_does_not_grow_with_document_size`]
+    /// and [`insert_then_frame_cost_with_a_visible_fold_header_does_not_grow_with_document_size`]
+    /// all drive their own timed insert+frame loop over, differing only in
+    /// whether the gutter (and so the fold marker) is on and where the
+    /// cursor starts.
+    fn one_large_indented_block(lines: usize) -> String {
+        let mut text = String::with_capacity(lines * 16);
+        text.push_str("{\n");
+        for i in 0..lines.saturating_sub(2) {
+            text.push_str(&format!("  \"k{i}\": 1,\n"));
+        }
+        text.push_str("}\n");
+        text
     }
 
     /// Times one typed key plus one frame through the widget, on the
     /// document `text_for(lines)` builds at 1,000 and 100,000 lines with
-    /// the cursor at column 2 of the middle line (inside the indented
-    /// variant's indentation), and fails if the larger document
-    /// costs asymptotically more.
-    fn assert_insert_then_frame_cost_does_not_grow(text_for: fn(usize) -> String) {
+    /// the cursor at `cursor_for(lines)`, and fails if the larger document
+    /// costs asymptotically more. `line_numbers` turns the gutter (and so
+    /// its fold markers) on, so a caller that cares specifically about
+    /// their own cost can isolate it from the frame's other work.
+    fn assert_insert_then_frame_cost_does_not_grow(
+        line_numbers: bool,
+        cursor_for: fn(usize) -> Pos,
+        text_for: fn(usize) -> String,
+    ) {
         const SMALL: usize = 1_000;
         const LARGE: usize = 100_000;
         const ITERS: usize = 50;
@@ -4728,8 +5068,8 @@ mod tests {
 
         let make_widget = |lines: usize| -> EditorWidget {
             let text = text_for(lines);
-            let mut ed = EditorWidget::vscode("e", &text).with_line_numbers(false);
-            ed.jump_to(Pos::new(lines / 2, 2));
+            let mut ed = EditorWidget::vscode("e", &text).with_line_numbers(line_numbers);
+            ed.jump_to(cursor_for(lines));
             let _ = ed.descriptor(Rect::default()); // warm every cache before timing
             ed
         };
@@ -4920,7 +5260,7 @@ mod tests {
                 mods: Modifiers::default(),
             },
         );
-        let kind = input_for(id, true, &event).expect("mapped");
+        let kind = input_for(id, true, &event, 0).expect("mapped");
         assert_eq!(
             kind,
             InputKind::SelectWord {
@@ -6276,11 +6616,11 @@ mod tests {
         let id = WidgetId::new("e");
         let event = UiEvent::ClipboardPaste("hi".to_string());
         assert_eq!(
-            input_for(id, true, &event),
+            input_for(id, true, &event, 0),
             Some(InputKind::Paste("hi".to_string()))
         );
         assert_eq!(
-            input_for(id, false, &event),
+            input_for(id, false, &event, 0),
             None,
             "paste is focus-routed, like every other keyboard input"
         );

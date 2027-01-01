@@ -14833,7 +14833,9 @@ fn editor_widget_paints_the_document_with_line_numbers_and_status() {
     let screen = driver.screen();
     assert!(driver.screen_contains("fn main() {"), "{screen}");
     assert!(driver.screen_contains("let greeting"), "{screen}");
-    assert!(driver.screen_contains("1 fn main"), "gutter:\n{screen}");
+    // `fn main() { … }` is itself an indent-derived fold, open, so its
+    // gutter's spare column carries that marker instead of a blank.
+    assert!(driver.screen_contains("1-fn main"), "gutter:\n{screen}");
     assert!(driver.screen_contains("[vim]"), "status:\n{screen}");
     // The keyword highlighter styled `fn` bold, unlike plain `main`.
     let fn_cell = driver.find_bounds("fn main").expect("first line");
@@ -17243,6 +17245,66 @@ fn editor_syntax_stays_correct_after_typing_and_undo() {
         fn_style.fg,
         keyword_fg,
         "undo must restore the keyword highlight, not just the text:\n{}",
+        driver.screen()
+    );
+}
+
+/// The Rust sample's `fn main() { … }` body is one indent-derived fold:
+/// its header row's gutter shows a trailing `-` (open but foldable), one
+/// cell left of where the line's own text starts. A click there closes
+/// it — the header stays, its body leaves the screen, and the marker
+/// flips to `+` — the same state `za` on the header would leave; a
+/// second click on the same cell reopens it.
+#[cfg(feature = "syntax")]
+#[test]
+fn gutter_fold_marker_click_closes_and_reopens_the_rust_sample_body() {
+    let mut driver = syntax_driver();
+    // Two clicks on the same cell in this test's own back-to-back calls
+    // would otherwise fold into one `DoubleClick` under
+    // `TuiBackend`'s real 400ms detector — this test means two separate
+    // presses, not a double-click.
+    driver.set_double_click_folding(false);
+    assert!(
+        driver.screen_contains("let greeting"),
+        "the body starts visible:\n{}",
+        driver.screen()
+    );
+    let (header_x, header_y) = driver.find("fn main").expect("rust header painted");
+    let marker_x = header_x - 1.0;
+    // The header's own line number is `1`, right before the marker.
+    assert!(
+        driver.find_bounds("1-").is_some(),
+        "line 1's gutter shows an open fold marker:\n{}",
+        driver.screen()
+    );
+
+    // `click` only delivers `MouseDown`, and a left press on the gutter
+    // also starts a text drag (any non-`Empty` hit does) — a matching
+    // `mouse_up` is needed before the *next* press lands as a fresh one
+    // rather than a continuation of the still-captured one from this click.
+    driver.mouse_down(marker_x, header_y);
+    driver.mouse_up(marker_x, header_y);
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "closing the fold hides its body:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.find_bounds("1+").is_some(),
+        "the marker flips to closed:\n{}",
+        driver.screen()
+    );
+
+    driver.mouse_down(marker_x, header_y);
+    driver.mouse_up(marker_x, header_y);
+    assert!(
+        driver.screen_contains("let greeting"),
+        "a second click on the same cell reopens it:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.find_bounds("1-").is_some(),
+        "and the marker flips back to open:\n{}",
         driver.screen()
     );
 }

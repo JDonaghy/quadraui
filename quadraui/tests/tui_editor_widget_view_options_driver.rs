@@ -31,6 +31,16 @@ fn focus_editor(driver: &mut TuiDriver<quadraui::app::Run<editor_widget_ex::Edit
     driver.click(x, y);
 }
 
+/// Whether `screen` shows line 1's gutter digit right before `fn main`.
+/// The gutter's spare column between the number and the text carries
+/// the fold marker (`-` open, `+` closed) on a foldable header row and
+/// is blank otherwise, so any of the three counts as the gutter shown.
+fn shows_line_one_gutter(screen: &str) -> bool {
+    ["1 fn main", "1-fn main", "1+fn main"]
+        .iter()
+        .any(|needle| screen.contains(needle))
+}
+
 /// Types `:` + `command` + Enter into the focused vim editor.
 fn run_ex_command(
     driver: &mut TuiDriver<quadraui::app::Run<editor_widget_ex::EditorDemo>>,
@@ -48,7 +58,7 @@ fn set_nonumber_removes_the_gutter_and_set_number_restores_it() {
     let mut driver = editor_driver();
     focus_editor(&mut driver);
     assert!(
-        driver.screen_contains("1 fn main"),
+        shows_line_one_gutter(&driver.screen()),
         "gutter shown by default:\n{}",
         driver.screen()
     );
@@ -59,14 +69,14 @@ fn set_nonumber_removes_the_gutter_and_set_number_restores_it() {
     let screen = driver.screen();
     assert!(screen.contains("fn main"), "{screen}");
     assert!(
-        !screen.contains("1 fn main"),
+        !shows_line_one_gutter(&screen),
         "gutter digit must be gone:\n{screen}"
     );
 
     run_ex_command(&mut driver, "set number");
     assert!(driver.app().editor.line_numbers());
     assert!(
-        driver.screen_contains("1 fn main"),
+        shows_line_one_gutter(&driver.screen()),
         "gutter restored:\n{}",
         driver.screen()
     );
@@ -94,9 +104,17 @@ fn f4_toggles_the_gutter_the_same_way_set_number_does() {
 
     driver.press_named(NamedKey::F(4));
     assert!(!driver.app().editor.line_numbers());
-    assert!(!driver.screen_contains("1 fn main"), "{}", driver.screen());
+    assert!(
+        !shows_line_one_gutter(&driver.screen()),
+        "{}",
+        driver.screen()
+    );
 
     driver.press_named(NamedKey::F(4));
     assert!(driver.app().editor.line_numbers());
-    assert!(driver.screen_contains("1 fn main"), "{}", driver.screen());
+    assert!(
+        shows_line_one_gutter(&driver.screen()),
+        "{}",
+        driver.screen()
+    );
 }
