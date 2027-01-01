@@ -53,7 +53,7 @@ reachable today, not done yet.
 | Settings: row limit, auto-complete, word wrap, line numbers, connection-string template | done | |
 | Export wizard: format, headers, overwrite, destination (OS folder dialog), progress, toast | done | Progress climbs over `EXPORT_RUN_TICKS` via `App`'s `onTick`. |
 | Toasts: only "Connected: X", "Settings saved", "Connection needs a name", "Run a query with results first" | done | Auto-dismiss after `TOAST_TICKS` via `App`'s `onTick`. |
-| Edit menu wired through injected key events (`take_injected_events`) | partial | Undo, Redo, Cut, Copy and Select All drive the editor's `Document` (Python `Document.undo()` etc.); Cut/Copy write the system clipboard. Paste stays disabled: a handler cannot read the clipboard. |
+| Edit menu wired through injected key events (`take_injected_events`) | done | Undo, Redo, Cut, Copy, Select All and Paste drive the editor's `Document` (Python `Document.undo()` etc.); Cut/Copy write the system clipboard and Paste reads it via `actions.clipboard_read_text` into `Document.paste`. |
 | Cmd+key answers like Ctrl+key on macOS | todo | Check whether the binding already folds Meta into Ctrl. |
 | View menu / Toggle AI Assistant / bottom panel toggles | done | View menu has Toggle Sidebar, Toggle Bottom Panel, Toggle AI Assistant, Show Output, Show Terminal Panel (via `app.shell`). |
 | ER pan by drag, zoom by scroll anchored at the cursor | done | A `defineWidget` component receives raw `Pointer` (down/move/up) and `Wheel` events; arrows and +/- still work. The transform is hand-rolled in the app (helper: #3403). |
