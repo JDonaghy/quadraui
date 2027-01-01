@@ -460,6 +460,16 @@ def test_ctrl_t_and_ctrl_w_reach_the_menu_handlers(db, h):
     assert calls == ["menu:file:new-query", "menu:file:close-tab"]
 
 
+def test_cmd_answers_like_ctrl_for_shortcuts(db, h):
+    calls = []
+    original = db.on_menu_activate
+    db.on_menu_activate = lambda item: (calls.append(item), original(item))
+    h.press("t", meta=True)
+    assert calls == ["menu:file:new-query"]
+    h.press("k", meta=True)
+    assert db.pane == "palette"
+
+
 # --- command center and palette -----------------------------------------------------------------
 
 

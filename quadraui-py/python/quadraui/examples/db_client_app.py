@@ -2151,7 +2151,8 @@ class DbClientApp:
 
         if "KeyPressed" in event and (self.pane == "terminal" or self.bottom_tab == BOTTOM_TERMINAL_TAB):
             key_event = event["KeyPressed"]
-            if not (key_event.get("modifiers") or {}).get("ctrl"):
+            key_mods = key_event.get("modifiers") or {}
+            if not (key_mods.get("ctrl") or key_mods.get("cmd")):
                 return self.on_terminal_key(key_event["key"])
 
         if "ContextMenuItemActivated" in event:
@@ -2187,7 +2188,8 @@ class DbClientApp:
         """Ctrl+K and the menus' Ctrl+letter shortcuts."""
         key, mods = key_event["key"], key_event.get("modifiers") or {}
         char = key.get("Char") if isinstance(key, dict) else None
-        if not mods.get("ctrl") or char is None:
+        # Cmd answers like Ctrl: the runtime does not fold one into the other.
+        if not (mods.get("ctrl") or mods.get("cmd")) or char is None:
             return False
         if char == "k":
             self.open_palette()

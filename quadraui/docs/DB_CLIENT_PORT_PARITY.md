@@ -54,7 +54,7 @@ reachable today, not done yet.
 | Export wizard: format, headers, overwrite, destination (OS folder dialog), progress, toast | done | Progress climbs over `EXPORT_RUN_TICKS` via `App`'s `onTick`. |
 | Toasts: only "Connected: X", "Settings saved", "Connection needs a name", "Run a query with results first" | done | Auto-dismiss after `TOAST_TICKS` via `App`'s `onTick`. |
 | Edit menu wired through injected key events (`take_injected_events`) | done | Undo, Redo, Cut, Copy, Select All and Paste drive the editor's `Document` (Python `Document.undo()` etc.); Cut/Copy write the system clipboard and Paste reads it via `actions.clipboard_read_text` into `Document.paste`. |
-| Cmd+key answers like Ctrl+key on macOS | todo | Check whether the binding already folds Meta into Ctrl. |
+| Cmd+key answers like Ctrl+key on macOS | done | No binding-level fold; the example accepts ctrl or cmd. |
 | View menu / Toggle AI Assistant / bottom panel toggles | done | View menu has Toggle Sidebar, Toggle Bottom Panel, Toggle AI Assistant, Show Output, Show Terminal Panel (via `app.shell`). |
 | ER pan by drag, zoom by scroll anchored at the cursor | done | A `defineWidget` component receives raw `Pointer` (down/move/up) and `Wheel` events; arrows and +/- still work. The transform is hand-rolled in the app (helper: #3403). |
 | Drop a `.sql` file to load it | done | `FilesDropped` arrives in the global `onEvent`; first `.sql` path is read into the editor, others ignored, read failure goes to the status line. |
