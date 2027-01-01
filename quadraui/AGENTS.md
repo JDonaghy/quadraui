@@ -70,6 +70,8 @@ the recipe you need by feature:
 
 The Node and Python ports of the same app are the cross-language
 reference: `@quadraui/node` ships `examples/db_client_app.ts`, and the
-Python repo example is `quadraui-py/examples/db_client_app.py` (see those
-packages' `AGENTS.md`). Query execution, SQL formatting and AI replies
-are mocked on purpose; the UI structure is what to copy.
+`quadraui` Python wheel ships `quadraui/examples/db_client_app.py` (see
+those packages' `AGENTS.md`). `docs/DB_CLIENT_PORT_PARITY.md` in this
+crate lists, feature by feature, what each port does and which quadraui
+construct it uses. Query execution, SQL formatting and AI replies are
+mocked on purpose; the UI structure is what to copy.

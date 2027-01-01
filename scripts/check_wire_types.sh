@@ -65,7 +65,7 @@ MYPYPATH="quadraui-py/python" "$venv/bin/mypy" --strict --ignore-missing-imports
 
 echo "-- every quadraui-py/examples/ example must type-check clean --"
 MYPYPATH="quadraui-py/python" "$venv/bin/mypy" --strict --ignore-missing-imports \
-  quadraui-py/examples
+  quadraui-py/examples quadraui-py/python/quadraui/examples
 
 echo "-- bad (misspelled-key) fixture must fail to type-check --"
 if MYPYPATH="quadraui-py/python" "$venv/bin/mypy" --strict --ignore-missing-imports \
@@ -85,7 +85,7 @@ echo "-- good fixture must type-check clean --"
 PYTHONPATH="quadraui-py/python" "$venv/bin/pyright" scripts/fixtures/wire_types_sample.py
 
 echo "-- every quadraui-py/examples/ example must type-check clean --"
-PYTHONPATH="quadraui-py/python" "$venv/bin/pyright" quadraui-py/examples
+PYTHONPATH="quadraui-py/python" "$venv/bin/pyright" quadraui-py/examples quadraui-py/python/quadraui/examples
 
 echo "-- bad (misspelled-key) fixture must fail to type-check --"
 if PYTHONPATH="quadraui-py/python" "$venv/bin/pyright" scripts/fixtures/wire_types_sample_bad.py; then

@@ -33,7 +33,7 @@ through `self.app.actions`.
 
 Run headless (prints a screen), in a terminal, or in a native window:
 
-    python quadraui-py/examples/db_client_app.py [--tui|--native]
+    python -m quadraui.examples.db_client_app [--tui|--native]
 
 Keys: Ctrl+K opens the command palette; Ctrl+T/S/W/B are the File and View
 menu shortcuts; Up/Down/Left/Right/Enter walk the schema tree; `q` or Escape
