@@ -691,6 +691,27 @@ impl Document {
         crate::view::folds::detect_indent_fold_range(self, line)
     }
 
+    /// Whether `line` heads a foldable block — the existence-only
+    /// counterpart to [`Self::fold_range_at`] that [`crate::view::View::fold_marker_at`]
+    /// calls once per visible row on every frame, and so must not cost
+    /// more than a constant amount of work regardless of the block's own
+    /// length. The `Syntax` branch is already bounded (a tree descent, not
+    /// a scan — see [`quadraui_syntax::Syntax::fold_range_at`]'s own doc);
+    /// the indent fallback goes through
+    /// [`crate::view::folds::indent_has_fold_header`] rather than
+    /// [`crate::view::folds::detect_indent_fold_range`], which walks all
+    /// the way to the end of the block to report where it closes — a cost
+    /// this call never needs to pay.
+    pub(crate) fn is_fold_header(&self, line: usize) -> bool {
+        #[cfg(feature = "syntax")]
+        if let Some(s) = self.syntax.as_ref() {
+            if s.fold_range_at(line).is_some() {
+                return true;
+            }
+        }
+        crate::view::folds::indent_has_fold_header(self, line)
+    }
+
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             buffer: self.buffer.clone(),

@@ -246,11 +246,17 @@ impl View {
     /// [`Self::toggle_fold`] resolves a click there with: a closed fold
     /// headed exactly at `line` reads `Some(true)`; one that's open but
     /// foldable (a definition headed there, or — with none defined yet —
-    /// whatever [`Document::fold_range_at`] detects) reads `Some(false)`;
-    /// `None` when `line` isn't a fold header at all. Read-only: unlike
-    /// `toggle_fold` this never defines or closes anything, so painting a
-    /// frame's gutter can call it on every visible row with no side
-    /// effect.
+    /// whatever [`Document::fold_range_at`] would detect) reads
+    /// `Some(false)`; `None` when `line` isn't a fold header at all.
+    /// Read-only: unlike `toggle_fold` this never defines or closes
+    /// anything, so painting a frame's gutter can call it on every visible
+    /// row with no side effect.
+    ///
+    /// The "is this a header at all" question goes through
+    /// [`Document::is_fold_header`], not [`Document::fold_range_at`]:
+    /// this only needs to know whether `line` *starts* a block, never
+    /// where that block ends, and the two cost differently on an
+    /// indent-derived range — see that method's own doc.
     pub fn fold_marker_at(&self, doc: &Document, line: usize) -> Option<bool> {
         if self.fold_at(line).is_some() {
             return Some(true);
@@ -258,10 +264,7 @@ impl View {
         if let Some(def) = self.enclosing_fold_def(line) {
             return (def.start == line).then_some(false);
         }
-        match doc.fold_range_at(line) {
-            Some((start, _)) if start == line => Some(false),
-            _ => None,
-        }
+        doc.is_fold_header(line).then_some(false)
     }
 
     /// Re-maps every closed fold and fold definition by `edit`, so a
@@ -719,6 +722,37 @@ pub fn detect_indent_fold_range(doc: &Document, start_line: usize) -> Option<(us
     indent_fold_range(doc, start_line)
 }
 
+/// Cheap existence counterpart to [`detect_indent_fold_range`]: whether
+/// `start_line` heads an indent-derived fold, without walking to find
+/// where the block ends. [`Document::is_fold_header`] calls this once per
+/// visible row on every frame, so it has to cost that — never the block's
+/// own length.
+pub(crate) fn indent_has_fold_header(doc: &Document, start_line: usize) -> bool {
+    indent_fold_header_exists(doc, start_line)
+}
+
+/// [`indent_has_fold_header`] over any [`FoldLines`]. [`indent_fold_range`]
+/// only ever extends the range while the next non-blank line stays
+/// indented deeper than the header, and stops the moment one isn't — so
+/// the very first non-blank line after `start_line` already answers the
+/// question the whole walk would. Reads only as many lines as there are
+/// leading blank ones, not the block's length.
+fn indent_fold_header_exists(doc: &impl FoldLines, start_line: usize) -> bool {
+    let total = doc.line_count();
+    if start_line + 1 >= total {
+        return false;
+    }
+    let base_indent = line_indent(doc, start_line);
+    for idx in (start_line + 1)..total {
+        let text = doc.line(idx).unwrap_or_default();
+        if text.trim().is_empty() {
+            continue;
+        }
+        return line_indent(doc, idx) > base_indent;
+    }
+    false
+}
+
 /// [`detect_indent_fold_range`] over any [`FoldLines`].
 fn indent_fold_range(doc: &impl FoldLines, start_line: usize) -> Option<(usize, usize)> {
     let total = doc.line_count();
@@ -936,6 +970,28 @@ mod tests {
         // The definition survives opening, so the header still reads as
         // foldable (open) rather than going back to "nothing here".
         assert_eq!(v.fold_marker_at(&doc, 0), Some(false));
+    }
+
+    /// [`Document::is_fold_header`] agrees with [`Document::fold_range_at`]
+    /// about which lines are headers, without ever being asked where a
+    /// block ends — the existence-only question [`View::fold_marker_at`]
+    /// needs on every visible row each frame.
+    #[test]
+    fn is_fold_header_agrees_with_fold_range_at_about_which_lines_head_a_block() {
+        let doc = Document::from_text(
+            "fn main() {\n    let x = 1;\n    let y = 2;\n}\nafter",
+            UndoKind::Linear,
+        );
+        assert!(doc.is_fold_header(0));
+        assert_eq!(doc.fold_range_at(0), Some((0, 2)));
+
+        assert!(!doc.is_fold_header(1));
+        assert_eq!(doc.fold_range_at(1), None);
+
+        // The last line has nothing after it to be indented deeper than,
+        // so it's not a header either.
+        assert!(!doc.is_fold_header(4));
+        assert_eq!(doc.fold_range_at(4), None);
     }
 
     #[test]
