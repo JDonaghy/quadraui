@@ -229,6 +229,29 @@ pub(crate) fn row_actions_for<'a>(
         .map_or(&[], |entry| entry.actions.as_slice())
 }
 
+/// Whether `action` paints its glyph on a row that is (`row_hovered`)
+/// hovered by the mouse or (`row_selected`) the keyboard's selected row
+/// — [`RowActionVisibility::Always`] ignores both and always paints.
+/// Shared by every backend's row-action painter (TUI's cell grid and the
+/// pixel surfaces' shared painter) so none of them can drift on when an
+/// `OnHover` action shows.
+#[cfg(any(
+    feature = "gtk",
+    feature = "tui",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub(crate) fn row_action_visible(
+    action: &RowAction,
+    row_hovered: bool,
+    row_selected: bool,
+) -> bool {
+    match action.visibility {
+        RowActionVisibility::Always => true,
+        RowActionVisibility::OnHover => row_hovered || row_selected,
+    }
+}
+
 /// Inline editing state for a tree row. When present on a `TreeRow`,
 /// backends render a text input in place of the normal row label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1010,6 +1033,119 @@ pub(crate) mod tree_cell {
     }
 }
 
+/// Gap, in pixels, a row's [`RowAction`] reservation leaves between
+/// itself and whatever sits to its right (the badge, or the row's right
+/// edge when there's none) and between two adjacent actions — the pixel
+/// analogue of `paint_cells::tree_row_action_layout`'s 1-cell gap.
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+const ROW_ACTION_GAP: f32 = 6.0;
+
+/// Row-local pixel `(text_limit, action_cols)` for a row's [`RowAction`]s,
+/// mirroring `paint_cells::tree_row_action_layout`'s cell-grid columns in
+/// pixel units: each action is reserved immediately left of `badge_reserve`
+/// (`0.0` for a row with no badge), separated from its neighbour — and
+/// from the badge — by [`ROW_ACTION_GAP`]. `row_right` is the row's right
+/// edge in whatever space the caller wants the returned coordinates in
+/// (row-local for a layout-time hit-test, paint-absolute for the painter
+/// below). `text_limit` already folds in the same 4px label/reserve gap
+/// [`native_surface_paint::paint_with_scroll_px`] used before actions
+/// existed, so `actions.is_empty()` returns byte-for-byte the same value
+/// that badge-only formula did.
+///
+/// `measure` answers each action's icon glyph width in the row's own
+/// font — a [`crate::primitives::layout_metrics::LayoutCtxMeasure`] at
+/// layout time (no live surface yet), the painting surface itself,
+/// wrapped in [`native_surface_paint::SurfaceMeasure`], at paint time —
+/// so layout (hit-testing) and paint can never disagree on where a
+/// button's icon lands.
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub(crate) fn pixel_row_action_layout(
+    row_right: f32,
+    badge_reserve: f32,
+    actions: &[RowAction],
+    nerd_fonts_enabled: bool,
+    measure: &dyn crate::primitives::layout_metrics::TextMeasure,
+) -> (f32, Vec<(f32, f32)>) {
+    let mut cursor = row_right - badge_reserve;
+    if actions.is_empty() {
+        return (cursor - 4.0, Vec::new());
+    }
+    let mut cols = vec![(0.0_f32, 0.0_f32); actions.len()];
+    for i in (0..actions.len()).rev() {
+        cursor -= ROW_ACTION_GAP;
+        let w = measure.width_of(actions[i].icon.resolve(nerd_fonts_enabled));
+        let start = (cursor - w).max(0.0);
+        cols[i] = (start, cursor);
+        cursor = start;
+    }
+    (cursor - 4.0, cols)
+}
+
+/// The cells each visible row's [`RowAction`] buttons occupy on a pixel
+/// surface, as `(rect, row path, action id)` — the pixel-surface twin of
+/// [`paint_cells::tui_row_action_regions`], sharing its contract: `rows`
+/// are the rows `layout` indexes, in the same coordinate space
+/// `layout.visible_rows[..].bounds` already is (row-local, not yet
+/// offset by the tree's own paint area).
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub(crate) fn pixel_row_action_regions(
+    rows: &[TreeRow],
+    layout: &TreeViewLayout,
+    row_actions: &[TreeRowActions],
+    nerd_fonts_enabled: bool,
+    measure: &dyn crate::primitives::layout_metrics::TextMeasure,
+) -> Vec<(Rect, TreePath, String)> {
+    let mut out = Vec::new();
+    if row_actions.is_empty() {
+        return out;
+    }
+    for visible in &layout.visible_rows {
+        let Some(row) = rows.get(visible.row_idx) else {
+            continue;
+        };
+        let actions = row_actions_for(row_actions, &row.path);
+        if actions.is_empty() || row.edit.is_some() {
+            continue;
+        }
+        let badge_reserve = row
+            .badge
+            .as_ref()
+            .map(|badge| measure.width_of(&badge.text) + 8.0)
+            .unwrap_or(0.0);
+        let row_right = visible.bounds.x + visible.bounds.width;
+        let (_, cols) = pixel_row_action_layout(
+            row_right,
+            badge_reserve,
+            actions,
+            nerd_fonts_enabled,
+            measure,
+        );
+        for (action, (start, end)) in actions.iter().zip(cols) {
+            if end <= start {
+                continue;
+            }
+            out.push((
+                Rect::new(start, visible.bounds.y, end - start, visible.bounds.height),
+                row.path.clone(),
+                action.id.clone(),
+            ));
+        }
+    }
+    out
+}
+
 // Shared `PaintSurface` implementation for rendering rows, chevrons,
 // icons, badges, and scrollbars across GTK, macOS, and Windows backends.
 // Every backend gets the full inline-rename treatment for `TreeRow::edit`
@@ -1022,7 +1158,10 @@ pub(crate) mod tree_cell {
 ))]
 #[allow(dead_code)]
 pub(crate) mod native_surface_paint {
-    use super::{TreeRowEditState, TreeView, TreeViewLayout};
+    use super::{
+        row_action_visible, row_actions_for, TreeRowActions, TreeRowEditState, TreeView,
+        TreeViewLayout,
+    };
     use crate::paint_surface::PaintSurface;
     use crate::style::Style;
     use crate::text_util::{safe_prefix, snap_to_char_boundary};
@@ -1092,7 +1231,24 @@ pub(crate) mod native_surface_paint {
             pressed_idx,
             focus_ring_visible,
             None,
+            &[],
         )
+    }
+
+    /// A read-only [`crate::primitives::layout_metrics::TextMeasure`] over
+    /// a live paint surface — lets the row-action reservation math in
+    /// [`super::pixel_row_action_layout`] (shared with the layout-time hit
+    /// region pass in [`crate::compose::RowActionTree`]) measure through
+    /// whichever backend's `&mut dyn PaintSurface` is actually painting,
+    /// via [`PaintSurface::surface_measure_text`]'s `&self` receiver —
+    /// no exclusive borrow needed, so the caller keeps `surface` mutable
+    /// for the drawing that follows.
+    pub(crate) struct SurfaceMeasure<'a>(pub(crate) &'a dyn PaintSurface);
+
+    impl crate::primitives::layout_metrics::TextMeasure for SurfaceMeasure<'_> {
+        fn width_of(&self, text: &str) -> f32 {
+            self.0.surface_measure_text(text).0
+        }
     }
 
     /// Like [`paint`], plus an explicit pixel-precise scroll position
@@ -1104,7 +1260,11 @@ pub(crate) mod native_surface_paint {
     /// `mac_tree_layout_with_scroll_px` built `tree_layout`.
     ///
     /// `scroll_px: None` (what [`paint`] passes) resolves the thumb
-    /// identically to `paint`.
+    /// identically to `paint`. `row_actions` — the buttons each row
+    /// carries, by path (empty for a bare [`TreeView`]) — paints each
+    /// row's [`RowAction`] icons at its right edge, immediately left of
+    /// its badge, truncating the label before them; see
+    /// [`crate::compose::RowActionTree`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_with_scroll_px(
         tree: &TreeView,
@@ -1119,6 +1279,7 @@ pub(crate) mod native_surface_paint {
         pressed_idx: Option<usize>,
         focus_ring_visible: bool,
         scroll_px: Option<f32>,
+        row_actions: &[TreeRowActions],
     ) {
         if area.width <= 0.0 || area.height <= 0.0 {
             return;
@@ -1254,7 +1415,17 @@ pub(crate) mod native_surface_paint {
                 .as_ref()
                 .map(|(_, bw, ..)| *bw + 8.0)
                 .unwrap_or(0.0);
-            let text_right_limit = row_x + row_w - badge_reserve - 4.0;
+            // Reserved whether or not any action's glyph actually paints
+            // this frame (see `row_action_visible`, below) — the label
+            // never reflows between a hovered and unhovered frame.
+            let actions = row_actions_for(row_actions, &row.path);
+            let (text_right_limit, action_cols) = super::pixel_row_action_layout(
+                row_x + row_w,
+                badge_reserve,
+                actions,
+                nerd_fonts_enabled,
+                &SurfaceMeasure(&*surface),
+            );
             let text_start_x = cursor_x;
 
             // Reserve `text_right_limit` as the label's budget so
@@ -1300,6 +1471,26 @@ pub(crate) mod native_surface_paint {
                     let by = row_y + (row_h - bh) / 2.0;
                     surface.surface_draw_text_run(Rect::new(bx, by, bw, bh), &btext, bfg);
                 }
+            }
+
+            // Actions' reserved columns computed above paint a glyph only
+            // when `row_action_visible` says so — a hidden one leaves the
+            // cell's already-painted row background untouched, so the
+            // label stays truncated the same whether or not the icon
+            // shows this frame (matches the TUI cell painter's own rule).
+            let row_hovered = hovered_idx == Some(vis_row.row_idx);
+            for (action, &(start, end)) in actions.iter().zip(action_cols.iter()) {
+                if end <= start || !row_action_visible(action, row_hovered, path_selected) {
+                    continue;
+                }
+                let glyph = action.icon.resolve(nerd_fonts_enabled);
+                let (_, ih) = surface.surface_measure_text(glyph);
+                let icon_fg = action.icon.color.unwrap_or(def_fg);
+                surface.surface_draw_icon_glyph(
+                    Rect::new(start, row_y + (row_h - ih) / 2.0, end - start, ih),
+                    glyph,
+                    icon_fg,
+                );
             }
         }
 
@@ -2392,16 +2583,37 @@ pub enum TreeViewSubPart {
     Chevron(usize),
     /// The vertical scrollbar.
     Scrollbar,
+    /// A [`RowAction`] button a [`crate::compose::RowActionTree`] wrapping
+    /// this tree painted. `row` is this variant's own flat index into
+    /// `TreeView.rows` (the same indexing `Row`/`Chevron` use), so
+    /// [`Self::row`] resolves it exactly like a plain row hover — hovering
+    /// an action button is still hovering its row, never a separate
+    /// target, so the row's [`RowActionVisibility::OnHover`] paint never
+    /// flickers off right as the pointer reaches the button. `action_index`
+    /// is the button's own index into
+    /// [`crate::compose::RowActionTreeLayout::actions`], for
+    /// [`crate::compose::RowActionTree::sub_region_tooltip`] to resolve
+    /// back to the exact button under the pointer on a row carrying more
+    /// than one.
+    Action { row: usize, action_index: usize },
 }
 
 impl TreeViewSubPart {
     /// This part's [`crate::interactive::SubTarget`]: the kind in the
-    /// high 32 bits, the row index in the low 32.
+    /// high 32 bits; for `Row`/`Chevron`/`Scrollbar` the row index fills
+    /// the low 32, for `Action` that splits into `row` (bits 16..32) and
+    /// `action_index` (bits 0..16) — a tree or a row's action list past
+    /// 65535 entries is not a real-world size this packing needs to
+    /// support.
     pub fn sub_target(self) -> crate::interactive::SubTarget {
         let (kind, idx) = match self {
             Self::Row(i) => (1u64, i as u64),
             Self::Chevron(i) => (2, i as u64),
             Self::Scrollbar => (3, 0),
+            Self::Action { row, action_index } => (
+                4,
+                ((row as u64 & 0xffff) << 16) | (action_index as u64 & 0xffff),
+            ),
         };
         crate::interactive::SubTarget((kind << 32) | (idx & 0xffff_ffff))
     }
@@ -2414,6 +2626,10 @@ impl TreeViewSubPart {
             1 => Some(Self::Row(idx)),
             2 => Some(Self::Chevron(idx)),
             3 => Some(Self::Scrollbar),
+            4 => Some(Self::Action {
+                row: (idx >> 16) & 0xffff,
+                action_index: idx & 0xffff,
+            }),
             _ => None,
         }
     }
@@ -2422,6 +2638,7 @@ impl TreeViewSubPart {
     pub fn row(self) -> Option<usize> {
         match self {
             Self::Row(i) | Self::Chevron(i) => Some(i),
+            Self::Action { row, .. } => Some(row),
             Self::Scrollbar => None,
         }
     }
@@ -2706,38 +2923,12 @@ impl crate::primitive::Primitive for TreeView {
         surface: &mut dyn crate::paint_surface::PaintSurface,
         env: &crate::PaintEnv,
     ) {
-        let theme = env.theme();
-        let style = env.style();
         #[cfg(any(
             feature = "gtk",
             feature = "win",
             all(feature = "macos", target_os = "macos")
         ))]
-        {
-            let live = self.live(env.widget_state_as::<TreeViewState>());
-            let (painted, band_start, scroll_px) = tree_paint_target(&live, layout, env);
-            let pointer = TreePointer::from_env(painted, env, band_start);
-            native_surface_paint::paint_with_scroll_px(
-                painted,
-                layout.area,
-                &layout.layout,
-                layout.line_height,
-                layout.nerd_fonts_enabled,
-                surface,
-                theme,
-                style,
-                pointer.hovered_row,
-                pointer.pressed_row,
-                env.state.focus_ring_visible(),
-                scroll_px,
-            );
-            if layout.window.is_some() {
-                if let (Some(sb), Some(sb_layout)) = (&layout.vscrollbar, &layout.vscrollbar_layout)
-                {
-                    crate::primitive::Primitive::paint(sb, sb_layout, surface, env);
-                }
-            }
-        }
+        self.paint_with_actions(layout, surface, env, &[]);
         // A `tui`-only build has no `PaintSurface` to paint into at all —
         // `self` reaching the screen on TUI goes through `Self::paint_cells`
         // instead, which `DrawsPrimitives::draw_primitive`'s default body
@@ -2749,7 +2940,7 @@ impl crate::primitive::Primitive for TreeView {
             all(feature = "macos", target_os = "macos")
         )))]
         {
-            let _ = (layout, surface, theme, style);
+            let _ = (layout, surface, env);
         }
     }
 
@@ -2764,6 +2955,52 @@ impl crate::primitive::Primitive for TreeView {
         env: &crate::PaintEnv,
     ) {
         self.paint_cells_with_actions(layout, cells, env, &[]);
+    }
+}
+
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+impl TreeView {
+    /// [`crate::primitive::Primitive::paint`] with `row_actions`' buttons
+    /// painted at their rows' right edges — the pixel-surface analogue of
+    /// [`Self::paint_cells_with_actions`], the one pixel painter both a
+    /// bare tree (no actions) and a
+    /// [`RowActionTree`](crate::compose::RowActionTree) paint through.
+    pub(crate) fn paint_with_actions(
+        &self,
+        layout: &TreeViewPrimitiveLayout,
+        surface: &mut dyn crate::paint_surface::PaintSurface,
+        env: &crate::PaintEnv,
+        row_actions: &[TreeRowActions],
+    ) {
+        let theme = env.theme();
+        let style = env.style();
+        let live = self.live(env.widget_state_as::<TreeViewState>());
+        let (painted, band_start, scroll_px) = tree_paint_target(&live, layout, env);
+        let pointer = TreePointer::from_env(painted, env, band_start);
+        native_surface_paint::paint_with_scroll_px(
+            painted,
+            layout.area,
+            &layout.layout,
+            layout.line_height,
+            layout.nerd_fonts_enabled,
+            surface,
+            theme,
+            style,
+            pointer.hovered_row,
+            pointer.pressed_row,
+            env.state.focus_ring_visible(),
+            scroll_px,
+            row_actions,
+        );
+        if layout.window.is_some() {
+            if let (Some(sb), Some(sb_layout)) = (&layout.vscrollbar, &layout.vscrollbar_layout) {
+                crate::primitive::Primitive::paint(sb, sb_layout, surface, env);
+            }
+        }
     }
 }
 
