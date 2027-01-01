@@ -214,6 +214,12 @@ impl FrameTree {
     /// functions populate as they walk a node's own
     /// [`DynWidget::children`]; never called for a root [`Self::push`]
     /// node, which has no parent to record.
+    #[cfg(any(
+        feature = "tui",
+        feature = "gtk",
+        all(feature = "macos", target_os = "macos"),
+        feature = "win"
+    ))]
     pub(crate) fn record_parent(&self, child: WidgetId, parent: WidgetId) {
         self.parents.borrow_mut().insert(child, parent);
     }
