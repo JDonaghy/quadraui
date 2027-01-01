@@ -17,10 +17,10 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Fixed
 
-- `App.showDialog`'s Enter now activates the `is_default` button even when
-  `content` has nothing focusable, or when Enter arrives before the
-  dialog has ever painted — previously it was silently swallowed with
-  `onClose` never called.
+- `App.showDialog`'s Enter now activates the `is_default` button whenever
+  `content` has nothing focusable — before the dialog's first paint and
+  after it — instead of being silently swallowed with `onClose` never
+  called.
 
 ## [0.27.0] - 2026-12-31
 ### Added
