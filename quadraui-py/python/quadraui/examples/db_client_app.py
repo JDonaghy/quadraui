@@ -1252,7 +1252,7 @@ class DbClientApp:
         before = self.doc.get_text()[: self.doc.get_cursor_offset()]
         end = len(before)
         start = end
-        while start > 0 and (before[start - 1].isalnum() or before[start - 1] == "_"):
+        while start > 0 and (before[start - 1].isascii() and (before[start - 1].isalnum() or before[start - 1] == "_")):
             start -= 1
         return before[start:end]
 
