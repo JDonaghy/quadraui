@@ -2645,15 +2645,17 @@ class DbClientApp {
     // the Rust port's own module doc for why this isn't routed through
     // `CommandCenterTarget::Search` alone.
     if ("KeyPressed" in obj) {
-      const kp = (obj as { KeyPressed: { key: { Char?: string }; modifiers?: { ctrl?: boolean } } }).KeyPressed;
-      if (kp.key.Char === "k" && kp.modifiers?.ctrl === true) {
+      const kp = (obj as { KeyPressed: { key: { Char?: string }; modifiers?: { ctrl?: boolean; cmd?: boolean } } }).KeyPressed;
+      // Cmd answers like Ctrl: the runtime does not fold one into the other.
+      const accel = kp.modifiers?.ctrl === true || kp.modifiers?.cmd === true;
+      if (kp.key.Char === "k" && accel) {
         this._openPalette();
         return true;
       }
       // The menus' advertised Ctrl shortcuts, handled here so they work in a
       // terminal, where a menu's `keyEquivalent` is only a label. (Ctrl+Enter
       // is not here: a terminal sends it as a plain Enter.)
-      const menuId = kp.modifiers?.ctrl === true && kp.key.Char !== undefined ? CTRL_SHORTCUTS[kp.key.Char] : undefined;
+      const menuId = accel && kp.key.Char !== undefined ? CTRL_SHORTCUTS[kp.key.Char] : undefined;
       if (menuId !== undefined) {
         this._onMenuActivate(menuId);
         return true;

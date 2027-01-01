@@ -1253,6 +1253,18 @@ test("Ctrl+T and Ctrl+W reach the same handlers as File > New Query and Close Ta
   assert.deepEqual(calls, ["menu:file:new-query", "menu:file:close-tab"]);
 });
 
+test("Cmd answers like Ctrl: Cmd+K opens the palette and Cmd+T reaches New Query", () => {
+  const db = app();
+  const h = harness(db.app);
+  const calls: string[] = [];
+  const original = db["_onMenuActivate"].bind(db);
+  db["_onMenuActivate"] = (id: string) => (calls.push(id), original(id));
+  h.press("t", { meta: true });
+  assert.deepEqual(calls, ["menu:file:new-query"]);
+  h.press("k", { meta: true });
+  assert.ok(db.paletteOpen);
+});
+
 // --- AI assistant panel ------------------------------------------------------
 
 test("View > Toggle AI Assistant shows the chat with its greeting, and again returns to the explorer", () => {
