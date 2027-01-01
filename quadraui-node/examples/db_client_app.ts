@@ -2676,6 +2676,23 @@ class DbClientApp {
     });
   }
 
+  /** The Columns inspector: the active table's column names and types. */
+  private _columnsLeaf(): Renderable {
+    const columns = this.selectedTable !== null ? columnsFor(this.selectedTable) : [];
+    return Table(
+      [
+        { title: "COLUMNS", width: { Flex: 1.0 } },
+        { title: "", width: { Flex: 1.0 } },
+      ],
+      columns.map(([name, ty]) => ({ cells: [plain(name), plain(ty)] })),
+      {
+        id: "db:columns",
+        rowHeight: 28,
+        cellPaddingX: this.pixelHost ? 8 : 1,
+      },
+    );
+  }
+
   private _statusLeaf(): Renderable {
     const left = [
       statusSegment(` ${this._connection.name} `, { accent: true }),
@@ -2766,7 +2783,12 @@ class DbClientApp {
       }
       body = Column([this._tabBarLeaf(), tabBody]);
     } else {
-      const editorAndResults = Split(this._editorLeaf(), this._resultsLeaf(), {
+      const results = Split(this._resultsLeaf(), this._columnsLeaf(), {
+        id: "db:results-split",
+        orientation: "horizontal",
+        ratio: 0.78,
+      });
+      const editorAndResults = Split(this._editorLeaf(), results, {
         id: "db:body-split",
         orientation: "vertical",
         ratio: 0.4,

@@ -1253,3 +1253,12 @@ def test_clicking_tab_labels_switches_between_workspace_and_query_tabs(db, h):
     h.find(id="db:toolbar")
     h.click_text("Terminal\u00d7")
     assert db.active_tab_kind == "term"
+
+
+def test_the_columns_inspector_sits_beside_the_results_and_follows_the_active_table(db, h):
+    h.find(id="db:results-split")
+    h.find(id="db:columns")
+    h.assert_text("COLUMN", "email")
+    db.open_table("orders", move_cursor=True)
+    h.refresh()
+    h.assert_text("COLUMN", "user_")
