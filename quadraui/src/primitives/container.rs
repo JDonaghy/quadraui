@@ -101,6 +101,18 @@ pub enum Flow {
 /// reserving a caption row of its own — the border and the content inset
 /// stay exactly the size `Frame`'s do.
 ///
+/// # Pixel story
+///
+/// On a pixel surface, `Group`'s caption needs its own reserved row —
+/// unlike TUI's border cells, a pixel border's single stroke has nowhere
+/// to fit a whole text patch without it colliding with either the box
+/// above it or the first child below. So the box (`border_rect`, and
+/// everything inside it) is pushed down off [`Container::spacing`]'s
+/// margin by the caption's own measured height, and the caption paints
+/// into that reserved band, directly above the border — never straddling
+/// the stroke, never overlapping a child, never painted above the
+/// container's own rect.
+///
 /// `#[non_exhaustive]`: a later slice (the launcher glyph `Group` is
 /// meant to grow towards) is additive.
 #[non_exhaustive]
@@ -115,10 +127,12 @@ pub enum Chrome {
     /// [`Self::Fill`], rounded to [`crate::Style::corner_radius`] on a
     /// pixel surface, plus a stroked border inset from the fill.
     Frame,
-    /// [`Self::Frame`] with `caption` painted into the top border — the
-    /// ribbon group-box look.
+    /// [`Self::Frame`] with `caption` painted at the top of the box — the
+    /// ribbon group-box look. See [`Chrome`]'s own TUI/pixel story for
+    /// exactly where: into the border row on TUI, into a reserved band
+    /// directly above the border on a pixel surface.
     Group {
-        /// Painted into the top border; a container with an empty
+        /// Painted at the top of the box; a container with an empty
         /// caption paints a plain [`Self::Frame`] border.
         caption: String,
     },
@@ -337,9 +351,22 @@ impl Container {
 
     /// [`Self::chrome`]'s geometry over `rect`: the box [`Chrome::Fill`]/
     /// [`Chrome::Frame`]/[`Chrome::Group`] paint (inset from `rect` by
-    /// [`Self::spacing`]'s own margin), that box's own border width, and
-    /// the content rect children are placed in and clipped to — the
-    /// border inset further by [`Self::spacing`]'s padding.
+    /// [`Self::spacing`]'s own margin, then by `caption_band` on its top
+    /// edge only), that box's own border width, and the content rect
+    /// children are placed in and clipped to — the border inset further
+    /// by [`Self::spacing`]'s padding.
+    ///
+    /// `caption_band` is the height [`Chrome::Group`]'s caption needs
+    /// reserved above the box on a pixel surface, `0.0` for every other
+    /// [`Chrome`] variant and for a cell grid (TUI's caption paints into
+    /// the border row itself — see [`Chrome`]'s own TUI doc — so it never
+    /// reserves one). Reserving it here, on the box's *margin* side
+    /// rather than inside [`Self::spacing`]'s padding, keeps the caption
+    /// entirely above `border_rect` — never straddling the stroke, never
+    /// overlapping [`Self::children`]'s own content rect, and never
+    /// painted above `rect` itself, whatever [`Self::spacing`]'s margin/
+    /// padding are. [`Self::caption_band`]/[`Self::paint_chrome`]'s own
+    /// doc covers who computes the value passed in here.
     ///
     /// Shared by [`Self::child_rects`]/[`Primitive::measure`] (against a
     /// real [`LayoutCtx`]) and [`Primitive::paint`]/
@@ -354,10 +381,18 @@ impl Container {
         char_width: f32,
         line_height: f32,
         border: f32,
+        caption_band: f32,
     ) -> ChromeGeometry {
         let margin_h = quantise_margin_horizontal(self.spacing.margin, char_width);
         let margin_v = quantise_margin_vertical(self.spacing.margin, line_height);
-        let border_rect = inset_rect(rect, margin_h, margin_v);
+        let after_margin = inset_rect(rect, margin_h, margin_v);
+        let band = caption_band.max(0.0).min(after_margin.height);
+        let border_rect = Rect::new(
+            after_margin.x,
+            after_margin.y + band,
+            after_margin.width,
+            after_margin.height - band,
+        );
         let after_border = inset_rect(border_rect, border, border);
         let content_rect = self
             .spacing
@@ -370,6 +405,23 @@ impl Container {
         }
     }
 
+    /// The height [`Chrome::Group`]'s caption reserves above `border_rect`
+    /// at layout/measure time, approximated from the chrome font's own
+    /// `line_height` (there is no [`crate::paint_surface::PaintSurface`]
+    /// to measure the caption's real text height against here, unlike
+    /// [`Self::paint_chrome`], which knows it exactly and passes that
+    /// instead — see [`Self::chrome_geometry`]'s own doc for why the two
+    /// call sites can read slightly differently and still never collide).
+    /// `0.0` for every [`Chrome`] variant but [`Chrome::Group`] with a
+    /// non-empty caption, and `0.0` on a cell grid (`line_height <= 1.0`),
+    /// which never reserves a band at all.
+    fn caption_band(&self, line_height: f32) -> f32 {
+        match &self.chrome {
+            Chrome::Group { caption } if !caption.is_empty() && line_height > 1.0 => line_height,
+            _ => 0.0,
+        }
+    }
+
     /// [`Self::chrome`]'s resting `(fill, border)` colours: `selected_bg`/
     /// `accent_fg` when [`Self::selected`], else `surface_bg`/`border_fg` —
     /// see [`Chrome`]'s own doc for why those two theme tokens. A
@@ -378,6 +430,15 @@ impl Container {
     /// other chrome-painting primitive in this crate resolves a hover
     /// tint, falling back to [`crate::Theme::hover_bg`] when no override
     /// is in scope at all.
+    ///
+    /// Precedence when both apply: a `style_override` in scope wins over
+    /// [`Self::selected`] at rest — [`crate::style_override::StyleOverride`]
+    /// has no selected branch of its own today, so its resting
+    /// `surface_bg`/`border` (when it sets either) replaces the selected
+    /// colours rather than layering under them. A selected container
+    /// under such an override stops reading as selected; narrowing this
+    /// is a later slice's job, once `StyleOverride` grows a selected
+    /// branch to fold onto the base instead of past it.
     fn resolved_colors(&self, env: &PaintEnv) -> (Color, Color) {
         let theme = env.theme();
         let (mut bg, mut border) = if self.selected {
@@ -402,8 +463,11 @@ impl Container {
     /// [`Chrome::Fill`] a plain fill, [`Chrome::Frame`]/[`Chrome::Group`]
     /// additionally rounded (to `style_override`'s own
     /// [`crate::Style::corner_radius`]) and bordered, with
-    /// [`Chrome::Group`]'s caption painted over the border's own top
-    /// span. No-op for [`Chrome::None`].
+    /// [`Chrome::Group`]'s caption painted into the band
+    /// [`Self::chrome_geometry`] reserves directly above `border_rect` —
+    /// entirely inside `rect`, never straddling the stroke and never
+    /// overlapping [`Self::children`]'s own content rect, regardless of
+    /// [`Self::spacing`]'s margin/padding. No-op for [`Chrome::None`].
     ///
     /// Geometry is rederived through [`Self::chrome_geometry`] rather than
     /// `layout`'s own: [`PaintEnv`] carries no `char_width`/`line_height`
@@ -411,14 +475,24 @@ impl Container {
     /// quantises [`Self::spacing`]'s margin/padding identically (see
     /// [`PIXEL_NATIVE_METRIC`]'s own doc), so the placeholder below
     /// reproduces exactly the inset `layout` already resolved for
-    /// [`Self::children`].
+    /// [`Self::children`]. The caption band is the one exception: unlike
+    /// [`Self::caption_band`]'s own layout-time approximation, this reads
+    /// the caption's *real* measured height off `surface`, since paint
+    /// (unlike measure/layout) always has one to ask.
     fn paint_chrome(&self, rect: Rect, surface: &mut dyn PaintSurface, env: &PaintEnv) -> Rect {
         if matches!(self.chrome, Chrome::None) {
             return rect;
         }
         let style = Self::resolved_style(env.style(), env.style_override);
         let border = self.border_width(&style, Units::Pixels);
-        let geometry = self.chrome_geometry(rect, PIXEL_NATIVE_METRIC, PIXEL_NATIVE_METRIC, border);
+        let caption = match &self.chrome {
+            Chrome::Group { caption } if !caption.is_empty() => Some(caption.as_str()),
+            _ => None,
+        };
+        let caption_metrics = caption.map(|c| surface.surface_measure_text(c));
+        let band = caption_metrics.map_or(0.0, |(_, h)| h);
+        let geometry =
+            self.chrome_geometry(rect, PIXEL_NATIVE_METRIC, PIXEL_NATIVE_METRIC, border, band);
         let (bg, border_color) = self.resolved_colors(env);
         match &self.chrome {
             Chrome::Fill => surface.surface_fill_rect(geometry.border_rect, bg),
@@ -430,23 +504,20 @@ impl Container {
                     border_color,
                     geometry.border_width.max(1.0),
                 );
-                if let Chrome::Group { caption } = &self.chrome {
-                    if !caption.is_empty() {
-                        let (text_w, text_h) = surface.surface_measure_text(caption);
-                        let pad = style.padding.min(geometry.border_rect.width / 4.0).max(2.0);
-                        let patch = Rect::new(
-                            geometry.border_rect.x + pad * 2.0,
-                            geometry.border_rect.y - text_h / 2.0,
-                            text_w + pad * 2.0,
-                            text_h,
-                        );
-                        surface.surface_fill_rect(patch, bg);
-                        surface.surface_draw_text_run(
-                            Rect::new(patch.x + pad, patch.y, text_w, text_h),
-                            caption,
-                            border_color,
-                        );
-                    }
+                if let (Some(caption), Some((text_w, text_h))) = (caption, caption_metrics) {
+                    let pad = style.padding.min(geometry.border_rect.width / 4.0).max(2.0);
+                    let patch = Rect::new(
+                        geometry.border_rect.x + pad * 2.0,
+                        geometry.border_rect.y - text_h,
+                        text_w + pad * 2.0,
+                        text_h,
+                    );
+                    surface.surface_fill_rect(patch, bg);
+                    surface.surface_draw_text_run(
+                        Rect::new(patch.x + pad, patch.y, text_w, text_h),
+                        caption,
+                        border_color,
+                    );
                 }
             }
             Chrome::None => unreachable!("returned above"),
@@ -465,8 +536,9 @@ impl Container {
         if matches!(self.chrome, Chrome::None) {
             return rect;
         }
+        let style = Self::resolved_style(env.style(), env.style_override);
         let geometry =
-            self.chrome_geometry(rect, 1.0, 1.0, self.border_width(env.style(), Units::Cells));
+            self.chrome_geometry(rect, 1.0, 1.0, self.border_width(&style, Units::Cells), 0.0);
         let (bg, border_color) = self.resolved_colors(env);
         let r = crate::primitive::cell_grid_rect(geometry.border_rect);
         cells.fill(
@@ -498,8 +570,9 @@ impl Container {
     fn child_rects(&self, ctx: &LayoutCtx, rect: Rect) -> Vec<Rect> {
         let style = Self::resolved_style(ctx.style(), ctx.style_override());
         let border = self.border_width(&style, ctx.units());
+        let band = self.caption_band(ctx.line_height);
         let area = self
-            .chrome_geometry(rect, ctx.char_width, ctx.line_height, border)
+            .chrome_geometry(rect, ctx.char_width, ctx.line_height, border, band)
             .content_rect;
         match &self.flow {
             Flow::Row | Flow::Column => {
@@ -601,7 +674,9 @@ fn inset_rect(rect: Rect, dx: f32, dy: f32) -> Rect {
 /// and clipped to.
 struct ChromeGeometry {
     /// [`Chrome::Fill`]'s fill rect, and [`Chrome::Frame`]/
-    /// [`Chrome::Group`]'s border stroke rect.
+    /// [`Chrome::Group`]'s border stroke rect — already pushed down off
+    /// the margin-inset rect by [`Chrome::Group`]'s own reserved caption
+    /// band, when it has one.
     border_rect: Rect,
     /// `0.0` for [`Chrome::None`]/[`Chrome::Fill`] — see
     /// [`Container::border_width`].
@@ -635,8 +710,10 @@ impl Primitive for Container {
 
     /// For [`Flow::Row`]/[`Flow::Column`]: every child's own natural
     /// size end to end along the main axis (plus the gaps between them)
-    /// and the largest across it, outset by [`Self::spacing`] and then
-    /// [`Self::chrome`]'s own border (on each side) — the same
+    /// and the largest across it, outset by [`Self::spacing`], then
+    /// [`Self::chrome`]'s own border (on each side) and — for
+    /// [`Chrome::Group`] with a non-empty caption, on a pixel surface —
+    /// [`Self::caption_band`]'s reserved height on top, the same
     /// computation [`crate::app::node`]'s view-tree `Node::natural` runs
     /// for its own `column`/`row` containers, plus the chrome this type
     /// adds on top. [`Flow::Grid`] has no single end-to-end axis to
@@ -661,9 +738,10 @@ impl Primitive for Container {
                     .outset(content, ctx.char_width, ctx.line_height);
                 let style = Self::resolved_style(ctx.style(), ctx.style_override());
                 let border = self.border_width(&style, ctx.units()) * 2.0;
+                let band = self.caption_band(ctx.line_height);
                 NaturalSize::new(
                     padded.width.map(|w| w + border),
-                    padded.height.map(|h| h + border),
+                    padded.height.map(|h| h + border + band),
                 )
             }
             Flow::Grid { .. } => NaturalSize::NONE,
@@ -1160,6 +1238,72 @@ mod tests {
             assert_eq!(surface.fills.len(), 1);
             assert!(surface.rounded_fills.is_empty());
             assert!(surface.rounded_strokes.is_empty());
+        }
+
+        /// Acceptance scenario the review flagged: on a pixel surface
+        /// `Chrome::Group`'s caption patch has nowhere to sit except a
+        /// band [`Container::chrome_geometry`] reserves above the border,
+        /// so it must land entirely inside the container's own rect and
+        /// never overlap the first child's rect — whatever
+        /// [`Container::spacing`]'s margin/padding are (both default to
+        /// zero here, the tightest case).
+        #[test]
+        fn group_chrome_caption_stays_inside_rect_and_off_the_first_child() {
+            let container = Container::new(WidgetId::new("group"), Flow::Row)
+                .with_chrome(Chrome::Group {
+                    caption: "Settings".into(),
+                })
+                .with_children([Child::new(leaf("a"))]);
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            // A pixel-mode ctx matching `RecordingSurface`'s own
+            // `surface_char_width`/`surface_line_height`, so `layout`'s
+            // caption-band reservation (approximated from `line_height`)
+            // lines up with `paint`'s (the caption's real measured
+            // height, also `16.0` on this double) exactly.
+            let pixel_ctx = LayoutCtx::new(16.0, 8.0, false);
+            let layout = Primitive::layout(&container, &pixel_ctx, rect);
+            let mut surface = RecordingSurface::default();
+            let theme = crate::Theme::default();
+            let style = crate::Style::default();
+            Primitive::paint(
+                &container,
+                &layout,
+                &mut surface,
+                &crate::PaintEnv::new(&theme, &style),
+            );
+
+            // The caption patch is the only plain (non-rounded) fill
+            // `paint_chrome` issues for `Group`.
+            assert_eq!(
+                surface.fills.len(),
+                1,
+                "expected exactly the caption's own patch fill: {:?}",
+                surface.fills
+            );
+            let patch = surface.fills[0].0;
+            let container_rect = layout.area;
+            let child_rect = layout.children[0].rect;
+
+            let within = |outer: Rect, inner: Rect| {
+                inner.x >= outer.x
+                    && inner.y >= outer.y
+                    && inner.x + inner.width <= outer.x + outer.width
+                    && inner.y + inner.height <= outer.y + outer.height
+            };
+            let intersects = |a: Rect, b: Rect| {
+                a.x < b.x + b.width
+                    && b.x < a.x + a.width
+                    && a.y < b.y + b.height
+                    && b.y < a.y + a.height
+            };
+            assert!(
+                within(container_rect, patch),
+                "caption patch {patch:?} must lie inside the container's own rect {container_rect:?}"
+            );
+            assert!(
+                !intersects(patch, child_rect),
+                "caption patch {patch:?} must not overlap the first child's rect {child_rect:?}"
+            );
         }
 
         #[test]
