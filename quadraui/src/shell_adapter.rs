@@ -775,15 +775,15 @@ impl<A: ShellApp> AppLogic for ShellAdapter<A> {
             }
         }
 
-        if self.apply_requested_panel(backend, area) {
+        if self.apply_requested_panel(backend, area) && reaction == Reaction::Continue {
             reaction = Reaction::Redraw;
         }
 
-        if self.apply_requested_bottom_panel_tab() {
+        if self.apply_requested_bottom_panel_tab() && reaction == Reaction::Continue {
             reaction = Reaction::Redraw;
         }
 
-        if self.apply_requested_shell_ops() {
+        if self.apply_requested_shell_ops() && reaction == Reaction::Continue {
             reaction = Reaction::Redraw;
         }
 
@@ -1022,6 +1022,49 @@ mod tests {
             "hide, show, toggle ends hidden"
         );
         assert_eq!(adapter.tick(&mut backend), Reaction::Continue, "drained");
+    }
+
+    /// A queued [`ShellRequest`] applied after `self.app.handle` must not
+    /// overwrite a `Reaction::Exit` the app returned for the same dispatch
+    /// — the shell op is still applied (the request drains either way),
+    /// but the reaction the app chose for closing stands. Mirrors
+    /// [`requested_shell_ops_apply_to_the_shell_on_tick`]'s coverage of the
+    /// `tick()` path, for `handle()`.
+    #[test]
+    fn requested_shell_ops_do_not_turn_handle_s_exit_back_into_a_redraw() {
+        struct ExitsOnWindowCloseWithAQueuedOp(Vec<ShellRequest>);
+        impl ShellApp for ExitsOnWindowCloseWithAQueuedOp {
+            fn render_content(&self, _backend: &mut dyn Backend, _layout: &ShellLayout) {}
+            fn handle(
+                &mut self,
+                event: UiEvent,
+                _backend: &mut dyn Backend,
+                _ctx: &ShellContext,
+            ) -> Reaction {
+                match event {
+                    UiEvent::WindowClose => Reaction::Exit,
+                    _ => Reaction::Continue,
+                }
+            }
+            fn take_requested_shell_ops(&mut self) -> Vec<ShellRequest> {
+                std::mem::take(&mut self.0)
+            }
+        }
+        let config = ShellConfig::new("t", Vec::<PanelDefinition>::new());
+        let mut adapter = build_shell_adapter(
+            ExitsOnWindowCloseWithAQueuedOp(vec![ShellRequest::SetSidebarVisible(false)]),
+            config,
+        );
+        let mut backend = crate::testing::RecordingBackend::new();
+        assert_eq!(
+            adapter.handle(UiEvent::WindowClose, &mut backend),
+            Reaction::Exit,
+            "a queued shell op must not clobber the app's own Exit"
+        );
+        assert!(
+            !adapter.shell.sidebar_visible(),
+            "the queued op still applies even though Exit wins the reaction"
+        );
     }
 
     /// A shell-hosted app's own routed widgets reach the runtime: the
