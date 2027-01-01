@@ -123,6 +123,8 @@ mod chat_demo;
 mod clipboard_demo;
 #[path = "../examples/common/command_line_selection_demo.rs"]
 mod command_line_selection_demo;
+#[path = "../examples/common/container_chrome.rs"]
+mod container_chrome_ex;
 #[path = "../examples/common/container_click.rs"]
 mod container_click_ex;
 #[path = "../examples/common/context_menu_style_demo.rs"]
@@ -14732,6 +14734,60 @@ fn ribbon_demo_q_exits() {
     assert!(driver.exited(), "'q' should exit the ribbon demo");
 }
 
+// ─── ContainerChromeDemo: `Container::chrome` variants (`tui_container_chrome`) ─
+
+/// Every chrome tile paints its children, the `Group` caption lands on
+/// the tile's border, `s` repaints the `Frame` tile with the selection
+/// background, and `q` exits.
+#[test]
+fn tui_container_chrome_paints_each_variant_and_toggles_selection() {
+    let mut d = TuiDriver::new(container_chrome_ex::ContainerChromeDemo::new(), 80, 12);
+    d.render();
+    for label in [
+        "None",
+        "Fill",
+        "Frame",
+        "Settings",
+        "no chrome",
+        "flat fill",
+        "bordered",
+    ] {
+        assert!(d.screen_contains(label), "{label} missing:\n{}", d.screen());
+    }
+    let (_, caption_y) = d.find("Settings").expect("group caption painted");
+    let (_, body_y) = d.find("captioned").expect("group body painted");
+    assert!(
+        caption_y < body_y,
+        "the Group caption sits on the border above its body:\n{}",
+        d.screen()
+    );
+
+    // The Frame tile's chrome — its fill and border around the
+    // children — sampled over a band around the tile's caption.
+    let (fx, fy) = d.find("Frame").expect("frame caption painted");
+    let (fx, fy) = (fx as u16, fy as u16);
+    let tile_styles = |d: &TuiDriver<container_chrome_ex::ContainerChromeDemo>| {
+        let mut styles = Vec::new();
+        for y in fy.saturating_sub(2)..=fy + 3 {
+            for x in fx.saturating_sub(2)..fx + 10 {
+                styles.push(d.style_at(x, y).map(|s| (s.fg, s.bg)));
+            }
+        }
+        styles
+    };
+    let before = tile_styles(&d);
+    d.type_char('s');
+    d.render();
+    assert_ne!(
+        before,
+        tile_styles(&d),
+        "selecting the Frame tile repaints its chrome in the selection colours"
+    );
+
+    d.type_char('q');
+    assert!(d.exited(), "'q' should exit the chrome demo");
+}
+
 // ─── Gallery: clickable app-layer containers (`tui_container_click`) ──────
 
 /// A click on a tile's caption selects the whole tile, a double click opens
@@ -16876,6 +16932,150 @@ fn editor_widget_searches_with_incremental_highlight_and_n_repeats() {
     assert_eq!(sel.head, quadraui_text::Pos::new(1, 8), "{sel:?}");
 }
 
+/// `za` on `fn main() {` folds the indented block under it with no fold
+/// defined first (the range the document detects there), hiding both
+/// body lines, and `za` again shows them.
+#[test]
+fn editor_widget_za_hides_and_shows_an_indented_block() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('z');
+    driver.type_char('a');
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+    assert!(driver.screen_contains("fn main"), "{}", driver.screen());
+
+    driver.type_char('z');
+    driver.type_char('a');
+    assert!(
+        driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+}
+
+/// `zfj` from the `let greeting` line folds it together with the
+/// `println!` line below, hiding the latter; `za` toggles that same
+/// manually defined fold open and closed again.
+#[test]
+fn editor_widget_zfj_then_za_toggles_a_manual_fold() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('j');
+    driver.type_char('z');
+    driver.type_char('f');
+    driver.type_char('j');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+    assert!(
+        driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+
+    driver.type_char('z');
+    driver.type_char('a');
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+
+    driver.type_char('z');
+    driver.type_char('a');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+}
+
+/// VS Code's `Ctrl+Shift+[` with the cursor inside `main`'s body folds
+/// that indented block with no fold defined first, and `Down` afterwards
+/// leaves it folded instead of reopening it.
+#[test]
+fn editor_widget_vscode_ctrl_shift_bracket_folds_the_block_and_down_keeps_it_folded() {
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::with_startup_keymap("vscode")),
+        60,
+        12,
+    );
+    focus_editor(&mut driver);
+    driver.press_named(NamedKey::Down);
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Char('['),
+        modifiers: Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    });
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+    assert!(driver.screen_contains("fn main"), "{}", driver.screen());
+
+    driver.press_named(NamedKey::Down);
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+}
+
+/// `zM` closes every fold on the view, even one `zo` left open; `zR`
+/// opens every one of them back up — Vim's own "close/open the lot"
+/// regardless of which `z` command defined or opened each one.
+#[test]
+fn editor_widget_zm_then_zr_closes_and_opens_every_fold() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('j');
+    driver.type_char('z');
+    driver.type_char('f');
+    driver.type_char('j');
+    driver.type_char('z');
+    driver.type_char('o');
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+
+    driver.type_char('z');
+    driver.type_char('M');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+
+    driver.type_char('z');
+    driver.type_char('R');
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+}
+
+/// A `/` search match landing on a line hidden inside a closed fold
+/// opens that fold immediately, the same way a real jump or mark would
+/// — the cursor never lands on a line the view isn't drawing.
+#[test]
+fn editor_widget_search_into_a_closed_fold_opens_it() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('j');
+    driver.type_char('z');
+    driver.type_char('f');
+    driver.type_char('j');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+
+    driver.type_char('/');
+    for c in "println".chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Enter);
+
+    assert!(
+        driver.screen_contains("println!"),
+        "a match inside a closed fold should open it: {}",
+        driver.screen()
+    );
+    let sel = *driver.app().editor.selections().expect("view").primary();
+    assert_eq!(sel.head.line, 2, "{sel:?}");
+}
+
 #[test]
 fn editor_widget_shows_the_search_prompt_while_typed_in_visual_mode() {
     let mut driver = editor_driver();
@@ -17043,6 +17243,171 @@ fn editor_syntax_stays_correct_after_typing_and_undo() {
         fn_style.fg,
         keyword_fg,
         "undo must restore the keyword highlight, not just the text:\n{}",
+        driver.screen()
+    );
+}
+
+// ─── EditorWidget::continue_pending_syntax driven from AppLogic::tick ──────
+
+/// A plain-`AppLogic` host with one `EditorWidget` and no `View`/
+/// `FrameTree` of its own — the "plain `AppLogic` app" embedding shape
+/// `docs/EDITOR_WIDGET_EMBEDDING.md` documents — whose own `tick` drives
+/// `EditorWidget::continue_pending_syntax` exactly as that doc's
+/// "Finishing a parse that ran out of budget" section describes.
+#[cfg(feature = "syntax")]
+mod syntax_tick_demo {
+    use quadraui::app::EditorWidget;
+    use quadraui::{AppLogic, Backend, DrawsPrimitives, Reaction, Rect, UiEvent};
+    use quadraui_syntax::{ParseClock, Syntax, SyntaxLanguage};
+    use std::time::Duration;
+
+    /// A [`ParseClock`] that reports elapsed time by call count rather
+    /// than wall time, so a test can force `Syntax::parse_budget` to run
+    /// out on a step count reproducible on any machine — the same
+    /// approach `quadraui-syntax/tests/incremental.rs`'s own (private)
+    /// `StepClock` uses.
+    pub struct StepClock {
+        allow: u32,
+        calls: u32,
+    }
+
+    impl StepClock {
+        pub fn new(allow: u32) -> Self {
+            Self { allow, calls: 0 }
+        }
+    }
+
+    impl ParseClock for StepClock {
+        fn start(&mut self) {
+            self.calls = 0;
+        }
+
+        fn elapsed(&mut self) -> Duration {
+            self.calls += 1;
+            if self.calls > self.allow {
+                Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            }
+        }
+    }
+
+    /// Enough statements that tree-sitter's own internal parse-action
+    /// counter — which drives the progress callback every 100 operations
+    /// — crosses a [`StepClock`]'s `allow` threshold several times over,
+    /// so draining a cancelled parse of this text takes several
+    /// `Syntax::continue_parse` calls, not just one.
+    pub fn pathological_rust(statements: usize) -> String {
+        let mut text = String::from("fn f() {\n");
+        for i in 0..statements {
+            text.push_str(&format!("    let v{i} = {i};\n"));
+        }
+        text.push_str("}\n");
+        text
+    }
+
+    pub struct SyntaxTickDemo {
+        pub editor: EditorWidget,
+    }
+
+    impl SyntaxTickDemo {
+        /// Attaches a `Syntax` rigged so its very first parse — of
+        /// [`pathological_rust`]'s own fixture — is already cancelled by
+        /// the time [`EditorWidget::with_syntax`] returns.
+        pub fn new() -> Self {
+            let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+            syntax.set_parse_budget(Some(Duration::from_millis(1)));
+            syntax.set_parse_clock(Box::new(StepClock::new(2)));
+            let editor = EditorWidget::vim("syntax-tick-editor", &pathological_rust(2000))
+                .with_syntax(syntax);
+            Self { editor }
+        }
+
+        fn editor_rect(backend: &dyn Backend) -> Rect {
+            let vp = backend.viewport();
+            Rect::new(0.0, 0.0, vp.width, vp.height)
+        }
+    }
+
+    impl AppLogic for SyntaxTickDemo {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let rect = Self::editor_rect(backend);
+            backend.draw_primitive(rect, &self.editor.descriptor(rect));
+        }
+
+        fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+            let rect = Self::editor_rect(backend);
+            self.editor.handle_ui_event(&event, rect, true);
+            Reaction::Redraw
+        }
+
+        /// Exactly the "plain `AppLogic` app" `tick` shape
+        /// `docs/EDITOR_WIDGET_EMBEDDING.md` shows: redraw once
+        /// `continue_pending_syntax` reports the parse finished, ask to be
+        /// woken again soon otherwise, and do nothing once there's
+        /// nothing pending.
+        fn tick(&mut self, _backend: &mut dyn Backend) -> Reaction {
+            if !self.editor.pending_syntax() {
+                return Reaction::Continue;
+            }
+            if self.editor.continue_pending_syntax() {
+                Reaction::Redraw
+            } else {
+                Reaction::RedrawAfter(Duration::from_millis(1))
+            }
+        }
+    }
+}
+
+/// A parse cancelled by its budget leaves the screen showing the file's
+/// text with no syntax colour yet (`Syntax::is_stale`'s own doc); calling
+/// nothing but `TuiDriver::tick` — no key, no click — must still drive it
+/// to completion and repaint the keyword colour once it does, proving
+/// `EditorWidget::continue_pending_syntax` is reachable from an
+/// `AppLogic::tick` with no further input at all.
+#[cfg(feature = "syntax")]
+#[test]
+fn editor_widget_continues_a_stale_parse_from_tick_alone() {
+    let mut driver = TuiDriver::new(syntax_tick_demo::SyntaxTickDemo::new(), 60, 10);
+    let screen = driver.screen();
+    assert!(driver.screen_contains("fn f"), "{screen}");
+    assert!(
+        driver.app().editor.pending_syntax(),
+        "the rigged budget should have cancelled the very first parse:\n{screen}"
+    );
+
+    let theme = quadraui::Theme::default();
+    let keyword_fg = quadraui::tui::ratatui_color(theme.accent_fg);
+    let fn_cell = driver.find_bounds("fn f").expect("`fn` painted");
+    let fn_style = driver
+        .style_at(fn_cell.x as u16 + 1, fn_cell.y as u16)
+        .expect("styled cell");
+    assert_ne!(
+        fn_style.fg, keyword_fg,
+        "nothing should be highlighted while the parse is still pending:\n{screen}"
+    );
+
+    for _ in 0..10_000 {
+        if !driver.app().editor.pending_syntax() {
+            break;
+        }
+        driver.tick();
+    }
+    assert!(
+        !driver.app().editor.pending_syntax(),
+        "continue_pending_syntax, driven only by tick, never finished"
+    );
+
+    let fn_style = driver
+        .style_at(fn_cell.x as u16 + 1, fn_cell.y as u16)
+        .expect("styled cell");
+    assert_eq!(
+        fn_style.fg,
+        keyword_fg,
+        "ticks alone, with no further key, should finish the parse and repaint \
+         the keyword colour:\n{}",
         driver.screen()
     );
 }

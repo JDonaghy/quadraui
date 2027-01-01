@@ -2705,7 +2705,7 @@ Alias for `_HitDetailSplitFirstPane | _HitDetailSplitSecondPane | _HitDetailSpli
 <a id="wire-icon"></a>
 #### `Icon`
 
-`Icon`'s two accepted wire shapes. `serde` tries an `#[serde(untagged)]` enum's variants in declaration order, so `Codicon` (the only shape with a `codicon` field) is listed first.
+`Icon`'s two accepted wire shapes. `serde` tries an `#[serde(untagged)]` enum's variants in declaration order, so `Codicon` (the only shape with a `codicon` field) is listed first. Both shapes accept an optional `image` key carrying `Self::image`'s wire form — see `Icon::image`'s doc for why a `None` icon still round-trips through its original two-/three-field JSON.
 
 Alias for `_Icon1 | _Icon2`.
 
@@ -6324,6 +6324,7 @@ The pointer is over the item sub-part `part` of a `crate::layout::LeafDescriptor
 | `codicon` | `string` | yes |  |
 | `color` | `Color \| null` | no |  |
 | `fallback` | `string` | yes |  |
+| `image` | `ImageSource \| null` | no |  |
 
 <a id="wire-_icon2"></a>
 #### `_Icon2`
@@ -6333,6 +6334,7 @@ The pointer is over the item sub-part `part` of a `crate::layout::LeafDescriptor
 | `color` | `Color \| null` | no |  |
 | `fallback` | `string` | yes |  |
 | `glyph` | `string` | yes |  |
+| `image` | `ImageSource \| null` | no |  |
 
 <a id="wire-_icongrideventcontextmenurequested"></a>
 #### `_IconGridEventContextMenuRequested`

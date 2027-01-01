@@ -124,6 +124,70 @@ the first place (a small command box accepting only `:w`/`:q`) shrinks the
 active set at the `quadraui_editor::ex::ExState` level; see that crate's ex
 module doc.
 
+## Finishing a parse that ran out of budget
+
+[`EditorWidget::with_language`] attaches a `quadraui_syntax::Syntax` that
+parses under a bounded time budget (`Syntax::parse_budget`): a parse that
+doesn't finish in time is cancelled rather than freezing the key that
+triggered it, leaving the text current but the highlights stale
+(`Syntax::is_stale`) until something finishes it. [`EditorWidget`] never
+finishes one on its own — there is no background thread, and every other
+method call returns to the caller whether the parse is done or not — so
+your host's own idle/tick hook has to drive it the rest of the way with
+[`EditorWidget::continue_pending_syntax`], which gives it one more bounded
+slice and reports whether that was the last one needed:
+
+```rust,ignore
+fn on_idle(&mut self) {
+    if self.editor.pending_syntax() && self.editor.continue_pending_syntax() {
+        self.request_redraw(); // the next `node()`/`descriptor()` build now carries the catch-up colours
+    }
+}
+```
+
+Call it again on the next idle/tick while [`EditorWidget::pending_syntax`]
+still reports `true` — a pathological file can need several slices, each
+one making forward progress on the same cancelled attempt
+(`Syntax::continue_parse`'s own doc has the resume contract). Where `on_idle`
+lives depends on which of this doc's embedding shapes your host uses:
+
+- **`AppLogic`** ([`AppLogic::tick`]): the plain-`AppLogic` shape above
+  already has a `tick` to put this in — return [`Reaction::Redraw`] when
+  [`EditorWidget::continue_pending_syntax`] returns `true`, and
+  [`Reaction::Redraw`] (or [`Reaction::RedrawAfter`] with a short delay,
+  avoiding a needless repaint on slices that make no visible progress)
+  otherwise, so the runner keeps calling `tick` while the parse is still
+  pending.
+- **`ShellApp`** ([`ShellApp::tick`]): the same shape, through the shell
+  runner's own periodic callback instead of `AppLogic`'s.
+- **`View`** (`EditorWidget::node`/`update`): `View` has no periodic tick
+  of its own yet, so drive this from whatever timer your app already has
+  — e.g. a [`Tasks`]-started background thread that wakes the loop
+  periodically — calling `EditorWidget::continue_pending_syntax` directly
+  from `View::update` and returning `Command::None` (every message already
+  repaints, so there is nothing further to request).
+
+A host that never calls [`EditorWidget::with_language`]/
+[`EditorWidget::with_syntax`] has no attached `Syntax` and
+[`EditorWidget::pending_syntax`] always reports `false` — nothing here
+applies.
+
+### A host with no `EditorWidget` at all
+
+A host built directly on `quadraui_editor::Document`/`Editor` — bypassing
+[`EditorWidget`] entirely — gets the same bounded-budget behaviour from
+`Document::attach_syntax` (every edit path in `quadraui-editor` already
+keeps the attached tree in sync through it) but has to finish a cancelled
+parse itself, with no `EditorWidget::continue_pending_syntax` to call:
+reach the attached `Syntax` through `Document::syntax_mut`, check
+`Syntax::is_stale`, and call `Syntax::continue_parse` from your own idle/
+tick loop exactly as above — it is the same method
+[`EditorWidget::continue_pending_syntax`] calls, just without the document
+lookup this module does for you. A host holding its own `Syntax` with no
+`Document` at all (feeding it edits directly — see `Syntax::apply_edit`)
+calls `continue_parse` on it the same way, needing no `quadraui-editor`
+import at all.
+
 ## Host-owned save
 
 `EditorWidget` never reads or writes a file: saving is always the host's
@@ -153,8 +217,17 @@ step — it is meant for "load a different file", not an edit).
 [`EditorWidget::apply_keymap_command`]: ../src/app/editor/mod.rs
 [`EditorWidget::text`]: ../src/app/editor/mod.rs
 [`EditorWidget::set_text`]: ../src/app/editor/mod.rs
+[`EditorWidget::with_language`]: ../src/app/editor/mod.rs
+[`EditorWidget::with_syntax`]: ../src/app/editor/mod.rs
+[`EditorWidget::pending_syntax`]: ../src/app/editor/mod.rs
+[`EditorWidget::continue_pending_syntax`]: ../src/app/editor/mod.rs
 [`Primitive`]: ../src/primitive.rs
 [`View`]: ../src/app/view.rs
 [`ShellApp`]: ../src/shell.rs
+[`ShellApp::tick`]: ../src/shell.rs
 [`AppLogic`]: ../src/runner.rs
+[`AppLogic::tick`]: ../src/runner.rs
+[`Reaction::Redraw`]: ../src/runner.rs
+[`Reaction::RedrawAfter`]: ../src/runner.rs
+[`Tasks`]: ../src/app/view.rs
 [`UiEvent`]: ../src/event.rs

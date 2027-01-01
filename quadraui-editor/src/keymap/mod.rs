@@ -274,6 +274,20 @@ pub trait Keymap {
         let _ = (wrap, linebreak, viewport_cols);
     }
 
+    /// Pushes the view's own fold state in before the next
+    /// [`Self::handle_key`] call: its closed and defined folds, plus the
+    /// block the document detects around the cursor (see
+    /// [`crate::view::folds::FoldSnapshot`]), read-only from here. Called by
+    /// [`crate::Editor::handle_key`] on every key, so a keymap with
+    /// fold-aware motions or fold commands of its own (vim's `j`/`k`/
+    /// `za`/`zo`/`zc`/…, VS Code's `Ctrl+Shift+[`/`]`) sees the fold
+    /// state the view is actually showing, not a stale copy from an
+    /// earlier key. The default does nothing: a keymap with no fold
+    /// grammar of its own has nothing to feed.
+    fn sync_folds(&mut self, folds: &crate::view::folds::FoldSnapshot) {
+        let _ = folds;
+    }
+
     /// This keymap's own idea of [`crate::View::scroll_top`] after the
     /// last [`Self::handle_key`]/[`Self::sync_viewport`] call, for
     /// [`crate::Editor::handle_key`] to copy back into the view — `None`
@@ -569,6 +583,10 @@ impl Keymap for VsCodeKeymap {
         self.ctx.tab_size = ctx.tabstop;
         self.ctx.insert_spaces = ctx.expandtab;
     }
+
+    fn sync_folds(&mut self, folds: &crate::view::folds::FoldSnapshot) {
+        self.ctx.fold_hooks = Some(std::rc::Rc::new(folds.clone()));
+    }
 }
 
 /// Adapts `quadraui-vim`'s [`VimEngine`] to [`Keymap`]. `VimEngine` keeps
@@ -585,6 +603,12 @@ impl Keymap for VsCodeKeymap {
 /// [`Keymap::handle_key`]'s impl below.
 pub struct VimKeymap {
     engine: VimEngine,
+    /// The host context every key is dispatched with. Once a key has
+    /// gone through [`Keymap::sync_folds`], `ctx.hooks` holds the
+    /// keymap's own fold layer wrapped around the host's hooks rather
+    /// than the host's `Rc` itself: a host that reads it back gets that
+    /// layer, which forwards every non-fold hook to the host's. Writing
+    /// a new value is picked up on the next key.
     pub ctx: VimHostContext,
     /// Set right after a bare, chord-starting `@` reaches
     /// [`Keymap::handle_key`]/[`Keymap::handle_key_stepped`] — the one
@@ -602,6 +626,11 @@ pub struct VimKeymap {
     /// The last `:` command line a host ran through
     /// [`Self::sync_last_ex_command`] — what `@:` replays.
     last_ex_command: Option<String>,
+    /// The host's own `ctx.hooks`, kept aside while
+    /// [`Keymap::sync_folds`] installs [`Self::fold_layer`] in their place.
+    host_hooks: Option<std::rc::Rc<dyn quadraui_vim::HostHooks>>,
+    /// The fold layer [`Keymap::sync_folds`] last put in `ctx.hooks`.
+    fold_layer: Option<std::rc::Rc<crate::view::folds::FoldHooksLayer>>,
 }
 
 impl VimKeymap {
@@ -611,6 +640,8 @@ impl VimKeymap {
             ctx,
             awaiting_at_colon: false,
             last_ex_command: None,
+            host_hooks: None,
+            fold_layer: None,
         }
     }
 
@@ -796,6 +827,28 @@ impl Keymap for VimKeymap {
         self.ctx.wrap = wrap;
         self.ctx.linebreak = linebreak;
         self.ctx.window_width = viewport_cols;
+    }
+
+    fn sync_folds(&mut self, folds: &crate::view::folds::FoldSnapshot) {
+        // `ctx.hooks` holds the layer installed by the previous key unless
+        // the host has since replaced it; only a replacement is the host's
+        // own hooks, which the new layer forwards every non-fold hook to.
+        let current = self.ctx.hooks.take();
+        let ours = match (&current, &self.fold_layer) {
+            (Some(cur), Some(layer)) => {
+                std::ptr::addr_eq(std::rc::Rc::as_ptr(cur), std::rc::Rc::as_ptr(layer))
+            }
+            _ => false,
+        };
+        if !ours {
+            self.host_hooks = current;
+        }
+        let layer = std::rc::Rc::new(crate::view::folds::FoldHooksLayer {
+            folds: folds.clone(),
+            host: self.host_hooks.clone(),
+        });
+        self.ctx.hooks = Some(layer.clone());
+        self.fold_layer = Some(layer);
     }
 
     fn scroll_top(&self) -> Option<usize> {

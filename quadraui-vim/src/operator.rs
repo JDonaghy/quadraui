@@ -36,7 +36,8 @@
 //! arm in those two primitives.
 
 use quadraui_text::{
-    Edit, EditError, Effect, Key, Pos, Range, RegisterStore, Selection, Selections, TextBuffer,
+    Edit, EditError, Effect, FoldAction, Key, Pos, Range, RegisterStore, Selection, Selections,
+    TextBuffer,
 };
 
 use crate::engine::{HostContext, Mode, VimEngine, VisualKind};
@@ -76,15 +77,15 @@ pub(crate) enum Op {
     Format {
         keep_cursor: bool,
     },
-    /// `zf` — a real Vim operator this crate doesn't implement.
-    /// Parses and discards a motion/text-object argument the same shape
-    /// every other operator here does, through the exact same dispatch and
-    /// range primitives, but neither edits the buffer nor touches a
-    /// register — so an unimplemented operator's full argument is consumed
-    /// cleanly (`gqap` must not leave `a`/`p` to run as unrelated fresh
-    /// commands) instead of swallowing a single key and leaving the rest
-    /// of the argument to run free.
-    Discard,
+    /// `zf{motion}`/`zf{text-object}` — Vim's fold-create operator
+    /// (`:h zf`), parsed through the exact same motion/text-object
+    /// dispatch and range primitives every other operator here uses, so
+    /// `zfap` consumes the whole `ap` text object the same way `dap`
+    /// does. Always linewise ([`Op::always_linewise`]) and emits
+    /// [`quadraui_text::Effect::Fold`] rather than editing the buffer or
+    /// touching a register (`crate::engine`'s module doc on
+    /// `Effect::Fold`).
+    Fold,
 }
 
 impl Op {
@@ -102,21 +103,21 @@ impl Op {
             Op::HostIndent => '=',
             Op::Format { keep_cursor: false } => 'q',
             Op::Format { keep_cursor: true } => 'w',
-            // Never actually typed, so `{op}{op-key}`'s doubled-form check
-            // (`c == pending.op.key()`) never fires for an operator this
-            // crate doesn't otherwise know how to double.
-            Op::Discard => '\0',
+            // `zf` never doubles (there is no `zfzf`), so `{op}{op-key}`'s
+            // doubled-form check (`c == pending.op.key()`) never fires for
+            // it either.
+            Op::Fold => '\0',
         }
     }
 
     /// Whether this operator is always linewise regardless of its motion's
-    /// own type (`:h <`, `:h gq`) — `<`/`>`/`=`/`gq`/`gw`, unlike every
-    /// other [`Op`], which
+    /// own type (`:h <`, `:h gq`, `:h zf`) — `<`/`>`/`=`/`gq`/`gw`/`zf`,
+    /// unlike every other [`Op`], which
     /// keep their motion's natural charwise/linewise shape.
     pub(crate) fn always_linewise(self) -> bool {
         matches!(
             self,
-            Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Format { .. }
+            Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Format { .. } | Op::Fold
         )
     }
 }
@@ -432,10 +433,7 @@ pub(crate) fn apply_charwise<B: TextBuffer, R: RegisterStore>(
         Op::CaseToggle | Op::CaseLower | Op::CaseUpper | Op::Rot13 => {
             crate::operator_case::apply_case_charwise(engine, buf, pending.op, range, &text)
         }
-        // Parses the same range every other operator here does, but edits
-        // nothing — see [`Op::Discard`]'s own doc.
-        Op::Discard => Vec::new(),
-        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Format { .. } => {
+        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Format { .. } | Op::Fold => {
             unreachable!("Op::always_linewise redirects to apply_linewise before this match")
         }
     }
@@ -525,8 +523,20 @@ pub(crate) fn apply_linewise<B: TextBuffer, R: RegisterStore>(
             end_line,
             keep_cursor,
         ),
-        // See the charwise match's own `Op::Discard` arm above.
-        Op::Discard => Vec::new(),
+        // `zf{motion}`/`zf{text-object}`: a 1-line span hides nothing, so
+        // Vim leaves it undefined rather than creating a fold with an
+        // empty body (`:h zf`). Lands the cursor on the new fold's header,
+        // same as every other linewise operator here landing at its
+        // range's own start.
+        Op::Fold => {
+            if end_line == start_line {
+                return Vec::new();
+            }
+            engine.set_primary_cursor(motion::first_non_blank(buf, start_line));
+            vec![Effect::Fold(FoldAction::Close {
+                range: Range::new(Pos::new(start_line, 0), Pos::new(end_line, 0)),
+            })]
+        }
     }
 }
 

@@ -15,6 +15,18 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+### Fixed
+
+- `App.showDialog`'s Enter now activates the `is_default` button whenever
+  `content` has nothing focusable — before the dialog's first paint and
+  after it — instead of being silently swallowed with `onClose` never
+  called.
+- A built-in quit key (`quitKeys`'s unclaimed `q`/Escape, or Ctrl-C) now
+  runs the same `onWindowClose` veto chain a `WindowClose` event does
+  before it actually quits, instead of bypassing it — an app confirming
+  unsaved work via `AppOptions.onWindowClose`/`App.setOnWindowClose` now
+  also covers those keys, not just the window's own close control.
+  `App.quit()` stays unconditional (#4156).
 
 ## [0.27.0] - 2026-12-31
 ### Added

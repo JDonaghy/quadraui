@@ -79,11 +79,17 @@
 //! For an icon outside the bundled codicon font's coverage, set
 //! [`ToolbarButton::Action::spec`] to a [`crate::primitives::button::ButtonSpec`]
 //! whose `icon` is [`Icon::from_image`]. GTK/macOS/Win paint it through
-//! [`crate::primitives::button::native_surface_paint::paint`] (the same
-//! painter a `spec`-backed action already uses); TUI has no inline
-//! per-glyph graphics slot in its `[ icon label (k) ]` cell run, so set
-//! `Action::icon` (the plain string field above) to the same fallback
-//! text — TUI reads that field directly and never consults `spec.icon`.
+//! [`crate::PaintSurface::surface_draw_image`], never the glyph text
+//! run: [`crate::primitives::button::native_surface_paint::paint`] for
+//! a `Normal`-size action (the same painter a `spec`-backed action
+//! already uses), or `paint_large_action`, gated on
+//! [`large_stacked_icon_image`], for a `ButtonSize::Large` one. TUI has
+//! no inline per-glyph graphics slot in its `[ icon label (k) ]` cell
+//! run, so set `Action::icon` (the plain string field above) to the
+//! same fallback text — TUI reads that field directly and never
+//! consults `spec.icon`, and on a pixel backend the decoded image still
+//! wins over that same string whenever both are set, so the TUI-only
+//! fallback never pre-empts the image it exists to degrade from.
 
 // The cell-grid half of this widget, split out of one file because the
 // terminal rasteriser is the largest single painter here: `cell_layout`
@@ -2867,6 +2873,29 @@ pub(crate) fn large_stacked_content<'a>(
     (icon, label)
 }
 
+/// The full [`crate::types::Icon`] a [`crate::primitives::button::ButtonSize::Large`]
+/// `Action`'s stacked icon row paints as a decoded image instead of
+/// [`large_stacked_content`]'s glyph text run — `Some` whenever
+/// `spec.icon` carries a decoded [`crate::types::Icon::image`], `None`
+/// for an ordinary glyph-only icon. The image wins on this function's
+/// pixel-backend callers even when the `Action`/`SplitButton` legacy
+/// `icon` string is also set: that string exists for TUI's mandatory
+/// text fallback (see this module's doc), and a pixel backend that let
+/// it pre-empt a decoded image here would defeat that fallback design
+/// by always showing text instead of the image it was meant to degrade
+/// from. `native_surface_paint::paint_large_action` is the one caller,
+/// so it shares that module's feature gate.
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+pub(crate) fn large_stacked_icon_image(
+    spec: &crate::primitives::button::ButtonSpec,
+) -> Option<&crate::types::Icon> {
+    spec.icon.as_ref().filter(|icon| icon.image.is_some())
+}
+
 /// An empty toolbar with an empty `WidgetId` — the `new(required…)`/
 /// `with_*`/`Default` trio that lets a consumer build a
 /// `Toolbar` without an exhaustive struct literal.
@@ -4066,7 +4095,7 @@ pub(crate) mod native_surface_paint {
     use crate::primitives::button;
     use crate::style::Style;
     use crate::theme::Theme;
-    use crate::types::{Color, WidgetId};
+    use crate::types::{Color, Icon, WidgetId};
 
     /// Corner radius for the hover/pressed/active highlight pill,
     /// shared by every backend (see module doc).
@@ -4248,11 +4277,13 @@ pub(crate) mod native_surface_paint {
                         let resolved_button = resolved.to_button(*id, is_focused);
                         let pill = pill_rect(bar, item, PILL_FILL_MARGIN_PX, options.valign);
                         if spec.size == button::ButtonSize::Large {
-                            let (icon, label) =
+                            let (icon_text, label) =
                                 super::large_stacked_content(label, icon.as_deref(), spec);
+                            let icon_image = super::large_stacked_icon_image(spec);
                             paint_large_action(
                                 &resolved_button,
-                                icon,
+                                icon_text,
+                                icon_image,
                                 label,
                                 pill,
                                 surface,
@@ -4578,10 +4609,17 @@ pub(crate) mod native_surface_paint {
     /// A `rect` shorter than two of the surface's text lines paints
     /// `button`'s ordinary single-row layout instead, clipped to `rect` so a slot
     /// sized for the stack never spills into its neighbour.
+    ///
+    /// `icon_image` — [`super::large_stacked_icon_image`] — paints the
+    /// icon row through [`button::native_surface_paint::paint_icon`]'s
+    /// decoded-image path instead of `icon`'s glyph text run, when set,
+    /// the stacked twin of the single-row path's own image handling a
+    /// few lines up in [`button::native_surface_paint::paint`].
     #[allow(clippy::too_many_arguments)]
     fn paint_large_action(
         button: &button::Button,
         icon: Option<&str>,
+        icon_image: Option<&Icon>,
         label: &str,
         rect: Rect,
         surface: &mut dyn PaintSurface,
@@ -4633,11 +4671,23 @@ pub(crate) mod native_surface_paint {
         let label_y = (top + ih + bar_h).min(rect.y + rect.height - lh);
         if let Some(icon) = icon {
             let icon_rect = Rect::new(rect.x + (rect.width - iw) / 2.0, top, iw, ih);
-            surface.surface_draw_text_run(
-                icon_rect,
-                icon,
-                button::native_surface_paint::icon_fg(button, theme),
-            );
+            match icon_image {
+                Some(image_icon) => {
+                    button::native_surface_paint::paint_icon(
+                        surface,
+                        icon_rect,
+                        image_icon,
+                        button::native_surface_paint::icon_fg(button, theme),
+                    );
+                }
+                None => {
+                    surface.surface_draw_text_run(
+                        icon_rect,
+                        icon,
+                        button::native_surface_paint::icon_fg(button, theme),
+                    );
+                }
+            }
             // `Button::indicator`'s bar sits in the gap just reserved
             // between the icon and the label row rather than at `rect`'s
             // own bottom edge (which the label itself occupies) — the
@@ -4897,10 +4947,13 @@ pub(crate) mod native_surface_paint {
                 resolved.disabled = resolved.disabled || !*enabled;
                 let resolved_button = resolved.to_button(*id, is_focused);
                 if spec.size == button::ButtonSize::Large && !stacked {
-                    let (icon, label) = super::large_stacked_content(label, icon.as_deref(), spec);
+                    let (icon_text, label) =
+                        super::large_stacked_content(label, icon.as_deref(), spec);
+                    let icon_image = super::large_stacked_icon_image(spec);
                     paint_large_action(
                         &resolved_button,
-                        icon,
+                        icon_text,
+                        icon_image,
                         label,
                         r,
                         surface,
@@ -5186,6 +5239,9 @@ pub(crate) mod native_surface_paint {
             fills: Vec<(Rect, Color)>,
             strokes: Vec<(Rect, Color, f32)>,
             text_runs: Vec<(Rect, String, Color)>,
+            /// Every `surface_draw_image` call, in paint order —
+            /// `(rect, source)`.
+            images: Vec<(Rect, crate::ImageSource)>,
         }
 
         impl PaintSurface for RecordingSurface {
@@ -5218,8 +5274,9 @@ pub(crate) mod native_surface_paint {
             fn surface_draw_line(&mut self, _from: Point, _to: Point, _color: Color, _sw: f32) {}
             fn surface_push_clip(&mut self, _rect: Rect) {}
             fn surface_pop_clip(&mut self) {}
-            fn surface_draw_image(&mut self, _rect: Rect, _image: &Image) -> ImagePaintResult {
-                ImagePaintResult::Unsupported
+            fn surface_draw_image(&mut self, rect: Rect, image: &Image) -> ImagePaintResult {
+                self.images.push((rect, image.source.clone()));
+                ImagePaintResult::Painted
             }
         }
 
@@ -5288,6 +5345,172 @@ pub(crate) mod native_surface_paint {
                 surface.text_runs.iter().any(|(_, t, _)| t == "Delete"),
                 "the button label must still be painted through the shared \
                  Button path; text runs were {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// A `Normal`-size toolbar `Action` whose `spec.icon` is
+        /// [`crate::types::Icon::from_image`] paints the icon through
+        /// `surface_draw_image` (the shared `Button` path
+        /// `button::native_surface_paint::paint` already takes for it),
+        /// never as a text run of the glyph/fallback string.
+        #[test]
+        fn normal_spec_action_with_image_icon_paints_through_surface_draw_image() {
+            let source = crate::ImageSource::Bytes(vec![1, 2, 3]);
+            let mut spec = crate::primitives::button::ButtonSpec::new("View");
+            spec.variant = crate::primitives::button::ButtonVariant::Ghost;
+            spec.icon = Some(crate::types::Icon::from_image(source.clone(), "V"));
+            let bar = Toolbar {
+                id: WidgetId::new("tb"),
+                buttons: vec![mk_spec_action("tb:view", "", spec)],
+                bg: None,
+                focused_index: None,
+                ..Default::default()
+            };
+            let layout = bar.layout(0.0, 0.0, 80.0, 24.0, |btn| {
+                ToolbarItemMeasure::new(match btn {
+                    ToolbarButton::Action { .. } => 40.0,
+                    _ => 0.0,
+                })
+            });
+            let mut surface = RecordingSurface::default();
+
+            paint(
+                &bar,
+                &layout,
+                &mut surface,
+                &Theme::default(),
+                &Style::default(),
+                None,
+                None,
+                ToolbarPaintOptions::default(),
+            );
+
+            assert!(
+                surface.images.iter().any(|(_, s)| *s == source),
+                "an image-backed spec icon must paint through surface_draw_image; \
+                 images were {:?}",
+                surface.images,
+            );
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t == "V"),
+                "an image-backed icon must not also paint its glyph/fallback \
+                 as a text run; text runs were {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// The `ButtonSize::Large` stacked-content twin of the test
+        /// above: `paint_large_action`'s own icon row honours
+        /// `spec.icon.image` through [`super::super::large_stacked_icon_image`]
+        /// instead of always drawing the glyph/fallback string as a text
+        /// run.
+        #[test]
+        fn large_spec_action_with_image_icon_paints_through_surface_draw_image() {
+            let source = crate::ImageSource::Bytes(vec![4, 5, 6]);
+            let mut spec = crate::primitives::button::ButtonSpec::new("View");
+            spec.size = button::ButtonSize::Large;
+            spec.icon = Some(crate::types::Icon::from_image(source.clone(), "V"));
+            let bar = Toolbar::new(WidgetId::new("tb"))
+                .with_buttons(vec![mk_spec_action("tb:view", "", spec)]);
+            let (_, surface) = paint_measured(&bar, None);
+
+            assert!(
+                surface.images.iter().any(|(_, s)| *s == source),
+                "a Large spec action's image-backed icon must paint through \
+                 surface_draw_image; images were {:?}",
+                surface.images,
+            );
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t == "V"),
+                "an image-backed icon must not also paint its glyph/fallback \
+                 as a text run; text runs were {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// The module doc's recommended setup for a pixel-backend
+        /// image with a TUI text fallback: a `Large` `Action` carrying
+        /// both the legacy `icon` string (for TUI, which never reads
+        /// `spec`) and a `spec.icon` with a decoded image. On a pixel
+        /// backend the image must win — painting the legacy string
+        /// here too would mean a caller who follows the module doc
+        /// never sees the image on GTK/macOS/Win.
+        #[test]
+        fn large_action_image_wins_over_legacy_icon_string() {
+            let source = crate::ImageSource::Bytes(vec![7, 8, 9]);
+            let mut spec = crate::primitives::button::ButtonSpec::new("View");
+            spec.size = button::ButtonSize::Large;
+            spec.icon = Some(crate::types::Icon::from_image(source.clone(), "V"));
+            let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![ToolbarButton::Action {
+                spec: Some(spec),
+                id: WidgetId::new("tb:view"),
+                label: String::new(),
+                icon: Some("\u{eb17}".to_string()),
+                key_hint: None,
+                enabled: true,
+                is_active: false,
+                tooltip: String::new(),
+            }]);
+            let (_, surface) = paint_measured(&bar, None);
+
+            assert!(
+                surface.images.iter().any(|(_, s)| *s == source),
+                "a Large action's image-backed spec.icon must paint through \
+                 surface_draw_image even when the legacy icon string is also \
+                 set; images were {:?}",
+                surface.images,
+            );
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t == "\u{eb17}"),
+                "the legacy icon string must not also paint as a text run \
+                 once the image wins; text runs were {:?}",
+                surface.text_runs,
+            );
+        }
+
+        /// The wire-path twin of the tests above: a `ToolbarButton`
+        /// decoded from the exact JSON shape a Python/JS caller sends
+        /// (`"size": "Normal"`, `spec.icon` carrying `glyph`/`fallback`/
+        /// `image` keys) paints its icon through `surface_draw_image`
+        /// rather than dropping `image` during decode — see
+        /// [`crate::types::Icon`]'s wire-shape doc.
+        #[test]
+        fn normal_spec_action_decoded_from_wire_json_with_image_paints_through_surface_draw_image()
+        {
+            let json = r#"{
+                "Action": {
+                    "id": "tb:view",
+                    "label": "View",
+                    "icon": "\ueb17",
+                    "spec": {
+                        "label": "View",
+                        "size": "Normal",
+                        "icon": {
+                            "glyph": "\ueb17",
+                            "fallback": "V",
+                            "image": {"Bytes": [1, 2, 3]}
+                        }
+                    }
+                }
+            }"#;
+            let button: ToolbarButton = serde_json::from_str(json).unwrap();
+            let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![button]);
+            let (_, surface) = paint_measured(&bar, None);
+
+            assert!(
+                surface
+                    .images
+                    .iter()
+                    .any(|(_, s)| *s == crate::ImageSource::Bytes(vec![1, 2, 3])),
+                "a Normal action decoded from wire JSON with an image-backed \
+                 spec icon must paint through surface_draw_image; images were {:?}",
+                surface.images,
+            );
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t == "V"),
+                "an image-backed icon decoded from wire JSON must not also paint \
+                 its glyph/fallback as a text run; text runs were {:?}",
                 surface.text_runs,
             );
         }
@@ -6367,6 +6590,7 @@ pub(crate) mod native_surface_paint {
             paint_large_action(
                 &button,
                 Some("P"),
+                None,
                 "Paste",
                 rect,
                 &mut surface,
@@ -6409,6 +6633,7 @@ pub(crate) mod native_surface_paint {
             paint_large_action(
                 &button,
                 Some("P"),
+                None,
                 "Paste",
                 rect,
                 &mut surface,

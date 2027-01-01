@@ -7,8 +7,8 @@
 //! placement of its own.
 
 use quadraui::{
-    AppLogic, Backend, Child, Container, DrawsPrimitives, Flow, Reaction, Rect, TextDisplay,
-    TextDisplayLine, UiEvent, WidgetId,
+    AppLogic, Backend, Child, Chrome, Container, DrawsPrimitives, Flow, Reaction, Rect,
+    TextDisplay, TextDisplayLine, UiEvent, WidgetId,
 };
 
 fn leaf(id: &str, text: &str) -> TextDisplay {
@@ -86,6 +86,34 @@ mod tui {
             driver.screen()
         );
     }
+
+    /// `Chrome::Group`'s caption lands in the top border and the child
+    /// still paints inside the content rect the border/padding carve
+    /// out of it — the acceptance bar's "chrome paints before children
+    /// and children clip to the content rect", exercised end to end
+    /// through the real `TuiBackend` rather than a synthetic surface.
+    #[test]
+    fn tui_group_chrome_captions_the_border_and_insets_its_child() {
+        let root = Container::new(WidgetId::new("group"), Flow::Row)
+            .with_chrome(Chrome::Group {
+                caption: "Box".into(),
+            })
+            .with_children([Child::new(leaf("child", "HELLO"))]);
+        let driver = TuiDriver::new(ContainerApp { root, rect: RECT }, 20, 4);
+        assert!(
+            driver.screen_contains("Box"),
+            "caption must paint into the top border:\n{}",
+            driver.screen()
+        );
+        let hello = driver
+            .find("HELLO")
+            .unwrap_or_else(|| panic!("HELLO painted:\n{}", driver.screen()));
+        assert!(
+            hello.1 >= 1.0 && hello.0 >= 1.0,
+            "the child must paint inside the border, not on top of it: {}",
+            driver.screen()
+        );
+    }
 }
 
 #[cfg(feature = "gtk")]
@@ -124,6 +152,47 @@ mod gtk {
             top.0 < right.0 && bottom.0 < right.0,
             "the column must paint left of RIGHT: {:?}",
             driver.painted_texts()
+        );
+    }
+
+    /// Acceptance scenario: a selected [`Chrome::Frame`] tile reads by its
+    /// rounded highlight — sampled as a real pixel on the pixel test
+    /// backend's Cairo surface, not a recorded paint call, so a backend
+    /// regression in the rounded-rect path would fail this the same way
+    /// a visual bug would.
+    #[test]
+    fn gtk_selected_frame_chrome_fills_with_the_selection_colour() {
+        let root = Container::new(WidgetId::new("tile"), Flow::Row)
+            .with_chrome(Chrome::Frame)
+            .with_selected(true);
+        let mut driver = GtkDriver::new(ContainerApp { root, rect: RECT }, 320, 140);
+        let theme = quadraui::Theme::default();
+        let expect = theme.selected_bg;
+        // Well inside the border/corner-radius band, far from both.
+        let (r, g, b) = driver.pixel(150, 60);
+        let close = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 6;
+        assert!(
+            close(r, expect.r) && close(g, expect.g) && close(b, expect.b),
+            "selected Frame chrome must fill with theme.selected_bg {:?}, sampled rgb({r}, {g}, {b})",
+            expect
+        );
+    }
+
+    /// `Chrome::Fill` paints the full box, not only the glyph cells a
+    /// child happens to paint over — sampled at a point no child's text
+    /// reaches.
+    #[test]
+    fn gtk_fill_chrome_covers_the_whole_box() {
+        let root = Container::new(WidgetId::new("fill"), Flow::Row).with_chrome(Chrome::Fill);
+        let mut driver = GtkDriver::new(ContainerApp { root, rect: RECT }, 320, 140);
+        let theme = quadraui::Theme::default();
+        let expect = theme.surface_bg;
+        let (r, g, b) = driver.pixel(10, 10);
+        let close = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 6;
+        assert!(
+            close(r, expect.r) && close(g, expect.g) && close(b, expect.b),
+            "Chrome::Fill must cover the box's own corner, got rgb({r}, {g}, {b}) want {:?}",
+            expect
         );
     }
 }

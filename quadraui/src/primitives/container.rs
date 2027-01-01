@@ -18,22 +18,30 @@
 //! [`crate::DynWidget::children`] on a child that is itself a `Container`
 //! to walk an arbitrarily deep tree, with no second layout pass.
 //!
-//! Not yet wired up: a `Container` has no chrome, no `adapt`, and no
-//! event routing of its own — [`crate::interactive::Interactive`] is
-//! implemented via [`crate::non_interactive!`]. A later slice of the
-//! container epic adds those.
+//! [`Container::chrome`] paints the container's own background/border
+//! before any child, through the same [`Primitive::paint`]/
+//! [`Primitive::paint_cells`] this type already implements — see
+//! [`Chrome`]'s own doc for each variant's look and TUI degrade.
+//!
+//! Not yet wired up: a `Container` has no `adapt` and no event routing of
+//! its own — [`crate::interactive::Interactive`] is implemented via
+//! [`crate::non_interactive!`]. A later slice of the container epic adds
+//! those.
 
 use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive, A11yRole};
 use crate::event::Rect;
 use crate::interactive::Never;
 use crate::layout::stack::{
-    quantise_spacing_horizontal, quantise_spacing_vertical, stack_rects, Spacing, StackChild,
-    StackStyle,
+    quantise_margin_horizontal, quantise_margin_vertical, quantise_spacing_horizontal,
+    quantise_spacing_vertical, stack_rects, Spacing, StackChild, StackStyle,
 };
 use crate::layout::{resolve_grid_tracks, GridTrack, NaturalSize};
 use crate::paint_surface::PaintSurface;
-use crate::primitive::{DynWidget, LayoutCtx, PaintEnv, PaintTarget, PlacedChild, Primitive, Size};
-use crate::types::WidgetId;
+use crate::primitive::{
+    DynWidget, LayoutCtx, PaintEnv, PaintTarget, PlacedChild, Primitive, Size, Units,
+};
+use crate::style::Style;
+use crate::types::{Color, WidgetId};
 #[cfg(feature = "tui")]
 use crate::CellSurface;
 
@@ -59,6 +67,74 @@ pub enum Flow {
     Grid {
         columns: Vec<GridTrack>,
         rows: Vec<GridTrack>,
+    },
+}
+
+/// How a [`Container`] paints its own background and border, independent
+/// of [`Flow`] (which only arranges children). Painted before any child,
+/// inset from [`Container::spacing`]'s own margin, through the same
+/// [`Primitive::paint`]/[`Primitive::paint_cells`] this type already
+/// implements — no new `Backend` method, no per-backend widget file.
+///
+/// `Frame`'s and `Group`'s border sits between [`Spacing::margin`] and
+/// [`Spacing::padding`] (CSS's own box-model order): children are placed
+/// inside the border, inset by [`Container::spacing`]'s padding, and
+/// never paint outside it.
+///
+/// Colour comes from [`crate::Theme::surface_bg`]/[`crate::Theme::border_fg`]
+/// (hover tints and any [`crate::StyleOverride`] in scope resolve onto
+/// them the same way every other chrome-painting primitive's colours
+/// do), or [`crate::Theme::selected_bg`]/[`crate::Theme::accent_fg`] when
+/// [`Container::selected`] is set — a selected tile reads the same way a
+/// selected [`crate::BoardModel`] card already does.
+///
+/// # TUI story
+///
+/// `Fill` fills every cell inside the container's own box; `Frame`/
+/// `Group` additionally stroke a one-cell
+/// [`crate::BorderSet::Square`] border around it —
+/// [`crate::Style::corner_radius`] is read on a pixel surface only, since
+/// a terminal cell grid has no rounded corner to approximate; the border
+/// is always square regardless of that token. `Group`'s `caption`
+/// overwrites the top border's own cells (`┌─ caption ─┐`, one space of
+/// padding each side, clipped to the border's width) rather than
+/// reserving a caption row of its own — the border and the content inset
+/// stay exactly the size `Frame`'s do.
+///
+/// # Pixel story
+///
+/// On a pixel surface, `Group`'s caption needs its own reserved row —
+/// unlike TUI's border cells, a pixel border's single stroke has nowhere
+/// to fit a whole text patch without it colliding with either the box
+/// above it or the first child below. So the box (`border_rect`, and
+/// everything inside it) is pushed down off [`Container::spacing`]'s
+/// margin by the caption's own measured height, and the caption paints
+/// into that reserved band, directly above the border — never straddling
+/// the stroke, never overlapping a child, never painted above the
+/// container's own rect.
+///
+/// `#[non_exhaustive]`: a later slice (the launcher glyph `Group` is
+/// meant to grow towards) is additive.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Chrome {
+    /// No background, no border — today's `Container`, unchanged.
+    #[default]
+    None,
+    /// Fills the container's own box with its resolved background,
+    /// square corners, no border.
+    Fill,
+    /// [`Self::Fill`], rounded to [`crate::Style::corner_radius`] on a
+    /// pixel surface, plus a stroked border inset from the fill.
+    Frame,
+    /// [`Self::Frame`] with `caption` painted at the top of the box — the
+    /// ribbon group-box look. See [`Chrome`]'s own TUI/pixel story for
+    /// exactly where: into the border row on TUI, into a reserved band
+    /// directly above the border on a pixel surface.
+    Group {
+        /// Painted at the top of the box; a container with an empty
+        /// caption paints a plain [`Self::Frame`] border.
+        caption: String,
     },
 }
 
@@ -178,10 +254,22 @@ pub struct Container {
     pub children: Vec<Child>,
     pub style: StackStyle,
     pub spacing: Spacing,
+    /// This container's own background/border — see [`Chrome`]'s own
+    /// doc. Defaults to [`Chrome::None`], so an existing `Container`
+    /// built before this field paints exactly as it always has.
+    pub chrome: Chrome,
+    /// Host-owned visible state: paints [`Self::chrome`] with
+    /// [`crate::Theme::selected_bg`]/[`crate::Theme::accent_fg`] instead
+    /// of its resting colours — the same "the app sets it, the widget
+    /// only reads it" shape every other selection flag in this crate
+    /// follows (e.g. [`crate::BoardModel::selected_card_id`]). No effect
+    /// on [`Chrome::None`].
+    pub selected: bool,
 }
 
 impl Container {
-    /// An empty container over `flow`, default style and no spacing.
+    /// An empty container over `flow`, default style, no spacing and no
+    /// chrome.
     pub fn new(id: WidgetId, flow: Flow) -> Self {
         Self {
             id,
@@ -189,6 +277,8 @@ impl Container {
             children: Vec::new(),
             style: StackStyle::default(),
             spacing: Spacing::default(),
+            chrome: Chrome::default(),
+            selected: false,
         }
     }
 
@@ -210,17 +300,280 @@ impl Container {
         self
     }
 
+    /// This container with [`Self::chrome`] replaced.
+    pub fn with_chrome(mut self, chrome: Chrome) -> Self {
+        self.chrome = chrome;
+        self
+    }
+
+    /// This container with [`Self::selected`] replaced.
+    pub fn with_selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
     /// Whether [`Self::flow`] stacks left-to-right — `false` for
     /// [`Flow::Column`] and meaningless (never read) for [`Flow::Grid`].
     fn horizontal(&self) -> bool {
         matches!(self.flow, Flow::Row)
     }
 
+    /// [`Self::chrome`]'s border stroke width, in `char_width`/
+    /// `line_height`'s own units: always exactly one cell on a cell
+    /// grid (there is no fractional cell border to approximate), else
+    /// [`crate::Style::border_width`] resolved through `style_override`
+    /// — `0.0` for [`Chrome::None`]/[`Chrome::Fill`], which paint no
+    /// border at all.
+    fn border_width(&self, style: &Style, units: Units) -> f32 {
+        match self.chrome {
+            Chrome::Frame | Chrome::Group { .. } => match units {
+                Units::Cells => 1.0,
+                Units::Pixels => style.border_width,
+            },
+            Chrome::None | Chrome::Fill => 0.0,
+        }
+    }
+
+    /// Resolves [`crate::Style::border_width`]/[`crate::Style::corner_radius`]
+    /// through `style_override`'s metric tokens — the shared "did a
+    /// style override narrow this token" step every other
+    /// [`crate::Style`] reader in this crate chains before using the
+    /// value.
+    fn resolved_style(
+        style: &Style,
+        style_override: Option<&crate::style_override::StyleOverride>,
+    ) -> Style {
+        match style_override {
+            Some(over) => over.apply_style(*style),
+            None => *style,
+        }
+    }
+
+    /// [`Self::chrome`]'s geometry over `rect`: the box [`Chrome::Fill`]/
+    /// [`Chrome::Frame`]/[`Chrome::Group`] paint (inset from `rect` by
+    /// [`Self::spacing`]'s own margin, then by `caption_band` on its top
+    /// edge only), that box's own border width, and the content rect
+    /// children are placed in and clipped to — the border inset further
+    /// by [`Self::spacing`]'s padding.
+    ///
+    /// `caption_band` is the height [`Chrome::Group`]'s caption needs
+    /// reserved above the box on a pixel surface, `0.0` for every other
+    /// [`Chrome`] variant and for a cell grid (TUI's caption paints into
+    /// the border row itself — see [`Chrome`]'s own TUI doc — so it never
+    /// reserves one). Reserving it here, on the box's *margin* side
+    /// rather than inside [`Self::spacing`]'s padding, keeps the caption
+    /// entirely above `border_rect` — never straddling the stroke, never
+    /// overlapping [`Self::children`]'s own content rect, and never
+    /// painted above `rect` itself, whatever [`Self::spacing`]'s margin/
+    /// padding are. [`Self::caption_band`]/[`Self::paint_chrome`]'s own
+    /// doc covers who computes the value passed in here.
+    ///
+    /// Shared by [`Self::child_rects`]/[`Primitive::measure`] (against a
+    /// real [`LayoutCtx`]) and [`Primitive::paint`]/
+    /// [`Primitive::paint_cells`] (against the painting backend's own
+    /// native units — paint re-derives this rather than reading it off
+    /// [`ContainerLayout`], which does not carry it: adding a field there
+    /// would be a breaking change on an already-published,
+    /// non-`#[non_exhaustive]` layout type).
+    fn chrome_geometry(
+        &self,
+        rect: Rect,
+        char_width: f32,
+        line_height: f32,
+        border: f32,
+        caption_band: f32,
+    ) -> ChromeGeometry {
+        let margin_h = quantise_margin_horizontal(self.spacing.margin, char_width);
+        let margin_v = quantise_margin_vertical(self.spacing.margin, line_height);
+        let after_margin = inset_rect(rect, margin_h, margin_v);
+        let band = caption_band.max(0.0).min(after_margin.height);
+        let border_rect = Rect::new(
+            after_margin.x,
+            after_margin.y + band,
+            after_margin.width,
+            after_margin.height - band,
+        );
+        let after_border = inset_rect(border_rect, border, border);
+        let content_rect = self
+            .spacing
+            .padding
+            .inset(after_border, char_width, line_height);
+        ChromeGeometry {
+            border_rect,
+            border_width: border,
+            content_rect,
+        }
+    }
+
+    /// The height [`Chrome::Group`]'s caption reserves above `border_rect`
+    /// at layout/measure time, approximated from the chrome font's own
+    /// `line_height` (there is no [`crate::paint_surface::PaintSurface`]
+    /// to measure the caption's real text height against here, unlike
+    /// [`Self::paint_chrome`], which knows it exactly and passes that
+    /// instead — see [`Self::chrome_geometry`]'s own doc for why the two
+    /// call sites can read slightly differently and still never collide).
+    /// `0.0` for every [`Chrome`] variant but [`Chrome::Group`] with a
+    /// non-empty caption, and `0.0` on a cell grid (`line_height <= 1.0`),
+    /// which never reserves a band at all.
+    fn caption_band(&self, line_height: f32) -> f32 {
+        match &self.chrome {
+            Chrome::Group { caption } if !caption.is_empty() && line_height > 1.0 => line_height,
+            _ => 0.0,
+        }
+    }
+
+    /// [`Self::chrome`]'s resting `(fill, border)` colours: `selected_bg`/
+    /// `accent_fg` when [`Self::selected`], else `surface_bg`/`border_fg` —
+    /// see [`Chrome`]'s own doc for why those two theme tokens. A
+    /// hovered container (`env.is_hovered(&self.id)`) then folds its
+    /// `style_override`'s hover branch over that base the same way every
+    /// other chrome-painting primitive in this crate resolves a hover
+    /// tint, falling back to [`crate::Theme::hover_bg`] when no override
+    /// is in scope at all.
+    ///
+    /// Precedence when both apply: a `style_override` in scope wins over
+    /// [`Self::selected`] at rest — [`crate::style_override::StyleOverride`]
+    /// has no selected branch of its own today, so its resting
+    /// `surface_bg`/`border` (when it sets either) replaces the selected
+    /// colours rather than layering under them. A selected container
+    /// under such an override stops reading as selected; narrowing this
+    /// is a later slice's job, once `StyleOverride` grows a selected
+    /// branch to fold onto the base instead of past it.
+    fn resolved_colors(&self, env: &PaintEnv) -> (Color, Color) {
+        let theme = env.theme();
+        let (mut bg, mut border) = if self.selected {
+            (theme.selected_bg, theme.accent_fg)
+        } else {
+            (theme.surface_bg, theme.border_fg)
+        };
+        let hovered = env.is_hovered(&self.id);
+        match env.style_override {
+            Some(over) => {
+                let resolved = over.resolve(hovered, false, false);
+                bg = resolved.surface_bg.unwrap_or(bg);
+                border = resolved.border.unwrap_or(border);
+            }
+            None if hovered => bg = theme.hover_bg,
+            None => {}
+        }
+        (bg, border)
+    }
+
+    /// Paints [`Self::chrome`] on a pixel surface, before any child —
+    /// [`Chrome::Fill`] a plain fill, [`Chrome::Frame`]/[`Chrome::Group`]
+    /// additionally rounded (to `style_override`'s own
+    /// [`crate::Style::corner_radius`]) and bordered, with
+    /// [`Chrome::Group`]'s caption painted into the band
+    /// [`Self::chrome_geometry`] reserves directly above `border_rect` —
+    /// entirely inside `rect`, never straddling the stroke and never
+    /// overlapping [`Self::children`]'s own content rect, regardless of
+    /// [`Self::spacing`]'s margin/padding. No-op for [`Chrome::None`].
+    ///
+    /// Geometry is rederived through [`Self::chrome_geometry`] rather than
+    /// `layout`'s own: [`PaintEnv`] carries no `char_width`/`line_height`
+    /// the way [`LayoutCtx`] does, but any value greater than `1.0`
+    /// quantises [`Self::spacing`]'s margin/padding identically (see
+    /// [`PIXEL_NATIVE_METRIC`]'s own doc), so the placeholder below
+    /// reproduces exactly the inset `layout` already resolved for
+    /// [`Self::children`]. The caption band is the one exception: unlike
+    /// [`Self::caption_band`]'s own layout-time approximation, this reads
+    /// the caption's *real* measured height off `surface`, since paint
+    /// (unlike measure/layout) always has one to ask.
+    fn paint_chrome(&self, rect: Rect, surface: &mut dyn PaintSurface, env: &PaintEnv) -> Rect {
+        if matches!(self.chrome, Chrome::None) {
+            return rect;
+        }
+        let style = Self::resolved_style(env.style(), env.style_override);
+        let border = self.border_width(&style, Units::Pixels);
+        let caption = match &self.chrome {
+            Chrome::Group { caption } if !caption.is_empty() => Some(caption.as_str()),
+            _ => None,
+        };
+        let caption_metrics = caption.map(|c| surface.surface_measure_text(c));
+        let band = caption_metrics.map_or(0.0, |(_, h)| h);
+        let geometry =
+            self.chrome_geometry(rect, PIXEL_NATIVE_METRIC, PIXEL_NATIVE_METRIC, border, band);
+        let (bg, border_color) = self.resolved_colors(env);
+        match &self.chrome {
+            Chrome::Fill => surface.surface_fill_rect(geometry.border_rect, bg),
+            Chrome::Frame | Chrome::Group { .. } => {
+                surface.surface_fill_rounded_rect(geometry.border_rect, style.corner_radius, bg);
+                surface.surface_stroke_rounded_rect(
+                    geometry.border_rect,
+                    style.corner_radius,
+                    border_color,
+                    geometry.border_width.max(1.0),
+                );
+                if let (Some(caption), Some((text_w, text_h))) = (caption, caption_metrics) {
+                    let pad = style.padding.min(geometry.border_rect.width / 4.0).max(2.0);
+                    let patch = Rect::new(
+                        geometry.border_rect.x + pad * 2.0,
+                        geometry.border_rect.y - text_h,
+                        text_w + pad * 2.0,
+                        text_h,
+                    );
+                    surface.surface_fill_rect(patch, bg);
+                    surface.surface_draw_text_run(
+                        Rect::new(patch.x + pad, patch.y, text_w, text_h),
+                        caption,
+                        border_color,
+                    );
+                }
+            }
+            Chrome::None => unreachable!("returned above"),
+        }
+        geometry.content_rect
+    }
+
+    /// [`Self::paint_chrome`]'s cell-grid counterpart: [`Chrome::Fill`]
+    /// fills every cell in the box, [`Chrome::Frame`]/[`Chrome::Group`]
+    /// additionally stroke a square [`crate::BorderSet::Square`] border
+    /// (radius has no cell-grid equivalent — see [`Chrome`]'s own TUI
+    /// doc), with [`Chrome::Group`]'s caption overwriting the border's
+    /// own top-row cells. No-op for [`Chrome::None`].
+    #[cfg(feature = "tui")]
+    fn paint_chrome_cells(&self, rect: Rect, cells: &mut dyn CellSurface, env: &PaintEnv) -> Rect {
+        if matches!(self.chrome, Chrome::None) {
+            return rect;
+        }
+        let style = Self::resolved_style(env.style(), env.style_override);
+        let geometry =
+            self.chrome_geometry(rect, 1.0, 1.0, self.border_width(&style, Units::Cells), 0.0);
+        let (bg, border_color) = self.resolved_colors(env);
+        let r = crate::primitive::cell_grid_rect(geometry.border_rect);
+        cells.fill(
+            r,
+            crate::cell_surface::solid_style(env.theme().foreground, bg),
+        );
+        if let Chrome::Frame | Chrome::Group { .. } = &self.chrome {
+            let border_style = crate::cell_surface::solid_style(border_color, bg);
+            cells.draw_border(r, crate::BorderSet::Square, border_style);
+            if let Chrome::Group { caption } = &self.chrome {
+                if !caption.is_empty() {
+                    let x0 = r.x.round() as u16;
+                    let y0 = r.y.round() as u16;
+                    let w = r.width.round() as u16;
+                    if w > 4 {
+                        let label = format!(" {caption} ");
+                        let max_w = w.saturating_sub(4);
+                        cells.put_str_clipped(x0 + 2, y0, &label, max_w, border_style);
+                    }
+                }
+            }
+        }
+        geometry.content_rect
+    }
+
     /// Each child's rect inside `rect`, in declaration order — the
     /// shared geometry [`Primitive::layout`]/[`Primitive::measure`]
     /// build on.
     fn child_rects(&self, ctx: &LayoutCtx, rect: Rect) -> Vec<Rect> {
-        let area = self.spacing.inset(rect, ctx.char_width, ctx.line_height);
+        let style = Self::resolved_style(ctx.style(), ctx.style_override());
+        let border = self.border_width(&style, ctx.units());
+        let band = self.caption_band(ctx.line_height);
+        let area = self
+            .chrome_geometry(rect, ctx.char_width, ctx.line_height, border, band)
+            .content_rect;
         match &self.flow {
             Flow::Row | Flow::Column => {
                 let horizontal = self.horizontal();
@@ -291,6 +644,48 @@ fn grid_span_rect(grid: &[Vec<Rect>], r0: usize, c0: usize, r1: usize, c1: usize
     }
 }
 
+/// A placeholder `char_width`/`line_height` [`Container::paint_chrome`]
+/// hands [`Container::chrome_geometry`] on a pixel surface, which has no
+/// real one to hand (unlike [`LayoutCtx`]). Any value greater than `1.0`
+/// reproduces the same inset: [`quantise_margin_horizontal`]/
+/// [`quantise_margin_vertical`]/[`crate::layout::stack::EdgeInsets::inset`]
+/// treat a metric above `1.0` as "already native pixels, just round" —
+/// see [`Spacing`]'s own module doc — so the exact value here never
+/// changes the result, only whether the branch that divides by a nominal
+/// cell size is reached at all.
+const PIXEL_NATIVE_METRIC: f32 = 100.0;
+
+/// `rect` inset by `dx` on the left/right and `dy` on the top/bottom,
+/// floored at zero size — the uniform-inset shape
+/// [`Container::chrome_geometry`] applies for a margin (`dx`/`dy` may
+/// differ) and a border (`dx == dy`, the stroke width).
+fn inset_rect(rect: Rect, dx: f32, dy: f32) -> Rect {
+    Rect::new(
+        rect.x + dx,
+        rect.y + dy,
+        (rect.width - dx * 2.0).max(0.0),
+        (rect.height - dy * 2.0).max(0.0),
+    )
+}
+
+/// [`Container::chrome_geometry`]'s result: where [`Chrome::Fill`]/
+/// [`Chrome::Frame`]/[`Chrome::Group`] paint their own box, that box's
+/// resolved border width, and the content rect children are placed in
+/// and clipped to.
+struct ChromeGeometry {
+    /// [`Chrome::Fill`]'s fill rect, and [`Chrome::Frame`]/
+    /// [`Chrome::Group`]'s border stroke rect — already pushed down off
+    /// the margin-inset rect by [`Chrome::Group`]'s own reserved caption
+    /// band, when it has one.
+    border_rect: Rect,
+    /// `0.0` for [`Chrome::None`]/[`Chrome::Fill`] — see
+    /// [`Container::border_width`].
+    border_width: f32,
+    /// [`Self::border_rect`] inset by [`Self::border_width`] and then
+    /// [`Container::spacing`]'s own padding.
+    content_rect: Rect,
+}
+
 /// [`Primitive::Layout`] for [`Container`]: the area it was laid out
 /// into, plus each child's own rect and resolved layout, index-aligned
 /// with [`Container::children`].
@@ -315,11 +710,15 @@ impl Primitive for Container {
 
     /// For [`Flow::Row`]/[`Flow::Column`]: every child's own natural
     /// size end to end along the main axis (plus the gaps between them)
-    /// and the largest across it, outset by [`Self::spacing`] — the same
+    /// and the largest across it, outset by [`Self::spacing`], then
+    /// [`Self::chrome`]'s own border (on each side) and — for
+    /// [`Chrome::Group`] with a non-empty caption, on a pixel surface —
+    /// [`Self::caption_band`]'s reserved height on top, the same
     /// computation [`crate::app::node`]'s view-tree `Node::natural` runs
-    /// for its own `column`/`row` containers. [`Flow::Grid`] has no
-    /// single end-to-end axis to measure this way, so it reports
-    /// [`NaturalSize::NONE`] until a later slice gives it one.
+    /// for its own `column`/`row` containers, plus the chrome this type
+    /// adds on top. [`Flow::Grid`] has no single end-to-end axis to
+    /// measure this way, so it reports [`NaturalSize::NONE`] until a
+    /// later slice gives it one.
     fn measure(&self, ctx: &LayoutCtx, avail: Size) -> NaturalSize {
         match &self.flow {
             Flow::Row | Flow::Column => {
@@ -334,8 +733,16 @@ impl Primitive for Container {
                     horizontal,
                     gap,
                 );
-                self.spacing
-                    .outset(content, ctx.char_width, ctx.line_height)
+                let padded = self
+                    .spacing
+                    .outset(content, ctx.char_width, ctx.line_height);
+                let style = Self::resolved_style(ctx.style(), ctx.style_override());
+                let border = self.border_width(&style, ctx.units()) * 2.0;
+                let band = self.caption_band(ctx.line_height);
+                NaturalSize::new(
+                    padded.width.map(|w| w + border),
+                    padded.height.map(|h| h + border + band),
+                )
             }
             Flow::Grid { .. } => NaturalSize::NONE,
         }
@@ -363,15 +770,21 @@ impl Primitive for Container {
         }
     }
 
-    /// Each child through its own pixel painter
-    /// ([`crate::DynWidget::paint`]), with ambient hover/press
-    /// re-addressed from this container's id to the child's own (when it
-    /// has one) via [`PaintEnv::child_interaction`], and the child's own
-    /// persistent [`crate::interactive::Interactive::State`] read out of
-    /// the runtime's per-thread store the same way
+    /// [`Self::chrome`] first ([`Self::paint_chrome`]), clipping every
+    /// child to the content rect it returns, then each child through its
+    /// own pixel painter ([`crate::DynWidget::paint`]), with ambient
+    /// hover/press re-addressed from this container's id to the child's
+    /// own (when it has one) via [`PaintEnv::child_interaction`], and the
+    /// child's own persistent [`crate::interactive::Interactive::State`]
+    /// read out of the runtime's per-thread store the same way
     /// [`crate::backend::DrawsPrimitives::draw_dyn`] reads it for a
     /// top-level widget.
     fn paint(&self, layout: &ContainerLayout, surface: &mut dyn PaintSurface, env: &PaintEnv) {
+        let clipped = !matches!(self.chrome, Chrome::None);
+        let content_rect = self.paint_chrome(layout.area, surface, env);
+        if clipped {
+            surface.surface_push_clip(content_rect);
+        }
         for (child, placed) in self.children.iter().zip(&layout.children) {
             let interaction = child
                 .widget
@@ -390,11 +803,19 @@ impl Primitive for Container {
                 );
             });
         }
+        if clipped {
+            surface.surface_pop_clip();
+        }
     }
 
-    /// Each child through its own cell painter — see [`Self::paint`].
+    /// [`Self::paint`]'s cell-grid counterpart — [`Self::paint_chrome_cells`]
+    /// paints the chrome; a cell grid has no clip verb
+    /// ([`crate::CellSurface`] carries none), so each child painting
+    /// inside the content rect [`Self::layout`] already placed it in is
+    /// what keeps it off the border/padding band.
     #[cfg(feature = "tui")]
     fn paint_cells(&self, layout: &ContainerLayout, cells: &mut dyn CellSurface, env: &PaintEnv) {
+        self.paint_chrome_cells(layout.area, cells, env);
         for (child, placed) in self.children.iter().zip(&layout.children) {
             let interaction = child
                 .widget
@@ -461,6 +882,8 @@ impl std::fmt::Debug for Container {
             .field("children", &self.children)
             .field("style", &self.style)
             .field("spacing", &self.spacing)
+            .field("chrome", &self.chrome)
+            .field("selected", &self.selected)
             .finish()
     }
 }
@@ -601,5 +1024,337 @@ mod tests {
         // it.
         let gap = quantise_spacing_horizontal(1.0, c.char_width);
         assert_eq!(natural.width, Some(gap));
+    }
+
+    #[test]
+    fn frame_chrome_insets_the_single_child_by_the_border() {
+        let container = Container::new(WidgetId::new("frame"), Flow::Row)
+            .with_chrome(Chrome::Frame)
+            .with_children([Child::new(leaf("a"))]);
+        let layout = Primitive::layout(&container, &ctx(), Rect::new(0.0, 0.0, 10.0, 4.0));
+        // `ctx()` is a cell-grid ctx (`char_width == line_height == 1.0`),
+        // so the border costs exactly one cell on every side.
+        assert_eq!(layout.children[0].rect, Rect::new(1.0, 1.0, 8.0, 2.0));
+    }
+
+    #[test]
+    fn group_chrome_insets_children_exactly_like_frame() {
+        let frame = Container::new(WidgetId::new("f"), Flow::Row)
+            .with_chrome(Chrome::Frame)
+            .with_children([Child::new(leaf("a"))]);
+        let group = Container::new(WidgetId::new("g"), Flow::Row)
+            .with_chrome(Chrome::Group {
+                caption: "Settings".into(),
+            })
+            .with_children([Child::new(leaf("a"))]);
+        let rect = Rect::new(0.0, 0.0, 10.0, 4.0);
+        assert_eq!(
+            Primitive::layout(&frame, &ctx(), rect).children[0].rect,
+            Primitive::layout(&group, &ctx(), rect).children[0].rect
+        );
+    }
+
+    #[test]
+    fn fill_and_none_chrome_add_no_inset() {
+        let none =
+            Container::new(WidgetId::new("none"), Flow::Row).with_children([Child::new(leaf("a"))]);
+        let fill = Container::new(WidgetId::new("fill"), Flow::Row)
+            .with_chrome(Chrome::Fill)
+            .with_children([Child::new(leaf("a"))]);
+        let rect = Rect::new(0.0, 0.0, 10.0, 4.0);
+        let expected = Rect::new(0.0, 0.0, 10.0, 4.0);
+        assert_eq!(
+            Primitive::layout(&none, &ctx(), rect).children[0].rect,
+            expected
+        );
+        assert_eq!(
+            Primitive::layout(&fill, &ctx(), rect).children[0].rect,
+            expected
+        );
+    }
+
+    #[test]
+    fn measure_outsets_frame_chrome_by_the_border_on_each_side() {
+        let none =
+            Container::new(WidgetId::new("none"), Flow::Row).with_children([Child::new(leaf("a"))]);
+        let frame = Container::new(WidgetId::new("frame"), Flow::Row)
+            .with_chrome(Chrome::Frame)
+            .with_children([Child::new(leaf("a"))]);
+        let c = ctx();
+        let none_natural = Primitive::measure(&none, &c, Size::new(100.0, 100.0));
+        let frame_natural = Primitive::measure(&frame, &c, Size::new(100.0, 100.0));
+        assert_eq!(frame_natural.width, none_natural.width.map(|w| w + 2.0));
+        assert_eq!(frame_natural.height, none_natural.height.map(|h| h + 2.0));
+    }
+
+    /// Cell-grid chrome paint — `BufferCellSurface` over a plain ratatui
+    /// `Buffer`, the same harness every other primitive's own cell-paint
+    /// unit tests use.
+    #[cfg(feature = "tui")]
+    mod cell_chrome {
+        use super::*;
+        use ratatui::buffer::Buffer;
+
+        fn cell_char(buf: &Buffer, x: u16, y: u16) -> char {
+            buf[(x, y)].symbol().chars().next().unwrap_or(' ')
+        }
+
+        fn paint(container: &Container, rect: Rect, buf: &mut Buffer) {
+            let layout = Primitive::layout(container, &ctx(), rect);
+            container.paint_cells(
+                &layout,
+                &mut crate::tui::BufferCellSurface::new(buf),
+                &crate::PaintEnv::new(&crate::Theme::default(), &crate::Style::default()),
+            );
+        }
+
+        #[test]
+        fn fill_chrome_fills_every_cell_no_border() {
+            let container =
+                Container::new(WidgetId::new("fill"), Flow::Row).with_chrome(Chrome::Fill);
+            let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, 6, 3));
+            paint(&container, Rect::new(0.0, 0.0, 6.0, 3.0), &mut buf);
+            // A plain fill paints a blank glyph everywhere, not a border
+            // corner.
+            assert_eq!(cell_char(&buf, 0, 0), ' ');
+            assert_eq!(cell_char(&buf, 3, 1), ' ');
+        }
+
+        #[test]
+        fn frame_chrome_strokes_a_square_border() {
+            let container =
+                Container::new(WidgetId::new("frame"), Flow::Row).with_chrome(Chrome::Frame);
+            let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, 6, 3));
+            paint(&container, Rect::new(0.0, 0.0, 6.0, 3.0), &mut buf);
+            assert_eq!(cell_char(&buf, 0, 0), '┌');
+            assert_eq!(cell_char(&buf, 5, 0), '┐');
+            assert_eq!(cell_char(&buf, 0, 2), '└');
+            assert_eq!(cell_char(&buf, 5, 2), '┘');
+        }
+
+        #[test]
+        fn group_chrome_writes_the_caption_into_the_top_border() {
+            let container =
+                Container::new(WidgetId::new("group"), Flow::Row).with_chrome(Chrome::Group {
+                    caption: "Hi".into(),
+                });
+            let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, 10, 3));
+            paint(&container, Rect::new(0.0, 0.0, 10.0, 3.0), &mut buf);
+            let top_row: String = (0..10).map(|x| cell_char(&buf, x, 0)).collect();
+            assert!(
+                top_row.contains("Hi"),
+                "caption must land in the top border row: {top_row:?}"
+            );
+            // The border's own corners still stand either side of it.
+            assert_eq!(cell_char(&buf, 0, 0), '┌');
+            assert_eq!(cell_char(&buf, 9, 0), '┐');
+        }
+    }
+
+    /// Pixel chrome paint — a recording `PaintSurface` double, the same
+    /// shape `primitives::date_picker`'s own pixel tests use, so these run
+    /// on any host without a real Cairo/CoreGraphics/Direct2D surface.
+    mod pixel_chrome {
+        use super::*;
+        use crate::backend::ImagePaintResult;
+        use crate::event::{Point, Viewport};
+        use crate::types::Color;
+        use crate::Image;
+
+        #[derive(Default)]
+        struct RecordingSurface {
+            fills: Vec<(Rect, Color)>,
+            /// `(rect, radius, color)`.
+            rounded_fills: Vec<(Rect, f32, Color)>,
+            /// `(rect, radius, color, stroke_width)`.
+            rounded_strokes: Vec<(Rect, f32, Color, f32)>,
+            clips: Vec<Rect>,
+        }
+
+        impl PaintSurface for RecordingSurface {
+            fn surface_begin_frame(&mut self, _viewport: Viewport) {}
+            fn surface_end_frame(&mut self) {}
+            fn surface_viewport(&self) -> Viewport {
+                Viewport::new(200.0, 100.0, 1.0)
+            }
+            fn surface_line_height(&self) -> f32 {
+                16.0
+            }
+            fn surface_char_width(&self) -> f32 {
+                8.0
+            }
+            fn surface_measure_text(&self, text: &str) -> (f32, f32) {
+                (text.chars().count() as f32 * 8.0, 16.0)
+            }
+            fn surface_fill_rect(&mut self, rect: Rect, color: Color) {
+                self.fills.push((rect, color));
+            }
+            fn surface_fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
+                self.rounded_fills.push((rect, radius, color));
+            }
+            fn surface_stroke_rect(&mut self, rect: Rect, color: Color, stroke_width: f32) {
+                self.rounded_strokes.push((rect, 0.0, color, stroke_width));
+            }
+            fn surface_stroke_rounded_rect(
+                &mut self,
+                rect: Rect,
+                radius: f32,
+                color: Color,
+                stroke_width: f32,
+            ) {
+                self.rounded_strokes
+                    .push((rect, radius, color, stroke_width));
+            }
+            fn surface_draw_text_run(&mut self, _rect: Rect, _text: &str, _color: Color) {}
+            fn surface_draw_line(&mut self, _from: Point, _to: Point, _color: Color, _w: f32) {}
+            fn surface_push_clip(&mut self, rect: Rect) {
+                self.clips.push(rect);
+            }
+            fn surface_pop_clip(&mut self) {}
+            fn surface_draw_image(&mut self, _rect: Rect, _image: &Image) -> ImagePaintResult {
+                ImagePaintResult::Unsupported
+            }
+        }
+
+        fn paint(container: &Container, rect: Rect) -> (RecordingSurface, ContainerLayout) {
+            let layout = Primitive::layout(container, &ctx(), rect);
+            let mut surface = RecordingSurface::default();
+            let theme = crate::Theme::default();
+            let style = crate::Style::default();
+            Primitive::paint(
+                container,
+                &layout,
+                &mut surface,
+                &crate::PaintEnv::new(&theme, &style),
+            );
+            (surface, layout)
+        }
+
+        #[test]
+        fn fill_chrome_paints_a_plain_fill_with_no_border() {
+            let container =
+                Container::new(WidgetId::new("fill"), Flow::Row).with_chrome(Chrome::Fill);
+            let (surface, _) = paint(&container, Rect::new(0.0, 0.0, 40.0, 20.0));
+            assert_eq!(surface.fills.len(), 1);
+            assert!(surface.rounded_fills.is_empty());
+            assert!(surface.rounded_strokes.is_empty());
+        }
+
+        /// Acceptance scenario the review flagged: on a pixel surface
+        /// `Chrome::Group`'s caption patch has nowhere to sit except a
+        /// band [`Container::chrome_geometry`] reserves above the border,
+        /// so it must land entirely inside the container's own rect and
+        /// never overlap the first child's rect — whatever
+        /// [`Container::spacing`]'s margin/padding are (both default to
+        /// zero here, the tightest case).
+        #[test]
+        fn group_chrome_caption_stays_inside_rect_and_off_the_first_child() {
+            let container = Container::new(WidgetId::new("group"), Flow::Row)
+                .with_chrome(Chrome::Group {
+                    caption: "Settings".into(),
+                })
+                .with_children([Child::new(leaf("a"))]);
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            // A pixel-mode ctx matching `RecordingSurface`'s own
+            // `surface_char_width`/`surface_line_height`, so `layout`'s
+            // caption-band reservation (approximated from `line_height`)
+            // lines up with `paint`'s (the caption's real measured
+            // height, also `16.0` on this double) exactly.
+            let pixel_ctx = LayoutCtx::new(16.0, 8.0, false);
+            let layout = Primitive::layout(&container, &pixel_ctx, rect);
+            let mut surface = RecordingSurface::default();
+            let theme = crate::Theme::default();
+            let style = crate::Style::default();
+            Primitive::paint(
+                &container,
+                &layout,
+                &mut surface,
+                &crate::PaintEnv::new(&theme, &style),
+            );
+
+            let container_rect = layout.area;
+            let child_rect = layout.children[0].rect;
+
+            let within = |outer: Rect, inner: Rect| {
+                inner.x >= outer.x
+                    && inner.y >= outer.y
+                    && inner.x + inner.width <= outer.x + outer.width
+                    && inner.y + inner.height <= outer.y + outer.height
+            };
+
+            // The caption patch is the only plain (non-rounded) fill
+            // `paint_chrome` issues for `Group`. The child may paint its
+            // own background fill inside its rect (whether it does
+            // depends on the enabled features), so those are excluded.
+            let chrome_fills: Vec<_> = surface
+                .fills
+                .iter()
+                .filter(|(r, _)| !within(child_rect, *r))
+                .collect();
+            assert_eq!(
+                chrome_fills.len(),
+                1,
+                "expected exactly the caption's own patch fill: {:?}",
+                surface.fills
+            );
+            let patch = chrome_fills[0].0;
+            let intersects = |a: Rect, b: Rect| {
+                a.x < b.x + b.width
+                    && b.x < a.x + a.width
+                    && a.y < b.y + b.height
+                    && b.y < a.y + a.height
+            };
+            assert!(
+                within(container_rect, patch),
+                "caption patch {patch:?} must lie inside the container's own rect {container_rect:?}"
+            );
+            assert!(
+                !intersects(patch, child_rect),
+                "caption patch {patch:?} must not overlap the first child's rect {child_rect:?}"
+            );
+        }
+
+        #[test]
+        fn frame_chrome_paints_rounded_fill_and_border() {
+            let container =
+                Container::new(WidgetId::new("frame"), Flow::Row).with_chrome(Chrome::Frame);
+            let (surface, _) = paint(&container, Rect::new(0.0, 0.0, 40.0, 20.0));
+            assert_eq!(surface.rounded_fills.len(), 1);
+            assert_eq!(surface.rounded_strokes.len(), 1);
+            assert_eq!(
+                surface.rounded_fills[0].1,
+                crate::Style::default().corner_radius
+            );
+        }
+
+        /// Acceptance scenario: a selected tile paints its [`Chrome::Frame`]
+        /// with the theme's selection colours — still rounded, the "rounded
+        /// highlight" a selected card reads by.
+        #[test]
+        fn selected_frame_chrome_paints_the_selection_colours_rounded() {
+            let container = Container::new(WidgetId::new("tile"), Flow::Row)
+                .with_chrome(Chrome::Frame)
+                .with_selected(true);
+            let (surface, _) = paint(&container, Rect::new(0.0, 0.0, 40.0, 20.0));
+            let theme = crate::Theme::default();
+            assert_eq!(surface.rounded_fills[0].2, theme.selected_bg);
+            assert_eq!(surface.rounded_strokes[0].2, theme.accent_fg);
+            assert!(
+                surface.rounded_fills[0].1 > 0.0,
+                "selection must still be rounded"
+            );
+        }
+
+        #[test]
+        fn chrome_clips_children_fill_does_not() {
+            let framed =
+                Container::new(WidgetId::new("frame"), Flow::Row).with_chrome(Chrome::Frame);
+            let (surface, _) = paint(&framed, Rect::new(0.0, 0.0, 40.0, 20.0));
+            assert_eq!(surface.clips.len(), 1);
+
+            let none = Container::new(WidgetId::new("none"), Flow::Row);
+            let (surface, _) = paint(&none, Rect::new(0.0, 0.0, 40.0, 20.0));
+            assert!(surface.clips.is_empty());
+        }
     }
 }

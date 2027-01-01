@@ -92,7 +92,7 @@ use quadraui_editor::{Document, DocumentId, EditorHost, VimKeymap, VsCodeKeymap}
 use quadraui_editor::{Editor as Session, GitLineStatus as EdGitLineStatus, Keymap};
 use quadraui_editor::{UndoKind, View as SessionView, ViewId};
 #[cfg(feature = "syntax")]
-use quadraui_syntax::{Syntax, SyntaxLanguage};
+use quadraui_syntax::{Syntax, SyntaxLanguage, SyntaxReparseOutcome};
 use quadraui_text::{
     Edit, EditError, Effect, Key as TextKey, Modifiers as TextModifiers, Pos, Range, RegisterStore,
     Selection, Selections, TextBuffer,
@@ -907,13 +907,78 @@ impl EditorWidget {
     /// overrides this when both are set.
     #[cfg(feature = "syntax")]
     pub fn with_language(self, language: SyntaxLanguage) -> Self {
+        self.with_syntax(Syntax::new_for_language(language))
+    }
+
+    /// [`Self::with_language`], attaching a caller-built [`Syntax`]
+    /// directly instead of one this widget default-constructs — for a
+    /// host that wants a non-default
+    /// [`Syntax::set_parse_budget`]/[`Syntax::set_parse_clock`] (a test
+    /// needing a deterministic budget, say) or a custom highlight query
+    /// ([`Syntax::new_for_language_with_query`]).
+    #[cfg(feature = "syntax")]
+    pub fn with_syntax(self, syntax: Syntax) -> Self {
         let doc_id = self.session_view().map(|v| v.document());
         if let Some(doc_id) = doc_id {
             if let Some(mut doc) = self.doc_mut(doc_id) {
-                doc.attach_syntax(Syntax::new_for_language(language));
+                doc.attach_syntax(syntax);
             }
         }
         self
+    }
+
+    /// Whether this widget's attached [`Syntax`] has a parse that ran out
+    /// of its [`Syntax::parse_budget`] and is waiting to finish —
+    /// [`Syntax::is_stale`], reached through the session's current
+    /// document. Always `false` with no attached `Syntax`
+    /// ([`Self::with_language`]/[`Self::with_syntax`] was never called,
+    /// or the `syntax` feature is off).
+    ///
+    /// Call [`Self::continue_pending_syntax`] from your own idle/tick
+    /// hook while this reports `true` — see
+    /// `docs/EDITOR_WIDGET_EMBEDDING.md`'s "Finishing a parse that ran
+    /// out of budget" for where that hook lives in each of this module's
+    /// embedding shapes.
+    #[cfg(feature = "syntax")]
+    pub fn pending_syntax(&self) -> bool {
+        self.session_view()
+            .and_then(|view| self.doc(view.document()))
+            .and_then(|doc| doc.syntax().map(Syntax::is_stale))
+            .unwrap_or(false)
+    }
+
+    /// Gives a pending parse ([`Self::pending_syntax`]) one more bounded
+    /// slice to finish in — [`Syntax::continue_parse`], reached through
+    /// the session's current document. Returns whether it finished:
+    /// `true` means the highlights a fresh [`Self::descriptor`] builds
+    /// next now catch up to the current text, so the caller should
+    /// repaint; `false` means [`Self::pending_syntax`] is still `true`
+    /// and another call (from the same idle/tick hook) is needed to make
+    /// further progress. A no-op returning `false` with nothing pending.
+    ///
+    /// This never changes the document's text or undo history — a
+    /// continuation finishes parsing text [`Self::pending_syntax`] went
+    /// true applying, it never applies a new edit of its own — so it is
+    /// safe to call on every idle/tick regardless of what else just
+    /// happened to the session.
+    #[cfg(feature = "syntax")]
+    pub fn continue_pending_syntax(&mut self) -> bool {
+        let Some(doc_id) = self.session_view().map(|view| view.document()) else {
+            return false;
+        };
+        let Some(mut doc) = self.doc_mut(doc_id) else {
+            return false;
+        };
+        let Some(syntax) = doc.syntax_mut() else {
+            return false;
+        };
+        if !syntax.is_stale() {
+            return false;
+        }
+        matches!(
+            syntax.continue_parse(),
+            SyntaxReparseOutcome::Full | SyntaxReparseOutcome::Incremental { .. }
+        )
     }
 
     /// Sets the [`Theme`] [`EditorWidget::with_language`] maps syntax
@@ -4620,6 +4685,40 @@ mod tests {
     /// a loaded CI runner, not a tight release number).
     #[test]
     fn insert_then_frame_cost_through_the_widget_does_not_grow_with_document_size() {
+        assert_insert_then_frame_cost_does_not_grow(|lines| {
+            let mut text = String::with_capacity(lines * 24);
+            for i in 0..lines {
+                text.push_str(&format!("line number {i} of some sample text\n"));
+            }
+            text
+        });
+    }
+
+    /// The same bound on indented text: one `{` header over a body that
+    /// spans the whole document, typing with the cursor in the middle of
+    /// it. Every key hands the keymap a fold snapshot whose detected
+    /// block (what `za`/`Ctrl+Shift+[` would fold) is as large as the
+    /// document here, so resolving it per key rather than only when a
+    /// fold command asks for it shows up as growth with the line count.
+    #[test]
+    fn insert_then_frame_cost_inside_one_large_indented_block_does_not_grow_with_document_size() {
+        assert_insert_then_frame_cost_does_not_grow(|lines| {
+            let mut text = String::with_capacity(lines * 16);
+            text.push_str("{\n");
+            for i in 0..lines.saturating_sub(2) {
+                text.push_str(&format!("  \"k{i}\": 1,\n"));
+            }
+            text.push_str("}\n");
+            text
+        });
+    }
+
+    /// Times one typed key plus one frame through the widget, on the
+    /// document `text_for(lines)` builds at 1,000 and 100,000 lines with
+    /// the cursor at column 2 of the middle line (inside the indented
+    /// variant's indentation), and fails if the larger document
+    /// costs asymptotically more.
+    fn assert_insert_then_frame_cost_does_not_grow(text_for: fn(usize) -> String) {
         const SMALL: usize = 1_000;
         const LARGE: usize = 100_000;
         const ITERS: usize = 50;
@@ -4627,16 +4726,13 @@ mod tests {
         const RATIO_BOUND: f64 = 10.0;
         const MIN_FLOOR_MS: f64 = 0.25;
 
-        fn make_widget(lines: usize) -> EditorWidget {
-            let mut text = String::with_capacity(lines * 24);
-            for i in 0..lines {
-                text.push_str(&format!("line number {i} of some sample text\n"));
-            }
+        let make_widget = |lines: usize| -> EditorWidget {
+            let text = text_for(lines);
             let mut ed = EditorWidget::vscode("e", &text).with_line_numbers(false);
-            ed.jump_to(Pos::new(lines / 2, 0));
+            ed.jump_to(Pos::new(lines / 2, 2));
             let _ = ed.descriptor(Rect::default()); // warm every cache before timing
             ed
-        }
+        };
 
         fn ms_per_insert_and_frame(ed: &mut EditorWidget, iters: usize) -> f64 {
             let start = std::time::Instant::now();
