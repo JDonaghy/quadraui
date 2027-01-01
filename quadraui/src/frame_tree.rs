@@ -41,7 +41,14 @@
 
 use crate::event::{Point, Rect};
 use crate::popup::OpenPopup;
-use crate::primitive::{DynWidget, PrimitiveLayout};
+use crate::primitive::DynWidget;
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "macos", target_os = "macos"),
+    feature = "win"
+))]
+use crate::primitive::PrimitiveLayout;
 use crate::types::WidgetId;
 
 /// One [`crate::interactive::Interactive`] widget's current-frame
@@ -203,6 +210,12 @@ impl FrameTree {
 /// internal seam for the ancestor-bubbling walk a later slice of the
 /// container epic adds (`docs/decisions/DECISIONS.md` D-041), not read
 /// by this one.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "macos", target_os = "macos"),
+    feature = "win"
+))]
 pub(crate) struct DeepHit<'a> {
     pub(crate) id: WidgetId,
     pub(crate) rect: Rect,
@@ -225,6 +238,12 @@ pub(crate) struct DeepHit<'a> {
 /// A child with no id of its own ([`DynWidget::id`] answering `None`) is
 /// not addressable, so it is skipped rather than matched — routing falls
 /// through to whatever is behind it, or to `widget` itself.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "macos", target_os = "macos"),
+    feature = "win"
+))]
 pub(crate) fn deepest_in_node<'a>(
     id: WidgetId,
     rect: Rect,
@@ -262,6 +281,12 @@ pub(crate) fn deepest_in_node<'a>(
 /// earlier event (a hover's previous target, say) without re-hit-testing
 /// by point. `None` when `target` names neither `widget` nor any of its
 /// descendants.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "macos", target_os = "macos"),
+    feature = "win"
+))]
 pub(crate) fn resolve_in_node<'a>(
     id: WidgetId,
     rect: Rect,
