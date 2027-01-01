@@ -1387,3 +1387,14 @@ test("clicking a workspace tab's label switches to it; clicking a table tab rest
   h.clickText("Terminal×");
   assert.ok(db.terminalOpen);
 });
+
+test("the Columns inspector sits beside the results and follows the active table", () => {
+  const db = app();
+  const h = harness(db.app);
+  h.find({ id: "db:results-split" });
+  h.find({ id: "db:columns" });
+  h.assertText("COLUMN", "email");
+  db["_openTable"]("orders", true);
+  h.refresh();
+  h.assertText("COLUMN", "user_");
+});
