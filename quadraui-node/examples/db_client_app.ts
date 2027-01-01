@@ -66,8 +66,6 @@
 //     buffer, cursor, selection and undo history; the Edit menu's Undo,
 //     Redo, Cut, Copy and Select All drive that `Document`, and `_onKey`
 //     hands the focused editor every key through `Document.handleKey`.
-//     Paste stays disabled: a handler can write the clipboard but not read
-//     it.
 //  2. New Connection is a real floating modal, via `App.showDialog` (its
 //     content walked through the same callback-registration pass as the
 //     main tree on every render, so the `Form`'s per-field callbacks and
@@ -2089,8 +2087,14 @@ class DbClientApp {
     const text: string | null = this.doc.selectedText();
     if (text) {
       this.doc.copy();
-      this.app.qui.clipboardWriteText(text);
+      this.app.actions.clipboardWriteText(text);
     }
+  }
+
+  /** Pastes the system clipboard's text into the editor. */
+  private _editPaste(): void {
+    const text: string | null = this.app.actions.clipboardReadText();
+    if (text) this.doc.paste(text);
   }
 
   private _onMenuActivate(itemId: string): void {
@@ -2116,6 +2120,9 @@ class DbClientApp {
         break;
       case "menu:edit:copy":
         this._editCopy();
+        break;
+      case "menu:edit:paste":
+        this._editPaste();
         break;
       case "menu:edit:select-all":
         this.doc.selectAll();
@@ -2192,9 +2199,7 @@ class DbClientApp {
           MenuSeparator(),
           MenuItem("Cut", { id: "menu:edit:cut" }),
           MenuItem("Copy", { id: "menu:edit:copy" }),
-          // GAP: a handler can write the clipboard but not read it, so Paste has no
-          // text to hand `Document.paste`.
-          MenuItem("Paste", { id: "menu:edit:paste", enabled: false }),
+          MenuItem("Paste", { id: "menu:edit:paste" }),
           MenuSeparator(),
           MenuItem("Select All", { id: "menu:edit:select-all" }),
         ],

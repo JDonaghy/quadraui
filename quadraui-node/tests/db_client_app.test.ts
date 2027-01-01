@@ -275,6 +275,26 @@ test("Edit > Select All then Cut empties the editor, and Undo restores it", () =
   assert.equal(db.doc.getText(), "SELECT 1;");
 });
 
+test("Edit > Paste inserts the system clipboard's text", (t) => {
+  const db = app();
+  const h = harness(db.app);
+  db.doc.setText("");
+  db.app.actions.clipboardWriteText("SELECT 1;");
+  let landed = false;
+  for (let i = 0; i < 50 && !landed; i++) {
+    landed = db.app.actions.clipboardReadText() === "SELECT 1;";
+    if (!landed) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  }
+  if (!landed) {
+    t.skip("no working system clipboard in this environment");
+    return;
+  }
+  h.refresh();
+  h.clickText("Edit");
+  h.clickText("Paste");
+  assert.equal(db.doc.getText(), "SELECT 1;");
+});
+
 test("a multi-statement section collapses from its header", () => {
   const db = new DbClientApp(100, 44);
   const h = harness(db.app);
