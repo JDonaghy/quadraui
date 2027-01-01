@@ -10,8 +10,6 @@
 //! vimcode's: neither list is part of a document's own state, so it isn't
 //! persisted or shared across [`View`]s on the same document.
 
-use std::collections::HashMap;
-
 use quadraui_text::{Edit, FoldAction, Pos, Range};
 
 use crate::document::marks::shift_pos_for_edit;
@@ -259,17 +257,17 @@ impl View {
 
     /// [`Self::fold_marker_at`] for every line in `lines`, in the same
     /// order — what a frame's gutter asks once for all of its visible
-    /// rows. Each buffer line is read at most once for the whole batch:
-    /// the indent check for one row ("is the next non-blank line indented
-    /// deeper?") reads the line below it, which is usually the next row's
-    /// own line, so a batch of consecutive rows costs about one rope read
-    /// per row rather than three. The "is this a header at all" question
-    /// never asks where a block ends, so no line's answer depends on its
-    /// block's length.
+    /// rows. A run of consecutive lines is read through one sequential
+    /// rope iterator ([`LineShapeCursor`]): the indent check for one row
+    /// ("is the next non-blank line indented deeper?") reads the line
+    /// below it, which is usually the next row's own line, so a batch of
+    /// consecutive rows costs one rope descent plus amortised `O(1)` per
+    /// row. The "is this a header at all" question never asks where a
+    /// block ends, so no line's answer depends on its block's length.
     pub fn fold_markers(&self, doc: &Document, lines: &[usize]) -> Vec<Option<bool>> {
         let total = doc.line_count();
-        let mut shapes: HashMap<usize, LineShape> = HashMap::new();
-        let mut shape = |idx: usize| *shapes.entry(idx).or_insert_with(|| line_shape(doc, idx));
+        let mut cursor = LineShapeCursor::new(doc);
+        let mut shape = |idx: usize| cursor.get(idx);
         lines
             .iter()
             .map(|&line| {
@@ -719,8 +717,10 @@ fn line_indent(doc: &impl FoldLines, line: usize) -> usize {
 }
 
 /// [`line_indent`] of an already-read line's text.
+/// Columns one tab counts for in a line's indent.
+const TAB_WIDTH: usize = 4;
+
 fn indent_of(text: &str) -> usize {
-    const TAB_WIDTH: usize = 4;
     let mut indent = 0usize;
     for ch in text.chars() {
         match ch {
@@ -788,12 +788,86 @@ struct LineShape {
     blank: bool,
 }
 
-/// One line's [`LineShape`] from a single read of its text.
+/// One line's [`LineShape`] from a single read of its text — the
+/// per-line reference [`LineShapeCursor`] is checked against.
+#[cfg(test)]
 fn line_shape(doc: &impl FoldLines, line: usize) -> LineShape {
     let text = doc.line(line).unwrap_or_default();
     LineShape {
         indent: indent_of(&text),
         blank: text.trim().is_empty(),
+    }
+}
+
+/// [`LineShape`] of one rope line (terminator included — it is
+/// whitespace, so it changes neither the indent nor blankness), read
+/// char by char without assembling the line's text.
+fn slice_shape(slice: ropey::RopeSlice<'_>) -> LineShape {
+    let mut chars = slice.chars();
+    let mut indent = 0usize;
+    let mut blank = true;
+    for ch in chars.by_ref() {
+        match ch {
+            ' ' => indent += 1,
+            '\t' => indent += TAB_WIDTH,
+            c => {
+                blank = c.is_whitespace();
+                break;
+            }
+        }
+    }
+    if blank {
+        blank = chars.all(char::is_whitespace);
+    }
+    LineShape { indent, blank }
+}
+
+/// Memoised [`LineShape`]s for a [`View::fold_markers`] batch. Keeps
+/// the shapes of one run of consecutive lines, read through a single
+/// sequential rope iterator: asking for the line just past the run
+/// extends it in amortised `O(1)`, asking for one inside it is a lookup,
+/// and only a jump elsewhere (a row past a closed fold's hidden body)
+/// restarts the iterator there with one rope descent. Lines between two
+/// requested ones are never read, so a closed fold's body costs nothing
+/// however long it is.
+struct LineShapeCursor<'a> {
+    doc: &'a Document,
+    start: usize,
+    shapes: Vec<LineShape>,
+    iter: Option<ropey::iter::Lines<'a>>,
+}
+
+impl<'a> LineShapeCursor<'a> {
+    fn new(doc: &'a Document) -> Self {
+        Self {
+            doc,
+            start: 0,
+            shapes: Vec::new(),
+            iter: None,
+        }
+    }
+
+    fn get(&mut self, idx: usize) -> LineShape {
+        if let Some(shape) = idx
+            .checked_sub(self.start)
+            .and_then(|offset| self.shapes.get(offset))
+        {
+            return *shape;
+        }
+        if self.iter.is_none() || idx != self.start + self.shapes.len() {
+            self.start = idx;
+            self.shapes.clear();
+            self.iter = Some(self.doc.buffer().lines_at(idx));
+        }
+        let shape = self.iter.as_mut().and_then(Iterator::next).map_or(
+            LineShape {
+                indent: 0,
+                blank: true,
+            },
+            slice_shape,
+        );
+        self.shapes.push(shape);
+        shape
     }
 }
 
@@ -1054,6 +1128,20 @@ mod tests {
         assert_eq!(batch[1], Some(true));
         assert_eq!(batch[6], Some(false), "`after` heads the indented `tail`");
         assert_eq!(batch[7], None);
+    }
+
+    #[test]
+    fn line_shape_cursor_matches_per_line_reads_in_any_order() {
+        let doc = Document::from_text("a\n\t  b\n   \r\n\n    c\r\n\td\n", UndoKind::Linear);
+        let mut cursor = LineShapeCursor::new(&doc);
+        for idx in [0, 1, 2, 3, 4, 5, 6, 2, 5, 0, 6, 1] {
+            let (got, want) = (cursor.get(idx), line_shape(&doc, idx));
+            assert_eq!(
+                (got.indent, got.blank),
+                (want.indent, want.blank),
+                "line {idx}"
+            );
+        }
     }
 
     #[test]
