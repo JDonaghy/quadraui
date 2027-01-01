@@ -242,6 +242,28 @@ impl View {
         false
     }
 
+    /// The gutter fold marker `line` should carry, by the same precedence
+    /// [`Self::toggle_fold`] resolves a click there with: a closed fold
+    /// headed exactly at `line` reads `Some(true)`; one that's open but
+    /// foldable (a definition headed there, or — with none defined yet —
+    /// whatever [`Document::fold_range_at`] detects) reads `Some(false)`;
+    /// `None` when `line` isn't a fold header at all. Read-only: unlike
+    /// `toggle_fold` this never defines or closes anything, so painting a
+    /// frame's gutter can call it on every visible row with no side
+    /// effect.
+    pub fn fold_marker_at(&self, doc: &Document, line: usize) -> Option<bool> {
+        if self.fold_at(line).is_some() {
+            return Some(true);
+        }
+        if let Some(def) = self.enclosing_fold_def(line) {
+            return (def.start == line).then_some(false);
+        }
+        match doc.fold_range_at(line) {
+            Some((start, _)) if start == line => Some(false),
+            _ => None,
+        }
+    }
+
     /// Re-maps every closed fold and fold definition by `edit`, so a
     /// region's bounds stay over the same lines of text rather than
     /// drifting onto whatever an insert or delete elsewhere shifted into
@@ -892,6 +914,28 @@ mod tests {
         assert!(v.fold_at(0).is_none());
         assert_eq!(v.fold_at(2), Some(&FoldRegion { start: 2, end: 4 }));
         assert!(v.is_line_hidden(3));
+    }
+
+    #[test]
+    fn fold_marker_at_reports_closed_open_and_absent() {
+        let doc = Document::from_text(
+            "fn main() {\n    let x = 1;\n    let y = 2;\n}\nafter",
+            UndoKind::Linear,
+        );
+        let mut v = view();
+        // Nothing defined yet: the indent-derived range still reports as
+        // an open marker without actually closing anything.
+        assert_eq!(v.fold_marker_at(&doc, 0), Some(false));
+        assert_eq!(v.fold_marker_at(&doc, 1), None);
+        assert_eq!(v.fold_marker_at(&doc, 4), None);
+
+        v.close_fold(0, 2);
+        assert_eq!(v.fold_marker_at(&doc, 0), Some(true));
+
+        v.open_fold(0);
+        // The definition survives opening, so the header still reads as
+        // foldable (open) rather than going back to "nothing here".
+        assert_eq!(v.fold_marker_at(&doc, 0), Some(false));
     }
 
     #[test]

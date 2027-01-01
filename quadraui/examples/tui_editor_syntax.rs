@@ -9,6 +9,11 @@
 //! the highlighting stays correct because `quadraui-editor` keeps the
 //! attached parse tree in sync on every edit.
 //!
+//! The Rust sample's `fn main() { … }` body is one indent-derived fold:
+//! its gutter shows a trailing `-` (open but foldable); clicking that
+//! cell, or `za` with the cursor on the header, closes it to a `+` and
+//! collapses the body into the header row.
+//!
 //! ```sh
 //! cargo run --example tui_editor_syntax --features tui,syntax
 //! ```

@@ -349,7 +349,20 @@ fn paint_gutter_row(ctx: &Ctx, s: &mut dyn PaintSurface, rl: &EditorLine, y: f32
 
     let rest: String = rl.gutter_text.chars().skip(char_offset).collect();
     let num_w = s.surface_measure_text(&rest).0;
-    let num_x = x0 + ctx.gutter_w - num_w - ctx.cw + 3.0;
+    // Ordinarily `rest` is one column narrower than the room left after
+    // `char_offset`'s own breakpoint/git columns, so a plain line number
+    // right-aligns with exactly one reserved column of gap before the
+    // text area. A fold marker spends that same spare column on its own
+    // `+`/`-` instead of leaving it blank — `rest` then fills the whole
+    // remaining width, so there's nothing left to reserve.
+    let slot_cols = editor.gutter_char_width.saturating_sub(char_offset);
+    let fills_slot = rest.chars().count() >= slot_cols;
+    let (reserved_gap, nudge) = if fills_slot {
+        (0.0, 0.0)
+    } else {
+        (ctx.cw, 3.0)
+    };
+    let num_x = x0 + ctx.gutter_w - num_w - reserved_gap + nudge;
     let num_color = if editor.is_active && rl.is_current_line {
         theme.line_number_active_fg
     } else {
@@ -939,6 +952,62 @@ mod gtk_pixel_tests {
             (right as f64) < gutter_w - 1.0,
             "the digits must not bleed into the reserved gap column (ink right edge {right}px, \
              gutter_w {gutter_w}px)"
+        );
+    }
+
+    /// A fold marker appended to `gutter_text` (`EditorWidget`'s own
+    /// convention: one trailing `+`/`-` past the line number) spends the
+    /// gap column [`gutter_number_paints_inside_the_gutter_with_no_baked_in_gap`]
+    /// pins as reserved — `rest` now fills the whole remaining width, so
+    /// ink reaches all the way to `gutter_w`'s own right edge instead of
+    /// stopping one column short, and still doesn't cross it into the
+    /// text area beyond.
+    #[test]
+    fn gutter_fold_marker_fills_the_gap_column_instead_of_leaving_it_blank() {
+        let theme = Theme::default();
+
+        let mut line = blank_line(0);
+        line.raw_text = "x".into();
+        line.gutter_text = "12-".into();
+        let gutter_chars = 3usize; // two digits + one fold-marker column
+        let mut editor = scroll_test_editor(1, 1, 1);
+        editor.lines = vec![line];
+        editor.gutter_char_width = gutter_chars;
+
+        let (data, stride) = scroll_test_paint(&editor, &theme);
+        let gutter_w = gutter_chars as f64 * SCROLL_TEST_CHAR_W;
+        let row_y = (SCROLL_TEST_LINE_H / 2.0) as i32;
+
+        let mut ink: Option<(i32, i32)> = None;
+        for x in 0..(gutter_w * 1.5).round() as i32 {
+            let (r, g, b) = scroll_test_pixel(&data, stride as usize, x, row_y);
+            const TOL: i32 = 24;
+            let is_ink = (r as i32 - theme.background.r as i32).abs() > TOL
+                || (g as i32 - theme.background.g as i32).abs() > TOL
+                || (b as i32 - theme.background.b as i32).abs() > TOL;
+            if is_ink {
+                ink = Some(match ink {
+                    Some((left, _)) => (left, x),
+                    None => (x, x),
+                });
+            }
+        }
+        let (left, right) = ink.expect("the gutter number and marker must paint some ink");
+        assert!(
+            (right - left) as f64 > 2.0 * SCROLL_TEST_CHAR_W,
+            "all three glyphs of \"12-\" must paint fully: ink span is only {}px wide \
+             (left={left}, right={right})",
+            right - left
+        );
+        assert!(
+            (right as f64) >= gutter_w - SCROLL_TEST_CHAR_W,
+            "the marker should reach into the gap column the plain-number case leaves blank \
+             (ink right edge {right}px, gutter_w {gutter_w}px)"
+        );
+        assert!(
+            (right as f64) < gutter_w + SCROLL_TEST_CHAR_W,
+            "but not bleed past the gutter into the text area beyond it (ink right edge \
+             {right}px, gutter_w {gutter_w}px)"
         );
     }
 
