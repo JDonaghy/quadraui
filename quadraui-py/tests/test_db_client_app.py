@@ -236,6 +236,45 @@ def test_backspace_while_the_editor_is_focused_deletes_the_character_before_the_
     assert db.doc.get_text() == "SELECT 1"
 
 
+def test_typing_a_prefix_opens_the_completions_popup_and_activating_an_item_replaces_the_prefix(db, h):
+    db.doc.set_text("SEL")
+    h.refresh()
+    h.focus("db:editor")
+    h.press("End", ctrl=True)
+    h.type("E")
+    h.qui.step()
+    h.assert_text("SELECT", "keyword")
+    h.dispatch({"CompletionItemActivated": ["db:completions", 0]})
+    h.qui.step()
+    assert db.doc.get_text() == "SELECT "
+    h.assert_not_text("keyword")
+
+
+def test_completions_list_tables_and_columns_by_case_insensitive_prefix_and_exclude_an_exact_match(db, h):
+    db.doc.set_text("")
+    h.refresh()
+    h.focus("db:editor")
+    h.type("us")
+    h.qui.step()
+    h.assert_text("users", "user_id", "table", "column")
+    h.type("ers")
+    h.qui.step()
+    h.assert_not_text("table")
+
+
+def test_escape_closes_the_completions_popup_without_changing_the_text(db, h):
+    db.doc.set_text("")
+    h.refresh()
+    h.focus("db:editor")
+    h.type("ord")
+    h.qui.step()
+    h.assert_text("orders")
+    h.press("Escape")
+    h.qui.step()
+    h.assert_not_text("table")
+    assert db.doc.get_text() == "ord"
+
+
 def test_typing_q_while_the_editor_is_focused_lands_in_the_buffer_and_does_not_quit(db, h):
     h.focus("db:editor")
     h.type("q")

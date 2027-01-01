@@ -155,6 +155,53 @@ test("Backspace while the editor is focused deletes the character before the cur
   assert.equal(db.doc.getText(), "SELECT 1");
 });
 
+// --- completions popup ---------------------------------------------------------
+
+test("typing a prefix opens the completions popup; activating an item replaces the prefix", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.doc.setText("SEL");
+  h.refresh();
+  h.focus("db:editor");
+  h.press("End", { ctrl: true });
+  h.type("E");
+  h.settle();
+  h.assertText("SELECT", "keyword");
+  h.dispatch({ CompletionItemActivated: ["db:completions", 0] });
+  h.settle();
+  assert.equal(db.doc.getText(), "SELECT ");
+  h.assertNotText("keyword");
+});
+
+test("completions list tables and columns by case-insensitive prefix, and exclude an exact match", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.doc.setText("");
+  h.refresh();
+  h.focus("db:editor");
+  h.type("us");
+  h.settle();
+  h.assertText("users", "user_id", "table", "column");
+  h.type("ers");
+  h.settle();
+  h.assertNotText("table");
+});
+
+test("Escape closes the completions popup without changing the text", () => {
+  const db = app();
+  const h = harness(db.app);
+  db.doc.setText("");
+  h.refresh();
+  h.focus("db:editor");
+  h.type("ord");
+  h.settle();
+  h.assertText("orders");
+  h.press("Escape");
+  h.settle();
+  h.assertNotText("table");
+  assert.equal(db.doc.getText(), "ord");
+});
+
 // A bare "q"/"Escape" is the App framework's own default quit key,
 // checked only when onEvent's return value isn't literally `true`
 // (js/app/runtime.ts's `_handle`). The editor and terminal are

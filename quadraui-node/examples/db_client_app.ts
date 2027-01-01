@@ -480,6 +480,16 @@ const EXPORT_RUN_TICKS = 5;
 const PERF_RUN_TICKS = 7;
 /** The single toast id every `_pushToast` call shows (a newer toast replaces the open one). */
 const TOAST_ID = "db:toast";
+const COMPLETIONS_ID = "db:completions";
+const COMPLETION_LIMIT = 8;
+const COMPLETION_KEYWORDS = ["SELECT", "FROM", "WHERE", "ORDER", "LIMIT"];
+/** Approximate top-left of the editor text area, in the host's own units (cells on a terminal). */
+const COMPLETIONS_ORIGIN = { x: 30, y: 4 };
+
+interface CompletionCandidate {
+  label: string;
+  detail: "keyword" | "table" | "column";
+}
 
 /** `mock_next_run_ms`: loosely orbits the trailing average, deterministic in the history length. */
 function mockNextRunMs(history: PerfRun[]): number {
@@ -1104,6 +1114,10 @@ class DbClientApp {
   sidebarViewMode: "Tree" | "Grid" = "Tree";
 
   doc = new Document("SELECT * FROM users;", "vscode", "sql");
+  /** The candidates behind the open completions popup, indexed like its rows. */
+  completionItems: CompletionCandidate[] = [];
+  /** True while an accepted completion edits the document, so its own edits don't reopen the popup. */
+  private acceptingCompletion = false;
   /** Whether each multi-statement section is collapsed. */
   multiCollapsed: boolean[] = MULTI_QUERY_RESULT_SETS.map(() => false);
 
@@ -1447,6 +1461,91 @@ class DbClientApp {
 
   private _afterEdit(): void {
     if (this.autoRun) this._runQuery();
+    if (!this.acceptingCompletion) this._refreshCompletions();
+  }
+
+  // --- completions popup: the untyped "completions" overlay, driven from the
+  // editor's change callback. `db_client_app.rs`'s `completion_candidates`,
+  // `refresh_completions` and `accept_completion`.
+
+  /** The identifier characters ending at the cursor. */
+  private _currentWord(): string {
+    const before = this.doc.getText().slice(0, this.doc.getCursorOffset());
+    const m = /[A-Za-z0-9_]+$/.exec(before);
+    return m === null ? "" : m[0];
+  }
+
+  /** Up to `COMPLETION_LIMIT` identifiers that extend the current word, each with its kind. */
+  private _completionCandidates(): CompletionCandidate[] {
+    const word = this._currentWord();
+    if (word === "") return [];
+    const needle = word.toLowerCase();
+    const all: CompletionCandidate[] = COMPLETION_KEYWORDS.map((label) => ({ label, detail: "keyword" }));
+    for (const conn of CONNECTIONS) {
+      for (const table of conn.tables) {
+        all.push({ label: table, detail: "table" });
+        for (const [col] of columnsFor(table)) all.push({ label: col, detail: "column" });
+      }
+    }
+    // A column shared by several tables is offered once.
+    const seen = new Set<string>();
+    return all
+      .filter((c) => !seen.has(c.label) && seen.add(c.label))
+      .filter((c) => c.label.toLowerCase().startsWith(needle) && c.label.toLowerCase() !== needle)
+      .slice(0, COMPLETION_LIMIT);
+  }
+
+  private _refreshCompletions(): void {
+    this.completionItems = this.app._focusedId === "db:editor" ? this._completionCandidates() : [];
+    if (this.completionItems.length === 0) {
+      // GAP: `dismissOverlay` closes a completions popup only by the kind
+      // sentinel; its documented "descriptor id" form is a no-op here.
+      this.app.actions.dismissOverlay("completions");
+      return;
+    }
+    const head = this.doc.getSelection().head;
+    // GAP: the app cannot read the editor's painted rect or a caret rect, and
+    // `charWidth`/`lineHeight` are not callable from an event handler, so the
+    // popup sits at a fixed offset from the window origin plus the caret's
+    // line/column in assumed cell metrics rather than beside the real caret.
+    const [cw, lh] = this.pixelHost ? [8, 16] : [1, 1];
+    const anchor = {
+      x: COMPLETIONS_ORIGIN.x * cw + head.col * cw,
+      y: COMPLETIONS_ORIGIN.y * lh + (head.line + 1) * lh,
+    };
+    // GAP: no typed `Completions`/`CompletionItem` descriptor in the bindings,
+    // so the overlay descriptor is an untyped object.
+    this.app.actions.showOverlay(
+      "completions",
+      {
+        id: COMPLETIONS_ID,
+        selected_idx: 0,
+        items: this.completionItems.map((c) => ({
+          label: { spans: [{ text: c.label, fg: null, bg: null }] },
+          detail: { spans: [{ text: c.detail, fg: null, bg: null }] },
+        })),
+      },
+      anchor,
+    );
+  }
+
+  /** Replaces the typed prefix with candidate `idx` and a trailing space. */
+  private _acceptCompletion(idx: number): void {
+    const item = this.completionItems[idx];
+    this.completionItems = [];
+    if (item === undefined) return;
+    // GAP: `Document` has no replace-range, so the prefix is deleted with one
+    // synthesized Backspace per character before the replacement is pasted.
+    this.acceptingCompletion = true;
+    try {
+      const backspace = { KeyPressed: { key: { Named: "Backspace" }, modifiers: { shift: false, ctrl: false, alt: false, cmd: false }, repeat: false } };
+      for (let n = this._currentWord().length; n > 0; n--) this.doc.handleKey(backspace);
+      this.doc.paste(item.label + " ");
+    } finally {
+      this.acceptingCompletion = false;
+    }
+    this.message = `inserted ${item.label}`;
+    this._afterEdit();
   }
 
   /** `db_client_app.rs`'s `format_sql`: upper-case SQL keywords, collapse whitespace runs. */
@@ -2695,6 +2794,12 @@ class DbClientApp {
       // Terminal is open but this key isn't one of the above (an arrow
       // key, Tab, ...) -- still swallow it so it can't leak through to
       // tree navigation or the default quit-key check.
+      return true;
+    }
+
+    if ("CompletionItemActivated" in obj) {
+      const [id, idx] = obj.CompletionItemActivated as [string, number];
+      if (id === COMPLETIONS_ID) this._acceptCompletion(idx);
       return true;
     }
 

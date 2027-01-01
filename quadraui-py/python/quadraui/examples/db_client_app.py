@@ -147,6 +147,11 @@ TOOLBAR_PX_BUTTON_PADDING = 6
 COMMAND_CENTER_PX_HEIGHT = 34
 TICK_SECONDS = 0.1
 TOAST_SECONDS = 4.0
+COMPLETIONS_ID = "db:completions"
+COMPLETION_LIMIT = 8
+COMPLETION_KEYWORDS = ["SELECT", "FROM", "WHERE", "ORDER", "LIMIT"]
+# Approximate top-left of the editor text area, in the host's own units (cells on a terminal).
+COMPLETIONS_ORIGIN = (30, 4)
 EXPORT_PROGRESS_STEP_PCT = 10
 BENCHMARK_SECONDS = 1.0
 AI_THINKING_SECONDS = 1.0
@@ -927,6 +932,10 @@ class DbClientApp:
 
         # The query tab.
         self.doc = Document("SELECT * FROM users;", keymap="vscode", language="sql")
+        # The (label, detail) candidates behind the open completions popup, indexed like its rows.
+        self.completion_items: List[Tuple[str, str]] = []
+        # True while an accepted completion edits the document, so its own edits don't reopen the popup.
+        self.accepting_completion = False
         self.query_columns: List["WireColumn"] = []
         self.query_rows: List["DataRow"] = []
         self.results_selected = 0
@@ -1177,6 +1186,98 @@ class DbClientApp:
         """The editor's own text changed (typing or pasting)."""
         if self.auto_run:
             self.run_query()
+        if not self.accepting_completion:
+            self.refresh_completions()
+
+    # --- completions popup: the untyped "completions" overlay, driven from the
+    # editor's change callback (`db_client_app.rs`'s `completion_candidates`,
+    # `refresh_completions` and `accept_completion`).
+
+    def current_word(self) -> str:
+        """The identifier characters ending at the cursor."""
+        before = self.doc.get_text()[: self.doc.get_cursor_offset()]
+        end = len(before)
+        start = end
+        while start > 0 and (before[start - 1].isalnum() or before[start - 1] == "_"):
+            start -= 1
+        return before[start:end]
+
+    def completion_candidates(self) -> List[Tuple[str, str]]:
+        """Up to `COMPLETION_LIMIT` identifiers that extend the current word, each with its kind."""
+        word = self.current_word()
+        if not word:
+            return []
+        needle = word.lower()
+        everything: List[Tuple[str, str]] = [(k, "keyword") for k in COMPLETION_KEYWORDS]
+        for conn in CONNECTIONS:
+            for table in conn.tables:
+                everything.append((table, "table"))
+                everything.extend((col, "column") for col, _ in columns_for(table))
+        # A column shared by several tables is offered once.
+        seen: "set[str]" = set()
+        out: List[Tuple[str, str]] = []
+        for label, detail in everything:
+            if label in seen or not label.lower().startswith(needle) or label.lower() == needle:
+                continue
+            seen.add(label)
+            out.append((label, detail))
+        return out[:COMPLETION_LIMIT]
+
+    def refresh_completions(self) -> None:
+        self.completion_items = self.completion_candidates() if self.app._focused_id == "db:editor" else []
+        if not self.completion_items:
+            # GAP: `dismiss_overlay` closes a completions popup only by the kind
+            # sentinel; its documented "descriptor id" form is a no-op here.
+            self.app.actions.dismiss_overlay("completions")
+            return
+        head = self.doc.get_selection()["head"]
+        # GAP: the app cannot read the editor's painted rect or a caret rect, and
+        # `char_width`/`line_height` are not callable from an event handler, so the
+        # popup sits at a fixed offset from the window origin plus the caret's
+        # line/column in assumed cell metrics rather than beside the real caret.
+        cw, lh = (8, 16) if self.pixel_host else (1, 1)
+        x = COMPLETIONS_ORIGIN[0] * cw + head["col"] * cw
+        y = COMPLETIONS_ORIGIN[1] * lh + (head["line"] + 1) * lh
+        # GAP: no typed `Completions`/`CompletionItem` descriptor in the bindings,
+        # so the overlay descriptor is an untyped mapping.
+        self.app.actions.show_overlay(
+            "completions",
+            {
+                "id": COMPLETIONS_ID,
+                "selected_idx": 0,
+                "items": [
+                    {"label": plain(label), "detail": plain(detail)}
+                    for label, detail in self.completion_items
+                ],
+            },
+            (x, y, 0.0, 0.0),
+        )
+
+    def accept_completion(self, idx: int) -> None:
+        """Replaces the typed prefix with candidate `idx` and a trailing space."""
+        item = self.completion_items[idx] if 0 <= idx < len(self.completion_items) else None
+        self.completion_items = []
+        if item is None:
+            return
+        label = item[0]
+        # GAP: `Document` has no replace-range, so the prefix is deleted with one
+        # synthesized Backspace per character before the replacement is pasted.
+        self.accepting_completion = True
+        try:
+            backspace = {
+                "KeyPressed": {
+                    "key": {"Named": "Backspace"},
+                    "modifiers": {"shift": False, "ctrl": False, "alt": False, "cmd": False},
+                    "repeat": False,
+                }
+            }
+            for _ in range(len(self.current_word())):
+                self.doc.handle_key(backspace)
+            self.doc.paste(label + " ")
+        finally:
+            self.accepting_completion = False
+        self.message = f"inserted {label}"
+        self.on_editor_change(self.doc.get_text())
 
     def format_query(self) -> None:
         self.doc.set_text(format_sql(self.doc.get_text()))
@@ -2154,6 +2255,12 @@ class DbClientApp:
             key_mods = key_event.get("modifiers") or {}
             if not (key_mods.get("ctrl") or key_mods.get("cmd")):
                 return self.on_terminal_key(key_event["key"])
+
+        if "CompletionItemActivated" in event:
+            widget_id, idx = event["CompletionItemActivated"]
+            if widget_id == COMPLETIONS_ID:
+                self.accept_completion(idx)
+            return True
 
         if "ContextMenuItemActivated" in event:
             self.on_context_menu_item(event["ContextMenuItemActivated"])
