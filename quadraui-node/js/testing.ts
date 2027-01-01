@@ -156,6 +156,9 @@ const EMPTY_STATE: WidgetState = {
 
 const EVENT_SCOPES: Record<string, string> = {
   tree: "Tree",
+  // A `row_action_tree` is a `tree` plus per-row buttons; its events arrive
+  // as the inner tree's, under the widget's own id.
+  row_action_tree: "Tree",
   data_table: "DataTable",
   list: "List",
   icon_grid: "IconGrid",
@@ -354,11 +357,41 @@ export class Row {
     this.act("toggle");
   }
 
+  /**
+   * The ids of the action buttons this row carries, left to right -- a
+   * `row_action_tree` row's `rowActions`. Empty for a row with none, or
+   * for a widget that has no row actions at all.
+   */
+  get actions(): string[] {
+    const wanted = JSON.stringify(this.path);
+    const entry = (this.widget.descriptor?.row_actions ?? []).find(
+      (candidate: any) => JSON.stringify(candidate.path) === wanted,
+    );
+    return (entry?.actions ?? []).map((action: any) => action.id);
+  }
+
+  /**
+   * Presses this row's action button `actionId`, delivering the same
+   * `TreeEvent::RowAction` a click on the painted button does -- so the
+   * app's `onRowAction(path, actionId)` fires without screen coordinates.
+   * Throws `WidgetNotFoundError` when the row carries no action with that id.
+   */
+  pressAction(actionId: string): void {
+    const actions = this.actions;
+    if (!actions.includes(actionId)) {
+      throw new WidgetNotFoundError(
+        `row ${JSON.stringify(this.text)} of ${this.widget.role} ${this.widget.id} has no action ${JSON.stringify(actionId)}; its actions are ${JSON.stringify(actions)}`,
+      );
+    }
+    this.widget.sendScoped({ RowAction: { path: this.path, action_id: actionId } });
+  }
+
   // Each role renders rows differently and reports them differently: a tree
   // addresses a row by `path` and a flat table/list by `idx`, and each has its
   // own name for "the user opened this". `ROW_EVENTS` is that table.
   private act(verb: string): void {
-    const variant = ROW_EVENTS[this.widget.role]?.[verb];
+    const role = this.widget.role === "row_action_tree" ? "tree" : this.widget.role;
+    const variant = ROW_EVENTS[role]?.[verb];
     if (variant === undefined) {
       throw new TypeError(`a ${JSON.stringify(this.widget.role)} row has no ${JSON.stringify(verb)} action`);
     }
@@ -576,11 +609,18 @@ export class Widget {
       const flat = flattenTreeTableControllerNodes(this.descriptor?.nodes, expanded);
       return flat.map((row, i) => new Row(this, i, row));
     }
-    const rows = this.descriptor?.rows ?? this.descriptor?.items;
+    const source = this.rowSource;
+    const rows = source?.rows ?? source?.items;
     if (rows === undefined) {
       throw new TypeError(`a ${JSON.stringify(this.role)} widget has no rows`);
     }
     return rows.map((row: unknown, i: number) => new Row(this, i, row));
+  }
+
+  // The descriptor that holds this widget's rows and selection: a
+  // `row_action_tree`'s inner `tree`, every other role's own descriptor.
+  private get rowSource(): any {
+    return this.role === "row_action_tree" ? this.descriptor?.tree : this.descriptor;
   }
 
   /** Each row's rendered text, in render order. */
@@ -630,8 +670,9 @@ export class Widget {
    * before indexing into it.
    */
   get selectedRow(): Row | null {
-    if (this.descriptor?.selected_path !== undefined) {
-      const wanted = JSON.stringify(this.descriptor.selected_path);
+    const source = this.rowSource;
+    if (source?.selected_path !== undefined) {
+      const wanted = JSON.stringify(source.selected_path);
       return this.rows.find((row) => JSON.stringify(row.path) === wanted) ?? null;
     }
     if (this.descriptor?.selected_id !== undefined && this.descriptor?.selected_id !== null) {
