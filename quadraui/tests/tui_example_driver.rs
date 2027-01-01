@@ -123,6 +123,8 @@ mod chat_demo;
 mod clipboard_demo;
 #[path = "../examples/common/command_line_selection_demo.rs"]
 mod command_line_selection_demo;
+#[path = "../examples/common/container_chrome.rs"]
+mod container_chrome_ex;
 #[path = "../examples/common/container_click.rs"]
 mod container_click_ex;
 #[path = "../examples/common/context_menu_style_demo.rs"]
@@ -14730,6 +14732,60 @@ fn ribbon_demo_q_exits() {
     let mut driver = TuiDriver::new(RibbonDemo::new(), 100, 10);
     driver.type_char('q');
     assert!(driver.exited(), "'q' should exit the ribbon demo");
+}
+
+// ─── ContainerChromeDemo: `Container::chrome` variants (`tui_container_chrome`) ─
+
+/// Every chrome tile paints its children, the `Group` caption lands on
+/// the tile's border, `s` repaints the `Frame` tile with the selection
+/// background, and `q` exits.
+#[test]
+fn tui_container_chrome_paints_each_variant_and_toggles_selection() {
+    let mut d = TuiDriver::new(container_chrome_ex::ContainerChromeDemo::new(), 80, 12);
+    d.render();
+    for label in [
+        "None",
+        "Fill",
+        "Frame",
+        "Settings",
+        "no chrome",
+        "flat fill",
+        "bordered",
+    ] {
+        assert!(d.screen_contains(label), "{label} missing:\n{}", d.screen());
+    }
+    let (_, caption_y) = d.find("Settings").expect("group caption painted");
+    let (_, body_y) = d.find("captioned").expect("group body painted");
+    assert!(
+        caption_y < body_y,
+        "the Group caption sits on the border above its body:\n{}",
+        d.screen()
+    );
+
+    // The Frame tile's chrome — its fill and border around the
+    // children — sampled over a band around the tile's caption.
+    let (fx, fy) = d.find("Frame").expect("frame caption painted");
+    let (fx, fy) = (fx as u16, fy as u16);
+    let tile_styles = |d: &TuiDriver<container_chrome_ex::ContainerChromeDemo>| {
+        let mut styles = Vec::new();
+        for y in fy.saturating_sub(2)..=fy + 3 {
+            for x in fx.saturating_sub(2)..fx + 10 {
+                styles.push(d.style_at(x, y).map(|s| (s.fg, s.bg)));
+            }
+        }
+        styles
+    };
+    let before = tile_styles(&d);
+    d.type_char('s');
+    d.render();
+    assert_ne!(
+        before,
+        tile_styles(&d),
+        "selecting the Frame tile repaints its chrome in the selection colours"
+    );
+
+    d.type_char('q');
+    assert!(d.exited(), "'q' should exit the chrome demo");
 }
 
 // ─── Gallery: clickable app-layer containers (`tui_container_click`) ──────
