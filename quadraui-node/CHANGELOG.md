@@ -17,6 +17,12 @@ fragment step for this package (that mechanism, and
 ## [Unreleased]
 ### Fixed
 
+- `@quadraui/node/testing` handles a `Tree` with `rowActions` (the
+  `row_action_tree` wire kind): `rows`, `rowTexts`, `row()`, `selectedRow`
+  and every `Row` verb read and act through its inner tree, under the
+  widget's own id. New `Row.actions` lists a row's action ids and
+  `Row.pressAction(id)` delivers `TreeEvent::RowAction` (firing
+  `onRowAction`), throwing `WidgetNotFoundError` for an id the row lacks.
 - `App.showDialog`'s Enter now activates the `is_default` button whenever
   `content` has nothing focusable — before the dialog's first paint and
   after it — instead of being silently swallowed with `onClose` never
