@@ -559,7 +559,7 @@ def test_ctrl_k_gives_the_palette_input_focus_so_typing_works_with_no_click_firs
     h.refresh()
     h.type("ER diagram")
     h.press("Enter")
-    assert db.pane == "er_diagram"
+    assert db.active_tab_kind == "er"
 
 
 def test_the_palette_lists_the_action_set_in_order(dbmod, db, h):
@@ -814,7 +814,7 @@ def open_query_menu_item(h, label):
 
 def test_the_schema_diff_pane_shows_added_removed_and_changed_columns(db, h):
     open_query_menu_item(h, "Compare Schema...")
-    assert db.pane == "schema_diff"
+    assert db.active_tab_kind == "diff"
     h.assert_text("Local Postgres (current)", "proposed")
     h.assert_text("VARCHAR(255)")  # the changed name column
     h.assert_text("updated_at", "metadata")  # the added columns
@@ -842,10 +842,16 @@ def test_compare_schema_with_no_open_table_says_so_instead_of_opening(db, h):
     assert db.message == "open a table before comparing its schema"
 
 
-def test_the_back_button_leaves_the_schema_diff_for_the_query_tab(db, h):
+def test_closing_the_schema_diff_tab_returns_to_the_query_tab_and_the_toolbar_is_hidden_meanwhile(db, h):
     open_query_menu_item(h, "Compare Schema...")
-    h.find(id="db:pane-back").click()
-    assert db.pane is None
+    assert db.active_tab_kind != "query"
+    h.find(id="db:tabs")
+    with pytest.raises(Exception):
+        h.find(id="db:toolbar")
+    db.close_tab(db.active_tab_idx)
+    h.refresh()
+    assert db.open_tabs == ["users"]
+    h.find(id="db:toolbar")
     h.assert_text("SELECT")
 
 
@@ -854,7 +860,7 @@ def test_the_back_button_leaves_the_schema_diff_for_the_query_tab(db, h):
 
 def test_the_performance_pane_shows_a_bar_chart_of_the_initial_runs(db, h):
     open_query_menu_item(h, "Performance")
-    assert db.pane == "performance"
+    assert db.active_tab_kind == "perf"
     h.assert_text("8 runs", "avg 57ms", "last 55ms", "Run benchmark", "ms")
     assert any(ch in h.screen() for ch in "█▇▆▅▄▃▂▁"), h.screen()
 
@@ -897,7 +903,7 @@ def test_the_palettes_open_er_diagram_shows_the_table_cards_and_key_markers(db, 
     h.focus("db:palette")
     h.type("ER diagram")
     h.press("Enter")
-    assert db.pane == "er_diagram"
+    assert db.active_tab_kind == "er"
     h.assert_text("users", "orders", "Reset view", "\U0001f511", "\u21b3")
 
 
@@ -961,11 +967,17 @@ def test_reset_view_restores_the_initial_pan_and_zoom(db, h):
     assert (db.er.pan_x, db.er.pan_y, db.er.zoom) == (4, 4, 1)
 
 
-def test_the_back_button_leaves_the_er_diagram_for_the_query_tab(db, h):
+def test_closing_the_er_diagram_tab_returns_to_the_query_tab_and_the_toolbar_is_hidden_meanwhile(db, h):
     db.open_er_diagram()
     h.refresh()
-    h.find(id="db:pane-back").click()
-    assert db.pane is None
+    assert db.active_tab_kind != "query"
+    h.find(id="db:tabs")
+    with pytest.raises(Exception):
+        h.find(id="db:toolbar")
+    db.close_tab(db.active_tab_idx)
+    h.refresh()
+    assert db.open_tabs == ["users"]
+    h.find(id="db:toolbar")
     h.assert_text("SELECT")
 
 
@@ -1017,11 +1029,17 @@ def test_typing_q_in_the_terminal_does_not_quit(db, h):
     assert h.step() is True
 
 
-def test_the_back_button_leaves_the_terminal_for_the_query_tab(db, h):
+def test_closing_the_terminal_tab_returns_to_the_query_tab_and_the_toolbar_is_hidden_meanwhile(db, h):
     db.open_pane("terminal")
     h.refresh()
-    h.find(id="db:pane-back").click()
-    assert db.pane is None
+    assert db.active_tab_kind != "query"
+    h.find(id="db:tabs")
+    with pytest.raises(Exception):
+        h.find(id="db:toolbar")
+    db.close_tab(db.active_tab_idx)
+    h.refresh()
+    assert db.open_tabs == ["users"]
+    h.find(id="db:toolbar")
     h.assert_text("SELECT")
 
 
@@ -1031,7 +1049,7 @@ def test_the_bottom_panels_terminal_tab_takes_keystrokes_and_shows_the_response(
     h.type("\\dt")
     h.press("Enter")
     h.assert_text("List of relations", "(3 rows)")
-    assert db.pane is None, "the full-pane terminal stays closed"
+    assert db.active_tab_kind == "query", "no terminal workspace tab opens"
     h.click_text("OUTPUT")
     assert db.bottom_tab == "bottom:output"
 
@@ -1081,11 +1099,17 @@ def test_a_multi_statement_section_collapses_from_its_header(dbmod):
     h.assert_text("Result Set 2")
 
 
-def test_the_back_button_leaves_the_multi_statement_pane_for_the_query_tab(db, h):
+def test_closing_the_multi_statement_pane_tab_returns_to_the_query_tab_and_the_toolbar_is_hidden_meanwhile(db, h):
     db.open_pane("multi_query")
     h.refresh()
-    h.find(id="db:pane-back").click()
-    assert db.pane is None
+    assert db.active_tab_kind != "query"
+    h.find(id="db:tabs")
+    with pytest.raises(Exception):
+        h.find(id="db:toolbar")
+    db.close_tab(db.active_tab_idx)
+    h.refresh()
+    assert db.open_tabs == ["users"]
+    h.find(id="db:toolbar")
     h.assert_text("SELECT")
 
 
@@ -1210,3 +1234,22 @@ def test_browse_puts_the_chosen_folder_in_the_export_destination(db, h):
     db.app.show_folder_dialog = lambda title=None, initial_dir=None, *, on_result=None: on_result("/tmp/out")
     h.click_text("[ Browse... ]")
     assert db.export.destination == "/tmp/out"
+
+
+def test_reopening_a_workspace_tab_activates_the_existing_one(db, h):
+    db.open_er_diagram()
+    db.open_table("orders", move_cursor=True)
+    db.open_er_diagram()
+    h.refresh()
+    assert db.open_tabs == ["users", "er", "orders"]
+    assert db.active_tab_idx == 1
+
+
+def test_clicking_tab_labels_switches_between_workspace_and_query_tabs(db, h):
+    db.open_pane("terminal")
+    h.refresh()
+    h.click_text("users\u00d7")
+    assert db.active_tab_kind == "query"
+    h.find(id="db:toolbar")
+    h.click_text("Terminal\u00d7")
+    assert db.active_tab_kind == "term"

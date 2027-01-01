@@ -493,15 +493,20 @@ test("Query > Compare Schema opens the schema diff tab with real added/removed/c
   h.assertText("created_at");
 });
 
-test("the Back button leaves the schema diff tab for the main view", () => {
+test("schema diff tab is a workspace tab: the toolbar is hidden, and closing the tab returns to the query", () => {
   const db = app();
   const h = harness(db.app);
-  h.clickText("Query");
-  h.clickText("Compare Schema...");
+  db["_openSchemaDiff"]();
+  h.refresh();
   assert.ok(db.schemaDiffOpen);
-  h.find({ id: "db:pane-back" }).click();
+  h.assertText("Diff: users");
+  assert.throws(() => h.find({ id: "db:toolbar", role: "toolbar" }), "the query toolbar must be hidden on a non-query tab");
+  db["_closeTab"](db.activeTabIdx);
+  h.refresh();
   assert.equal(db.schemaDiffOpen, false);
-  h.assertText("SELECT"); // back to the SQL editor
+  assert.deepEqual(db.openTabs, ["users"]);
+  h.find({ id: "db:toolbar", role: "toolbar" });
+  h.assertText("SELECT");
 });
 
 // --- performance tab: real Chart (Bar) content from mock query timings -------
@@ -623,13 +628,19 @@ test("Reset view restores the ER diagram's initial pan and zoom", () => {
   assert.deepEqual([db.erPanX, db.erPanY, db.erZoom], [4, 4, 1]);
 });
 
-test("the Back button leaves the ER diagram for the main view", () => {
+test("ER diagram is a workspace tab: the toolbar is hidden, and closing the tab returns to the query", () => {
   const db = app();
   const h = harness(db.app);
   db["_openErDiagram"]();
   h.refresh();
-  h.find({ id: "db:pane-back" }).click();
+  assert.ok(db.erDiagramOpen);
+  h.assertText("ER Diagram");
+  assert.throws(() => h.find({ id: "db:toolbar", role: "toolbar" }), "the query toolbar must be hidden on a non-query tab");
+  db["_closeTab"](db.activeTabIdx);
+  h.refresh();
   assert.equal(db.erDiagramOpen, false);
+  assert.deepEqual(db.openTabs, ["users"]);
+  h.find({ id: "db:toolbar", role: "toolbar" });
   h.assertText("SELECT");
 });
 
@@ -658,13 +669,19 @@ test("Backspace edits the terminal's own input line before Enter submits it", ()
   h.assertText("You are using psql");
 });
 
-test("the Back button leaves the terminal for the main view", () => {
+test("terminal is a workspace tab: the toolbar is hidden, and closing the tab returns to the query", () => {
   const db = app();
   const h = harness(db.app);
   db["_openTerminal"]();
   h.refresh();
-  h.find({ id: "db:pane-back" }).click();
+  assert.ok(db.terminalOpen);
+  h.assertText("Terminal");
+  assert.throws(() => h.find({ id: "db:toolbar", role: "toolbar" }), "the query toolbar must be hidden on a non-query tab");
+  db["_closeTab"](db.activeTabIdx);
+  h.refresh();
   assert.equal(db.terminalOpen, false);
+  assert.deepEqual(db.openTabs, ["users"]);
+  h.find({ id: "db:toolbar", role: "toolbar" });
   h.assertText("SELECT");
 });
 
@@ -686,13 +703,19 @@ test("Query > Multi-Statement Results shows all three independent result sets", 
   );
 });
 
-test("the Back button leaves the multi-statement tab for the main view", () => {
+test("multi-statement tab is a workspace tab: the toolbar is hidden, and closing the tab returns to the query", () => {
   const db = app();
   const h = harness(db.app);
   db["_openMultiQuery"]();
   h.refresh();
-  h.find({ id: "db:pane-back" }).click();
+  assert.ok(db.multiQueryOpen);
+  h.assertText("Multi-statement Query");
+  assert.throws(() => h.find({ id: "db:toolbar", role: "toolbar" }), "the query toolbar must be hidden on a non-query tab");
+  db["_closeTab"](db.activeTabIdx);
+  h.refresh();
   assert.equal(db.multiQueryOpen, false);
+  assert.deepEqual(db.openTabs, ["users"]);
+  h.find({ id: "db:toolbar", role: "toolbar" });
   h.assertText("SELECT");
 });
 
@@ -1339,4 +1362,28 @@ test("a question gets a markdown reply after the thinking delay, with chips that
   h.assertText("sequential");
   h.find({ id: "db:ai-chip:0" }).click();
   assert.match(db.doc.getText(), /CREATE INDEX CONCURRENTLY/);
+});
+
+test("reopening a workspace tab activates the existing one instead of adding a second", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openErDiagram"]();
+  db["_openTable"]("orders", true);
+  db["_openErDiagram"]();
+  h.refresh();
+  assert.deepEqual(db.openTabs, ["users", "er", "orders"]);
+  assert.equal(db.activeTabIdx, 1);
+});
+
+test("clicking a workspace tab's label switches to it; clicking a table tab restores the toolbar", () => {
+  const db = app();
+  const h = harness(db.app);
+  db["_openTerminal"]();
+  h.refresh();
+  h.clickText("users×");
+  assert.equal(db.terminalOpen, false);
+  h.find({ id: "db:toolbar", role: "toolbar" });
+  h.assertText("SELECT");
+  h.clickText("Terminal×");
+  assert.ok(db.terminalOpen);
 });
