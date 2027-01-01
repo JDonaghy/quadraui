@@ -87,6 +87,81 @@ mod tui {
         );
     }
 
+    /// A clickable ancestor container, pointer-routed through the real
+    /// `FrameTree` + `TuiDriver` path: `Row(row, clickable)[ Column(column)[
+    /// leaf, fixed to its own single top row ] ]`. A click in the
+    /// column's own gap below the leaf reaches neither the leaf nor the
+    /// `Column` — its `Interactive::handle` always ignores a press — so
+    /// the routing engine's ancestor-bubbling walk offers the press to
+    /// the clickable `Row` enclosing it, which reports it as
+    /// `UiEvent::ContainerClicked` under its own id.
+    struct ClickableRowApp {
+        rect: Rect,
+        events: Vec<UiEvent>,
+    }
+
+    impl ClickableRowApp {
+        fn build(&self) -> Container {
+            let column =
+                Container::new(WidgetId::new("column"), Flow::Column).with_children([Child::new(
+                    leaf("leaf", "X"),
+                )
+                .with_size(quadraui::layout::stack::StackChild {
+                    size: quadraui::SectionSize::Fixed(1),
+                    min: None,
+                    max: None,
+                })]);
+            Container::new(WidgetId::new("row"), Flow::Row)
+                .with_children([Child::new(column)])
+                .with_clickable(true)
+        }
+    }
+
+    impl AppLogic for ClickableRowApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            backend.draw_dyn(self.rect, &self.build(), &());
+        }
+
+        fn frame_tree(&self, _area: ()) -> quadraui::FrameTree {
+            let mut tree = quadraui::FrameTree::new();
+            tree.push(WidgetId::new("row"), self.rect, Box::new(self.build()));
+            tree
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            self.events.push(event);
+            Reaction::Continue
+        }
+    }
+
+    #[test]
+    fn tui_a_clickable_container_answers_a_press_its_child_ignores() {
+        let mut driver = TuiDriver::new(
+            ClickableRowApp {
+                rect: Rect::new(0.0, 0.0, 20.0, 6.0),
+                events: Vec::new(),
+            },
+            20,
+            6,
+        );
+
+        // Below the leaf's own fixed top row, inside the column's gap.
+        driver.click(1.0, 4.0);
+
+        assert_eq!(
+            driver.app().events,
+            vec![UiEvent::ContainerClicked {
+                container: WidgetId::new("row"),
+                button: quadraui::MouseButton::Left,
+                double_click: false,
+            }],
+            "the clickable Row must answer the press its Column ignored:\n{}",
+            driver.screen()
+        );
+    }
+
     /// `Chrome::Group`'s caption lands in the top border and the child
     /// still paints inside the content rect the border/padding carve
     /// out of it — the acceptance bar's "chrome paints before children
