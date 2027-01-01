@@ -5469,6 +5469,52 @@ pub(crate) mod native_surface_paint {
             );
         }
 
+        /// The wire-path twin of the tests above: a `ToolbarButton`
+        /// decoded from the exact JSON shape a Python/JS caller sends
+        /// (`"size": "Normal"`, `spec.icon` carrying `glyph`/`fallback`/
+        /// `image` keys) paints its icon through `surface_draw_image`
+        /// rather than dropping `image` during decode — see
+        /// [`crate::types::Icon`]'s wire-shape doc.
+        #[test]
+        fn normal_spec_action_decoded_from_wire_json_with_image_paints_through_surface_draw_image()
+        {
+            let json = r#"{
+                "Action": {
+                    "id": "tb:view",
+                    "label": "View",
+                    "icon": "\ueb17",
+                    "spec": {
+                        "label": "View",
+                        "size": "Normal",
+                        "icon": {
+                            "glyph": "\ueb17",
+                            "fallback": "V",
+                            "image": {"Bytes": [1, 2, 3]}
+                        }
+                    }
+                }
+            }"#;
+            let button: ToolbarButton = serde_json::from_str(json).unwrap();
+            let bar = Toolbar::new(WidgetId::new("tb")).with_buttons(vec![button]);
+            let (_, surface) = paint_measured(&bar, None);
+
+            assert!(
+                surface
+                    .images
+                    .iter()
+                    .any(|(_, s)| *s == crate::ImageSource::Bytes(vec![1, 2, 3])),
+                "a Normal action decoded from wire JSON with an image-backed \
+                 spec icon must paint through surface_draw_image; images were {:?}",
+                surface.images,
+            );
+            assert!(
+                !surface.text_runs.iter().any(|(_, t, _)| t == "V"),
+                "an image-backed icon decoded from wire JSON must not also paint \
+                 its glyph/fallback as a text run; text runs were {:?}",
+                surface.text_runs,
+            );
+        }
+
         /// Hover/pressed state reaches the shared `Button` path's own
         /// tint, not just this module's own highlight pill — pressed
         /// wins over the plain `Primary` resting colour
