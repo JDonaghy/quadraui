@@ -2863,8 +2863,11 @@ class DbClientApp {
     }
 
     if ((this.terminalOpen || this.bottomTab === BOTTOM_TERMINAL_TAB) && "KeyPressed" in obj) {
-      const key = (obj as { KeyPressed: { key: { Char?: string; Named?: string } } }).KeyPressed.key;
-      if (typeof key.Char === "string") {
+      const kp = (obj as { KeyPressed: { key: { Char?: string; Named?: string }; modifiers?: { ctrl?: boolean; cmd?: boolean } } })
+        .KeyPressed;
+      const key = kp.key;
+      // A chord (Ctrl/Cmd+letter) that is not a shortcut is not text.
+      if (typeof key.Char === "string" && kp.modifiers?.ctrl !== true && kp.modifiers?.cmd !== true) {
         this.terminalInput += key.Char;
         return true;
       }

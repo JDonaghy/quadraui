@@ -109,8 +109,6 @@ Found and fixed:
 
 Known and not fixed here:
 - The TUI draws Nerd Font icon glyphs when the OS guess says fonts are available (as the Rust app does); a terminal without a Nerd Font shows blanks where icons go.
-- Buttons inside a toolbar group have no gap between them on a pixel host ("Run" butts against "Auto-run"), and the play icon sits tight against its pill's edge: the library has no inter-item spacing (#3394).
-- The overflow menu is anchored at the top of the main content, not under the chevron (the event carries no position).
 - The Python shell and the ER drag were not run in a real window; only the Node app was.
 
 ## 6. Python-specific things to check first
