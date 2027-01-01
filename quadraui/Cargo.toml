@@ -1217,6 +1217,11 @@ path = "examples/tui_context_menu_style.rs"
 required-features = ["tui"]
 
 [[example]]
+name = "tui_context_menu_anchor"
+path = "examples/tui_context_menu_anchor.rs"
+required-features = ["tui"]
+
+[[example]]
 name = "msv_multi_tree"
 path = "examples/msv_multi_tree.rs"
 required-features = ["tui"]
