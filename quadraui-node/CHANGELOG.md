@@ -15,6 +15,12 @@ fragment step for this package (that mechanism, and
 `quadraui/src/**`).
 
 ## [Unreleased]
+### Fixed
+
+- `App.showDialog`'s Enter now activates the `is_default` button even when
+  `content` has nothing focusable, or when Enter arrives before the
+  dialog has ever painted — previously it was silently swallowed with
+  `onClose` never called.
 
 ## [0.27.0] - 2026-12-31
 ### Added

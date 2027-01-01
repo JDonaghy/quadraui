@@ -1070,13 +1070,15 @@ fn release_content_focus(backend: &mut dyn Backend, content: &LayoutContent) {
 ///
 /// Precedence: a click on a dialog button resolves it; Enter/Space on a
 /// keyboard-focused button does the same; every other input event routes
-/// into the content subtree first ([`LayoutContent::dispatch`]), and an
-/// Escape the subtree had no use for resolves the dialog to its
-/// cancel/default button. Any input event none of that claims is still
-/// swallowed — this is a modal, so a click outside it or a key with no
-/// meaning must not reach the tree painted underneath — while every
-/// non-input event ([`LayoutDialogOutcome::Ignored`]) keeps flowing to the
-/// app's own handler.
+/// into the content subtree first ([`LayoutContent::dispatch`]); an Escape
+/// the subtree had no use for resolves the dialog to its cancel/default
+/// button, and an Enter the subtree had no use for — including when the
+/// subtree has no focusable leaf at all — resolves it to its default
+/// button. Any input event none of that claims is still swallowed — this
+/// is a modal, so a click outside it or a key with no meaning must not
+/// reach the tree painted underneath — while every non-input event
+/// ([`LayoutDialogOutcome::Ignored`]) keeps flowing to the app's own
+/// handler.
 fn dispatch_layout_dialog(
     dialog: &LayoutDialog,
     event: &UiEvent,
@@ -1128,6 +1130,17 @@ fn dispatch_layout_dialog(
             }
             if matches!(key, Key::Named(NamedKey::Escape)) {
                 if let Some(id) = dialog.cancel_or_default_button_id() {
+                    return LayoutDialogOutcome::Resolved(id);
+                }
+            }
+            // Enter with no button focused and nothing in the content
+            // subtree claiming it (including a subtree with no focusable
+            // leaf at all) still resolves the dialog, to its own default
+            // button — the same fallback `Escape` gets above, but to
+            // `default_button_id` rather than `cancel_or_default_button_id`
+            // since this is the accept path, not the cancel one.
+            if matches!(key, Key::Named(NamedKey::Enter)) {
+                if let Some(id) = dialog.dialog.default_button_id().copied() {
                     return LayoutDialogOutcome::Resolved(id);
                 }
             }
@@ -8828,6 +8841,116 @@ mod tests {
             bg, page_bg,
             "sanity check: the sampled cell must not merely coincide with \
              the page background"
+        );
+    }
+
+    /// Enter dispatched right after [`InteractionEngine::open_layout_dialog`],
+    /// with no render in between (`step_driver`'s own "events already
+    /// queued" branch never renders before dispatching — see its doc),
+    /// still resolves the dialog to its default button even though the
+    /// content has nothing focusable (a `TextDisplay` with no scrollbar)
+    /// and the dialog's own button row has never been painted, so
+    /// `button_stops` is still empty and no keyboard focus has been seeded
+    /// onto anything. [`LayoutContent::dispatch`]'s `KeyPressed` arm
+    /// answers `None` (nothing focused at all), and the fallback below that
+    /// (mirroring Escape's own cancel/default fallback) must still catch it
+    /// rather than swallowing the key.
+    #[test]
+    fn enter_on_a_layout_dialog_with_no_focusable_content_resolves_the_default_button() {
+        use quadraui::{DialogButton, Key, NamedKey, StyledText};
+
+        use super::DialogContentSize;
+
+        let content = LayoutNode::Leaf(LayoutLeaf {
+            id: "message".to_string(),
+            descriptor: LeafDescriptor::Widget {
+                kind: "text_display",
+                widget: Rc::new(TextDisplay {
+                    id: WidgetId::new("message"),
+                    lines: vec![TextDisplayLine {
+                        spans: vec![StyledSpan::plain("hi")],
+                        decoration: Default::default(),
+                        timestamp: None,
+                    }],
+                    scroll_offset: 0,
+                    items_window: None,
+                    auto_scroll: false,
+                    max_lines: 0,
+                    has_focus: false,
+                    title: None,
+                    show_scrollbar: false,
+                }),
+            },
+        });
+        let dialog = quadraui::Dialog {
+            id: WidgetId::new("dialog:confirm"),
+            title: StyledText::plain("Close this window?"),
+            body: Vec::new(),
+            buttons: vec![
+                DialogButton {
+                    id: WidgetId::new("cancel"),
+                    label: "Cancel".to_string(),
+                    is_default: false,
+                    is_cancel: true,
+                    tint: None,
+                    spec: None,
+                },
+                DialogButton {
+                    id: WidgetId::new("ok"),
+                    label: "OK".to_string(),
+                    is_default: true,
+                    is_cancel: false,
+                    tint: None,
+                    spec: None,
+                },
+            ],
+            severity: None,
+            vertical_buttons: false,
+            table: None,
+            input: None,
+        };
+
+        let logic = MinimalLogic {
+            button: Button::new(WidgetId::new("go"), "Go"),
+            engine: InteractionEngine::new(),
+            sink: RefCell::new(RecordingSink::default()),
+        };
+        let mut driver = TuiDriver::new(logic, 60, 24);
+        driver.render();
+        {
+            let (backend, app) = driver.parts_mut();
+            app.engine
+                .open_layout_dialog(dialog, content, DialogContentSize::default(), backend);
+        }
+
+        // No render between opening the dialog and this Enter: the
+        // dialog's chrome has never been painted, so `button_stops` is
+        // still empty and nothing has been focused yet.
+        driver.dispatch(UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Enter),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        });
+        {
+            let dispatched = &driver.app().sink.borrow().dispatched;
+            assert!(
+                dispatched.iter().any(|(ev, _)| matches!(
+                    ev,
+                    UiEvent::MessageDialogResolved(id) if *id == WidgetId::new("ok")
+                )),
+                "Enter should resolve the dialog to its default button \
+                 when the content has nothing focusable: {:?}",
+                dispatched
+            );
+        }
+        let (backend, app) = driver.parts_mut();
+        assert!(
+            !app.engine.layout_dialog_open(),
+            "resolving the dialog on Enter must close it"
+        );
+        assert!(
+            backend.modal_stack_handle().borrow().top().is_none(),
+            "closing the dialog must pop its ModalStack entry"
         );
     }
 
