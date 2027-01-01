@@ -1844,7 +1844,18 @@ pub(crate) mod native_surface_paint {
     /// an image-backed icon, so the reserved box is still a sensible
     /// size even though no text is actually measured against the
     /// surface's codicon-font fallback chain for it.
-    fn paint_icon(surface: &mut dyn PaintSurface, rect: Rect, icon: &Icon, color: Color) {
+    ///
+    /// `pub(crate)`: [`crate::primitives::toolbar`]'s own
+    /// `ButtonSize::Large` stacked-content painter calls through here
+    /// too, so a toolbar `Action`'s image-backed icon paints through the
+    /// same decode path a `Normal`-size one already does via [`paint`]
+    /// below, instead of a second glyph-only copy.
+    pub(crate) fn paint_icon(
+        surface: &mut dyn PaintSurface,
+        rect: Rect,
+        icon: &Icon,
+        color: Color,
+    ) {
         match &icon.image {
             Some(source) => {
                 let image = Image {
