@@ -2880,7 +2880,13 @@ pub(crate) fn large_stacked_content<'a>(
 /// carries a decoded [`crate::types::Icon::image`] — `None` for an
 /// ordinary glyph-only icon, so the caller keeps painting
 /// [`large_stacked_content`]'s text run exactly as before.
-/// `native_surface_paint::paint_large_action` is the one caller.
+/// `native_surface_paint::paint_large_action` is the one caller, so it
+/// shares that module's feature gate.
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
 pub(crate) fn large_stacked_icon_image<'a>(
     icon: Option<&str>,
     spec: &'a crate::primitives::button::ButtonSpec,
