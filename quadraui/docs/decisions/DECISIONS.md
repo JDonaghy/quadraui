@@ -3464,3 +3464,119 @@ smallest change that makes that cost visible before a fifth variant lands?
   that has no existing primitive to compose) — that needs the worked
   examples a later phase collects, not a guess made pinning the first
   ratchet.
+
+## D-041 — The container model, runtime recursion, popup content and adapt policy (epic #4114)
+
+**Status:** Decided. Covers the design `needs-design` (D-040) gates for
+issues #4120, #4121, #4122 (runtime recursion), #4107 (live popup
+content) and #4109 (adaptation). Each of those issues implements one
+slice of this record; none of them re-opens the questions settled here.
+
+**Date:** 2026-12-31.
+
+### Question
+
+D-040 pinned the symptom (one-off child-kind variants) but left the cure
+open: what is the general container that `ToolbarButton`, `FieldKind`,
+`SectionBody` and `SidebarBody` should have composed instead, how does
+the runtime route events through an arbitrarily nested tree of such
+containers, how does a popup's content join that tree instead of staying
+owner-only, and how does a container answer "not enough room" without
+every composite inventing its own overflow menu?
+
+### Decision
+
+1. **The model.** `Container` (laid out along `Flow::Row`/`Flow::Column`/
+   `Flow::Grid`; chrome `None`/`Fill`/`Frame`/`Group`, per D-040's
+   Phase 0 work) is a widget that holds any `DynWidget` to any depth — a
+   container of containers is an ordinary case, not a special one.
+   `DynWidget::children()` is the one way a widget exposes children to a
+   generic caller; it is defaulted to empty, so adding it is not a
+   breaking change per `docs/PRIMITIVE_RULES.md` rule 8, and every
+   widget that actually has children (starting with `Container`)
+   overrides it.
+2. **Runtime recursion.** The runtime expands `children()` recursively
+   when it builds a frame's routing structure, so each descendant —
+   however deeply nested — becomes an ordinary `FrameTreeNode` with
+   its own id, rect and state slot; `FrameTree` gains an internal parent
+   index to support this. `FrameTree::hit` answers the *deepest*
+   node under a point. An event the deepest node's `Interactive::handle`
+   ignores bubbles outward to each ancestor container in turn, then to
+   the app — generalising the innermost-clickable-container rule that
+   already produces `UiEvent::ContainerClicked` so it applies at any
+   depth, not just one container level. A child's own event is reported
+   as its own `UiEvent` under its own id; the runtime never re-wraps it
+   in a parent-specific event (no `ToolbarEvent::Combo*`-style
+   duplication for a nested container — that shape is exactly what
+   D-040 rejects). Focus stops, the a11y tree, the painted hit record
+   (`primitive::painted_hit`) and mouse capture all walk the same
+   expanded tree; none of them gets its own parallel traversal. A caller
+   using the flat `FrameTree::push` entry point (no nested
+   `children()`) sees no behaviour change — recursion is additive over
+   the existing flat case.
+3. **Live popup content.** `PopupRouting` gains a `content` field
+   (`PopupRouting::Content`, default `Owner`) naming who the popup's
+   content belongs to. A popup opened with content other than `Owner`
+   roots a subtree with its own focus scope, reachable from the main
+   frame tree the same way any other nested container is, rather than
+   being painted and routed as an opaque owner-drawn surface. The owner
+   still receives `RoutedEvent::PopupDismissed` when the popup
+   closes, regardless of which routing is in effect — this field changes
+   *where the content's events go while open*, not who learns the popup
+   closed.
+4. **Adaptation.** A container that cannot fit all of its children at
+   their natural size degrades instead of overflowing silently or
+   panicking: `LayoutCtx` gains a `density` the host can set (e.g.
+   "compact" for a narrow TUI pane), each child can carry a layout
+   priority so the container sheds the lowest-priority child first, and
+   an `Overflow::Menu` policy collapses shed children into a popup menu
+   rather than dropping them. The container's `layout()` reports what it
+   did through an `AdaptReport` (with a `floor_reached` flag for "even
+   the floor size doesn't fit") so a host can react — e.g. show a
+   scrollbar — instead of the container silently clipping. A container
+   with `Overflow::Menu` active exposes `menu_projection()`: the
+   read-only view of "what's currently in the overflow menu" that the
+   popup content from decision 3 renders, so the overflow menu is an
+   ordinary popup-content subtree, not a second paint path.
+5. **Limits.** This record does not add baseline alignment across
+   widgets, animation, or a general constraint-based layout solver —
+   D-040 already drew that boundary for `quadraui::layout`, and nothing
+   here reopens it. The existing composites built as presets over this
+   model — `Toolbar`, `Form`, `StatusBar` — are not rebased onto
+   `Container` by this epic; they keep their current shape until a
+   separate issue migrates each one.
+6. **Alternatives rejected.**
+   - A container whose `Interactive::handle` forwards events to its
+     children by hand, the way `compose::Ribbon` already does: rejected
+     because every composite that does this reimplements hover, focus
+     and popup routing inside itself instead of once in the runtime —
+     exactly the duplication *The widget contract* and this file's
+     review gate forbid.
+   - A `ToolbarButton::Widget(Box<dyn DynWidget>)` variant, hosting an
+     arbitrary child widget as one more enum arm: rejected because
+     `ToolbarButton` derives `PartialEq`, `Serialize` and `JsonSchema`,
+     none of which `Box<dyn DynWidget>` can support, and because it is
+     exactly the one-off child-kind variant shape D-040 pins against.
+
+### Why
+
+- Expanding `children()` in the runtime (rather than leaving each
+  composite to route its own children) is the one-implementation
+  version of recursion: hit-testing, focus, the a11y tree and the
+  painted record all already walk `FrameTree`, so teaching `FrameTree`
+  to expand children once means every one of those consumers gets nested
+  containers for free instead of needing its own nested-aware rewrite.
+- Bubbling an unhandled event outward (rather than requiring a container
+  to pre-declare which events it wants) keeps a leaf widget's
+  `Interactive::handle` unaware of how deeply it is nested — the same
+  property flat `FrameTree::push` already has for one level, generalised
+  instead of replaced.
+- Popup content defaulting to `Owner` means every existing popup caller
+  keeps today's behaviour with no change; `Content` is opt-in for the
+  callers in #4107 that specifically need live, routable content instead
+  of an owner-rendered surface.
+- `menu_projection()` reusing the popup-content subtree from decision 3
+  (rather than a bespoke overflow-menu paint path) is the same
+  "build from its parts" rule this file's north star states: an overflow
+  menu is a popup whose content happens to be the shed children, not a
+  new primitive.
