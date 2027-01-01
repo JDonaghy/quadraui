@@ -28,7 +28,10 @@ function newHarness(extra: Record<string, unknown> = {}) {
 test("ShellApp + harness: WindowClose with no onWindowClose handler ends the run", () => {
   const h = newHarness();
   h.qui.pushEvent("WindowClose");
-  assert.equal(h.step(), false);
+  // `h.step()` just forwards to `h.qui.step()` -- assert on the underlying
+  // native call too, pinning the exact contract a consumer's own harness
+  // calls through.
+  assert.equal(h.qui.step(), false);
 });
 
 test("ShellApp + harness: an onWindowClose handler returning true vetoes the close", () => {
@@ -55,4 +58,33 @@ test("ShellApp + harness: an onWindowClose handler returning nothing ends the ru
   h.qui.pushEvent("WindowClose");
   assert.equal(h.step(), false);
   assert.equal(called, 1);
+});
+
+// A shell op (`app.shell.showPanel`/`setSidebarVisible`/etc.) only queues a
+// request, applied by the adapter on the next event or tick -- the same
+// dispatch `WindowClose` itself rides through. An unvetoed close must still
+// end the run even with one of these queued, never get turned back into a
+// redraw by the panel/tab/shell-op application that happens after
+// `onWindowClose` runs.
+test("ShellApp + harness: a queued shell op does not turn an unvetoed WindowClose into a redraw", () => {
+  const h = newHarness();
+  h.app.shell.setSidebarVisible(false);
+  h.qui.pushEvent("WindowClose");
+  assert.equal(h.step(), false);
+});
+
+test("ShellApp + harness: a queued shell op still redraws when onWindowClose vetoes the close", () => {
+  let called = 0;
+  const h = newHarness({
+    onWindowClose: () => {
+      called += 1;
+      return true;
+    },
+  });
+  h.app.shell.setSidebarVisible(false);
+  h.qui.pushEvent("WindowClose");
+  assert.equal(h.step(), true);
+  assert.equal(called, 1);
+  h.refresh();
+  h.assertNotText("FILES");
 });
