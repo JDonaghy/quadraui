@@ -92,7 +92,7 @@ use quadraui_editor::{Document, DocumentId, EditorHost, VimKeymap, VsCodeKeymap}
 use quadraui_editor::{Editor as Session, GitLineStatus as EdGitLineStatus, Keymap};
 use quadraui_editor::{UndoKind, View as SessionView, ViewId};
 #[cfg(feature = "syntax")]
-use quadraui_syntax::{Syntax, SyntaxLanguage};
+use quadraui_syntax::{Syntax, SyntaxLanguage, SyntaxReparseOutcome};
 use quadraui_text::{
     Edit, EditError, Effect, Key as TextKey, Modifiers as TextModifiers, Pos, Range, RegisterStore,
     Selection, Selections, TextBuffer,
@@ -907,13 +907,78 @@ impl EditorWidget {
     /// overrides this when both are set.
     #[cfg(feature = "syntax")]
     pub fn with_language(self, language: SyntaxLanguage) -> Self {
+        self.with_syntax(Syntax::new_for_language(language))
+    }
+
+    /// [`Self::with_language`], attaching a caller-built [`Syntax`]
+    /// directly instead of one this widget default-constructs — for a
+    /// host that wants a non-default
+    /// [`Syntax::set_parse_budget`]/[`Syntax::set_parse_clock`] (a test
+    /// needing a deterministic budget, say) or a custom highlight query
+    /// ([`Syntax::new_for_language_with_query`]).
+    #[cfg(feature = "syntax")]
+    pub fn with_syntax(self, syntax: Syntax) -> Self {
         let doc_id = self.session_view().map(|v| v.document());
         if let Some(doc_id) = doc_id {
             if let Some(mut doc) = self.doc_mut(doc_id) {
-                doc.attach_syntax(Syntax::new_for_language(language));
+                doc.attach_syntax(syntax);
             }
         }
         self
+    }
+
+    /// Whether this widget's attached [`Syntax`] has a parse that ran out
+    /// of its [`Syntax::parse_budget`] and is waiting to finish —
+    /// [`Syntax::is_stale`], reached through the session's current
+    /// document. Always `false` with no attached `Syntax`
+    /// ([`Self::with_language`]/[`Self::with_syntax`] was never called,
+    /// or the `syntax` feature is off).
+    ///
+    /// Call [`Self::continue_pending_syntax`] from your own idle/tick
+    /// hook while this reports `true` — see
+    /// `docs/EDITOR_WIDGET_EMBEDDING.md`'s "Finishing a parse that ran
+    /// out of budget" for where that hook lives in each of this module's
+    /// embedding shapes.
+    #[cfg(feature = "syntax")]
+    pub fn pending_syntax(&self) -> bool {
+        self.session_view()
+            .and_then(|view| self.doc(view.document()))
+            .and_then(|doc| doc.syntax().map(Syntax::is_stale))
+            .unwrap_or(false)
+    }
+
+    /// Gives a pending parse ([`Self::pending_syntax`]) one more bounded
+    /// slice to finish in — [`Syntax::continue_parse`], reached through
+    /// the session's current document. Returns whether it finished:
+    /// `true` means the highlights a fresh [`Self::descriptor`] builds
+    /// next now catch up to the current text, so the caller should
+    /// repaint; `false` means [`Self::pending_syntax`] is still `true`
+    /// and another call (from the same idle/tick hook) is needed to make
+    /// further progress. A no-op returning `false` with nothing pending.
+    ///
+    /// This never changes the document's text or undo history — a
+    /// continuation finishes parsing text [`Self::pending_syntax`] went
+    /// true applying, it never applies a new edit of its own — so it is
+    /// safe to call on every idle/tick regardless of what else just
+    /// happened to the session.
+    #[cfg(feature = "syntax")]
+    pub fn continue_pending_syntax(&mut self) -> bool {
+        let Some(doc_id) = self.session_view().map(|view| view.document()) else {
+            return false;
+        };
+        let Some(mut doc) = self.doc_mut(doc_id) else {
+            return false;
+        };
+        let Some(syntax) = doc.syntax_mut() else {
+            return false;
+        };
+        if !syntax.is_stale() {
+            return false;
+        }
+        matches!(
+            syntax.continue_parse(),
+            SyntaxReparseOutcome::Full | SyntaxReparseOutcome::Incremental { .. }
+        )
     }
 
     /// Sets the [`Theme`] [`EditorWidget::with_language`] maps syntax
