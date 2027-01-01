@@ -1,14 +1,15 @@
 # db_client port parity: Rust → Node → Python
 
-Running record of what the Rust `db_client_app.rs` (`quadraui/examples/common/`) has that each
-binding port has to catch up to. The Node port is `quadraui-node/examples/db_client_app.ts`; the
-Python port is next and should start from this file instead of re-deriving the list.
+Running record of what the Rust `db_client_app.rs` (`quadraui/examples/common/`) has and where
+each binding port stands. The Node port is `examples/db_client_app.ts` in `@quadraui/node`; the
+Python port is `quadraui/examples/db_client_app.py` in the wheel. Use this file to find which
+quadraui feature each part of the app exercises, instead of re-deriving the list.
 
-The reference is the Electron app at `qu-beekeeper-showcase/electron-reference/`; the plan is
-`~/.claude/plans/keen-petting-lemur.md` (Phases 1-4).
+The UI is modelled on an Electron SQL client kept in the repository at `electron-reference/`
+(not published in any package).
 
-Status key: **done** = in Node on branch `node-db-client-rust-parity`; **gap** = blocked on a
-binding/library gap; **todo** = reachable today, not done yet.
+Status key: **done** = in the port; **gap** = blocked on a binding/library gap; **todo** =
+reachable today, not done yet.
 
 ## 1. Data and content (copy verbatim, they drive every view)
 
