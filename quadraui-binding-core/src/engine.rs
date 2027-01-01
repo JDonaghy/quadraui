@@ -87,14 +87,13 @@ impl LayoutContent {
     /// keyboard focus can be seeded onto one of those when the subtree
     /// itself has no focusable leaf at all.
     ///
-    /// `preferred_extra_stop`, when it names one of `extra_stops`, is the
-    /// one seeded onto in that no-focusable-leaf case instead of
-    /// `extra_stops`' first entry — a layout dialog's default button,
-    /// so a dialog whose content has nothing focusable starts with Enter's
-    /// target already focused, the same way a painted dialog's cancel
-    /// button already answers Escape. Ignored once the subtree has a
-    /// focusable leaf of its own, and by the popover caller, which has no
-    /// buttons to prefer among.
+    /// `preferred_extra_stop`, when it names one of `extra_stops`, is the one
+    /// seeded onto in that no-focusable-leaf case instead of `extra_stops`'
+    /// first entry — a layout dialog's default button, so a dialog whose
+    /// content has nothing focusable starts with Enter's target already
+    /// focused, the same way a painted dialog's cancel button already answers
+    /// Escape. Ignored once the subtree has a focusable leaf of its own, and
+    /// by the popover caller, which has no buttons to prefer among.
     ///
     /// `surface_bg` is the colour the overlay's chrome already filled `area`
     /// with; it is pushed as `Theme::background` while the subtree paints, so
@@ -1037,12 +1036,11 @@ impl LayoutDialog {
     /// this frame's button rects for [`InteractionEngine::tab_stops`].
     /// Returns [`LayoutContent::render`]'s own seeded-leaf result.
     ///
-    /// Passes [`quadraui::Dialog::default_button_id`] as
-    /// [`LayoutContent::render`]'s preferred extra stop, so a content
-    /// subtree with nothing focusable of its own seeds keyboard focus onto
-    /// the default button rather than `visible_buttons`' first entry —
-    /// keeping a painted dialog's Enter answer the same as an unpainted
-    /// one's (`dispatch_layout_dialog`'s own fallback).
+    /// Passes [`quadraui::Dialog::default_button_id`] as [`LayoutContent::render`]'s
+    /// preferred extra stop, so a content subtree with nothing focusable of its own
+    /// seeds keyboard focus onto the default button rather than `visible_buttons`'
+    /// first entry — keeping a painted dialog's Enter answer the same as an
+    /// unpainted one's (`dispatch_layout_dialog`'s own fallback).
     fn render(&self, backend: &mut dyn Backend) -> Option<(WidgetId, Rect, Rc<dyn DynWidget>)> {
         let layout = self.layout(backend);
         let surface_bg = backend.theme().surface_bg;
@@ -1162,12 +1160,11 @@ fn dispatch_layout_dialog(
                     return LayoutDialogOutcome::Resolved(id);
                 }
             }
-            // Enter with no button focused and nothing in the content
-            // subtree claiming it (including a subtree with no focusable
-            // leaf at all) still resolves the dialog, to its own default
-            // button — the same fallback `Escape` gets above, but to
-            // `default_button_id` rather than `cancel_or_default_button_id`
-            // since this is the accept path, not the cancel one.
+            // Enter with no button focused and nothing in the content subtree
+            // claiming it (including a subtree with no focusable leaf at all)
+            // still resolves the dialog, to its own default button — the same
+            // fallback `Escape` gets above, but to `default_button_id` rather
+            // than `cancel_or_default_button_id` since this is the accept path.
             if matches!(key, Key::Named(NamedKey::Enter)) {
                 if let Some(id) = dialog.dialog.default_button_id().copied() {
                     return LayoutDialogOutcome::Resolved(id);
