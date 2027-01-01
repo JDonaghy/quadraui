@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 
 use crate::key::{Key, Modifiers};
-use crate::pos::Pos;
+use crate::pos::{Pos, Range};
 
 /// `#[non_exhaustive]`: an engine-specific effect is a new variant on this
 /// enum (added here, not as a second `Effect`-like enum elsewhere), so every
@@ -77,6 +77,46 @@ pub enum Effect {
     /// single verb, never ex syntax) — `:gd` runs an ex command happening
     /// to be named `gd`, while bare `gd` is one keychord.
     ExCommand(String),
+    /// A session-only fold action for the host's own fold store (never
+    /// persisted alongside a document's saved state — see
+    /// `quadraui_editor::view::View::folds`'s own doc for why): vim's
+    /// `za`/`zA`/`zc`/`zC`/`zo`/`zO`/`zv`/`zR`/`zM`/`zf{motion}`/`zF`/
+    /// `zd`/`zD`/`zE` and VS Code's fold/unfold-at-cursor and
+    /// fold/unfold-all key chords all resolve to one [`FoldAction`] here,
+    /// already
+    /// decided by the engine (which fold, and whether it was open or
+    /// closed) from its own [`crate::Range`]-shaped host query, so the
+    /// host only has to carry the action out, not re-derive it.
+    Fold(FoldAction),
+}
+
+/// [`Effect::Fold`]'s payload — see that variant's own doc for which key
+/// chords produce each one.
+///
+/// `#[non_exhaustive]`: a host-specific fold action is a new variant
+/// here, not a second fold-action-like enum elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FoldAction {
+    /// Opens the fold whose header is `range.start.line` (`zo`; `za`/`zA`
+    /// opening an already-closed fold; VS Code's unfold-at-cursor). With
+    /// `recursive`, also opens every fold nested inside it (`zO`; `zA`'s
+    /// own recursive-open branch).
+    Open { range: Range, recursive: bool },
+    /// Closes the fold spanning `range`, defining it first if it's new
+    /// (`zc`/`zC`; `za`/`zA` closing an already-open fold;
+    /// `zf{motion}`/`zF`'s fold creation; VS Code's fold-at-cursor).
+    Close { range: Range },
+    /// Permanently removes the fold whose header is `range.start.line`
+    /// (`zd`). With `recursive`, also removes every fold nested inside
+    /// it (`zD`).
+    Delete { range: Range, recursive: bool },
+    /// Opens every fold in the view (`zR`).
+    OpenAll,
+    /// Closes every defined fold in the view (`zM`).
+    CloseAll,
+    /// Permanently removes every fold in the view (`zE`).
+    DeleteAll,
 }
 
 impl Effect {
@@ -444,6 +484,40 @@ mod tests {
         assert_eq!(with_args.command_args(), Some(&["f.txt".to_string()][..]));
         assert_eq!(Effect::ExCommand("gd".into()).command_id(), None);
         assert_eq!(Effect::ExCommand("gd".into()).command_args(), None);
+    }
+
+    #[test]
+    fn fold_actions_of_different_shapes_are_not_equal() {
+        let range = Range::at(Pos::new(2, 0));
+        assert_ne!(
+            Effect::Fold(FoldAction::Open {
+                range,
+                recursive: false
+            }),
+            Effect::Fold(FoldAction::Close { range })
+        );
+        assert_ne!(
+            Effect::Fold(FoldAction::Open {
+                range,
+                recursive: false
+            }),
+            Effect::Fold(FoldAction::Open {
+                range,
+                recursive: true
+            })
+        );
+        assert_eq!(
+            Effect::Fold(FoldAction::OpenAll),
+            Effect::Fold(FoldAction::OpenAll)
+        );
+        assert_ne!(
+            Effect::Fold(FoldAction::OpenAll),
+            Effect::Fold(FoldAction::CloseAll)
+        );
+        assert_ne!(
+            Effect::Fold(FoldAction::CloseAll),
+            Effect::Fold(FoldAction::DeleteAll)
+        );
     }
 
     #[test]

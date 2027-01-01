@@ -68,4 +68,6 @@ mod engine;
 mod pairs;
 
 pub use comment::CommentStyleOwned;
-pub use engine::{EditEngine, EnterContext, EnterRule, HostContext, IndentAction, Platform};
+pub use engine::{
+    EditEngine, EnterContext, EnterRule, FoldHooks, HostContext, IndentAction, Platform,
+};

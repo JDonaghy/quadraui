@@ -1,6 +1,6 @@
 [package]
 name = "quadraui-syntax"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -79,7 +79,7 @@ latex = ["dep:codebook-tree-sitter-latex"]
 sql = ["dep:tree-sitter-sequel"]
 
 [dependencies]
-quadraui-text = { version = "0.2.0", path = "../quadraui-text" }
+quadraui-text = { version = "0.2.1", path = "../quadraui-text" }
 tree-sitter = "0.26"
 streaming-iterator = "0.1.9"
 # `Syntax`'s parse-budget clock (`SystemParseClock`): a drop-in

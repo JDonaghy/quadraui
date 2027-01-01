@@ -84,6 +84,10 @@ pub(crate) enum Pending {
     /// (and discarding) that argument before cancelling, same as
     /// `crate::engine::Pending::Swallow`.
     Swallow,
+    /// `z`, waiting for `f` — `zf` folds the selection's line span and
+    /// leaves Visual (`:h v_zf`). Any other key cancels silently, same as
+    /// every other unrecognised Visual chord.
+    Fold,
 }
 
 // ---------------------------------------------------------------------
@@ -624,6 +628,12 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
             }
             return Vec::new();
         }
+        Pending::Fold => {
+            if key == Key::Char('f') {
+                return apply_forced_linewise(engine, buf, ctx, reg, Op::Fold, None);
+            }
+            return Vec::new();
+        }
     }
 
     if let Key::Char(c) = key {
@@ -819,6 +829,7 @@ fn dispatch_visual_key<B: TextBuffer, R: RegisterStore>(
         Key::Char('p') | Key::Char('P') => {
             return paste_over_selection(engine, buf, ctx, reg, named_register)
         }
+        Key::Char('z') => engine.visual_pending = Pending::Fold,
         _ => {}
     }
     Vec::new()
@@ -1736,10 +1747,10 @@ pub(crate) fn block_operator<B: TextBuffer, R: RegisterStore>(
             engine.set_primary_cursor(operator::clamp_cursor_col(buf, Pos::new(top, left)));
         }
         // Visual mode's own `g`-command dispatch (`handle_g_key` above)
-        // never produces `Op::Discard` — an unrecognised Visual `g` command
-        // swallows one key through `Pending::Swallow` directly, not through
-        // this crate's operator grammar.
-        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Format { .. } | Op::Discard => {
+        // never produces `Op::Fold` — Visual's own `zf` arm
+        // (`crate::visual`'s own fold handling) builds the range itself
+        // and never routes through this crate's operator grammar.
+        Op::ShiftLeft | Op::ShiftRight | Op::HostIndent | Op::Format { .. } | Op::Fold => {
             unreachable!()
         }
     }

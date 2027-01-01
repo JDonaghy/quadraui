@@ -29,7 +29,7 @@
 //! crate doesn't interpret either, forward the same bare keychord as
 //! [`quadraui_text::Effect::HostCommand`] instead, a different variant so
 //! a host can tell `:gd<CR>` apart from a bare `gd`. A key sequence this
-//! crate's own grammar has no binding for at all — `zo`, `gt`, `K`, `ZZ`,
+//! crate's own grammar has no binding for at all — `gt`, `K`, `ZZ`,
 //! `gx`, `]c`, a leader key, a Lua mapping — answers
 //! [`quadraui_text::KeyOutcome::Unhandled`] instead, read back through
 //! [`VimEngine::last_key_outcome`] after the call.
@@ -43,7 +43,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use quadraui_text::{
-    CommandId, Edit, Effect, Key, KeyOutcome, ModeId, Modifiers, NamedKey, Pos, Range,
+    CommandId, Edit, Effect, FoldAction, Key, KeyOutcome, ModeId, Modifiers, NamedKey, Pos, Range,
     RegisterStore, Selection, Selections, TextBuffer,
 };
 
@@ -146,11 +146,51 @@ enum ZLanding {
 /// Every method has a default, so a host overrides only the one(s) it
 /// actually has state for.
 pub trait HostHooks: std::fmt::Debug {
-    /// The fold (if any) containing `pos`, as its buffer range — for
-    /// fold-aware motions (`zj`/`zk`, a line-wise motion skipping a closed
-    /// fold). `None` (this trait's default) means no folding.
+    /// The outermost *closed* fold containing `pos`, as its buffer range
+    /// — for fold-aware motions (`j`/`k`, a line-wise motion skipping a
+    /// closed fold) and the `z` commands that act on a closed fold
+    /// (`zo`/`za`/`zA`/`zO`/`zd`/`zD`, `Ctrl-D`/`Ctrl-U`/`H`/`L` crossing
+    /// one). `None` (this trait's default) means no folding.
     fn fold_query(&self, pos: Pos) -> Option<Range> {
         let _ = pos;
+        None
+    }
+
+    /// The innermost *defined* fold (open or closed) containing `pos` —
+    /// `zc`/`zC`/`za`/`zA` closing a fold that's currently open, which
+    /// round-trips to the exact region a matching `zo`/`zf{motion}`
+    /// already defined there rather than rediscovering one. `None` (this
+    /// trait's default) means nothing is defined at `pos` at all.
+    fn fold_def_query(&self, pos: Pos) -> Option<Range> {
+        let _ = pos;
+        None
+    }
+
+    /// Every closed fold containing `pos`, at every nesting level —
+    /// `zv`'s "open enough folds to make this line visible": each entry
+    /// becomes its own open request, since opening one wouldn't change
+    /// what a second call to this same hook reports within one key's
+    /// dispatch (the host hasn't carried out the first open yet). Empty
+    /// (this trait's default) means nothing hides `pos`.
+    fn fold_chain_at(&self, pos: Pos) -> Vec<Range> {
+        let _ = pos;
+        Vec::new()
+    }
+
+    /// The start line of the nearest defined fold beginning strictly
+    /// after `line` (`zj`'s "move down to the start of the next fold").
+    /// `None` (this trait's default) means there is no such fold.
+    fn fold_next_start(&self, line: usize) -> Option<usize> {
+        let _ = line;
+        None
+    }
+
+    /// The end line of the nearest defined fold ending strictly before
+    /// `line` (`zk`'s "move up to the end of the previous fold" — the
+    /// *end*, not the start, is real Vim's own asymmetry with `zj`).
+    /// `None` (this trait's default) means there is no such fold.
+    fn fold_prev_end(&self, line: usize) -> Option<usize> {
+        let _ = line;
         None
     }
 
@@ -378,6 +418,29 @@ impl HostContext {
     /// single read site every fold-aware motion goes through.
     pub(crate) fn resolve_fold_query(&self, pos: Pos) -> Option<Range> {
         self.hooks.as_ref()?.fold_query(pos)
+    }
+
+    /// [`HostHooks::fold_def_query`]'s resolved value, via [`Self::hooks`].
+    pub(crate) fn resolve_fold_def_query(&self, pos: Pos) -> Option<Range> {
+        self.hooks.as_ref()?.fold_def_query(pos)
+    }
+
+    /// [`HostHooks::fold_chain_at`]'s resolved value, via [`Self::hooks`].
+    pub(crate) fn resolve_fold_chain_at(&self, pos: Pos) -> Vec<Range> {
+        self.hooks
+            .as_ref()
+            .map(|hooks| hooks.fold_chain_at(pos))
+            .unwrap_or_default()
+    }
+
+    /// [`HostHooks::fold_next_start`]'s resolved value, via [`Self::hooks`].
+    pub(crate) fn resolve_fold_next_start(&self, line: usize) -> Option<usize> {
+        self.hooks.as_ref()?.fold_next_start(line)
+    }
+
+    /// [`HostHooks::fold_prev_end`]'s resolved value, via [`Self::hooks`].
+    pub(crate) fn resolve_fold_prev_end(&self, line: usize) -> Option<usize> {
+        self.hooks.as_ref()?.fold_prev_end(line)
     }
 
     /// The indent text a new line after `line` starts with: `None` while
@@ -1219,7 +1282,7 @@ impl VimEngine {
     /// [`Self::handle_key_mod_with_registers`] call dispatched was consumed
     /// by a complete command, is still pending on more keys, or matched no
     /// binding in this crate's grammar at all — a host's fallback path for
-    /// running its own bindings (`zo`, `gt`, `K`, `ZZ`, `gx`, `]c`, a
+    /// running its own bindings (`gt`, `K`, `ZZ`, `gx`, `]c`, a
     /// leader key, a Lua mapping, …) for exactly the keys this crate
     /// declined, rather than guessing from an empty effect list (which a
     /// recognised no-op, like `j` at the buffer's last line, also
@@ -2354,8 +2417,7 @@ impl VimEngine {
                     self.mark_unhandled();
                     return Vec::new();
                 }
-                self.handle_z_key(buf, ctx, key, z_count.unwrap_or(1));
-                return Vec::new();
+                return self.handle_z_key(buf, ctx, key, z_count);
             }
             Pending::Swallow => {
                 // An unrecognised argument-shaped continuation (`` d`a ``,
@@ -2394,7 +2456,7 @@ impl VimEngine {
                     );
                 }
                 if let Key::Char(second) = key {
-                    return self.handle_bracket_key(buf, first, second, count);
+                    return self.handle_bracket_key(buf, ctx, first, second, count);
                 }
                 self.mark_unhandled();
                 return Vec::new();
@@ -3174,14 +3236,19 @@ impl VimEngine {
     /// horizontally instead (`count` applies only to `h`/`l`; `H`/`L`
     /// always step half a screen width, same as real Vim), and are a no-op
     /// when `ctx.wrap` is set, matching real Vim's "only works when 'wrap'
-    /// is off" (`:h zh`). Any other key is reported unhandled.
+    /// is off" (`:h zh`). `a`/`A`/`c`/`C`/`o`/`O`/`v`/`R`/`M`/`f{motion}`/
+    /// `F`/`d`/`D`/`E`/`j`/`k` are the fold commands
+    /// ([`Self::fold_toggle`]/[`Self::fold_open`]/[`Self::fold_close`]/
+    /// [`Self::fold_reveal`]/[`Self::fold_delete`]'s own docs). Any other
+    /// key is reported unhandled.
     fn handle_z_key<B: TextBuffer>(
         &mut self,
         buf: &mut B,
         ctx: &HostContext,
         key: Key,
-        count: usize,
-    ) {
+        z_count: Option<usize>,
+    ) -> Vec<Effect> {
+        let count = z_count.unwrap_or(1);
         match key {
             Key::Char('t') => self.scroll_cursor_to(buf, ctx, ZLanding::Top, false),
             Key::Char('z') => self.scroll_cursor_to(buf, ctx, ZLanding::Center, false),
@@ -3206,18 +3273,49 @@ impl VimEngine {
                 self.scroll_left = scroll::scroll_cursor_right_edge(ctx, display_col);
             }
             Key::Char('h' | 'l' | 'H' | 'L' | 's' | 'e') => {}
-            // `zf`: real Vim's fold-create operator, not implemented — its
-            // argument is parsed and discarded through the operator grammar
-            // (`Op::Discard`), so `zfjdd` doesn't leave `j` to move the
-            // cursor before `dd` deletes the wrong line.
+            // `zf{motion}`/`zf{text-object}`: fold-create operator, parsed
+            // through the same motion/text-object grammar `d`/`y`/`c` use
+            // (`operator::Op::Fold`), so `zfapdd` doesn't leave `ap` to
+            // run as an unrelated fresh command. The count typed before
+            // `z` (`2zfj`) is this operator's own count, multiplying with
+            // the motion's own the same way `handle_operator_motion`'s
+            // `Counts { op, motion }` does for every other operator.
             Key::Char('f') => {
                 self.pending = Pending::Operator(operator::Pending {
-                    op: operator::Op::Discard,
-                    count: None,
+                    op: operator::Op::Fold,
+                    count: z_count,
                     register: None,
                     force: None,
                 });
             }
+            // `zF`: folds `count` lines (default 1, a no-op — there's
+            // nothing to hide) from the cursor, with no motion to wait
+            // for (`:h zF`).
+            Key::Char('F') => return self.fold_create_count(buf, count),
+            Key::Char('a') => return self.fold_toggle(buf, ctx, false),
+            Key::Char('A') => return self.fold_toggle(buf, ctx, true),
+            Key::Char('o') => return self.fold_open(ctx, false),
+            Key::Char('O') => return self.fold_open(ctx, true),
+            Key::Char('c') | Key::Char('C') => return self.fold_close(buf, ctx),
+            Key::Char('v') => return self.fold_reveal(ctx),
+            Key::Char('R') => return vec![Effect::Fold(FoldAction::OpenAll)],
+            Key::Char('M') => return vec![Effect::Fold(FoldAction::CloseAll)],
+            Key::Char('E') => return vec![Effect::Fold(FoldAction::DeleteAll)],
+            Key::Char('d') => return self.fold_delete(ctx, false),
+            Key::Char('D') => return self.fold_delete(ctx, true),
+            // `zj`/`zk`: move to the start of the next / end of the
+            // previous defined fold (`:h zj`'s own asymmetry with `zk` —
+            // the *end*, not the start). Vim's own bell-on-failure, read
+            // back by a macro replay to abort, when there's no further
+            // fold to jump to.
+            Key::Char('j') => match ctx.resolve_fold_next_start(self.primary_pos().line) {
+                Some(line) => self.move_to(Pos::new(line, 0)),
+                None => self.command_failed = true,
+            },
+            Key::Char('k') => match ctx.resolve_fold_prev_end(self.primary_pos().line) {
+                Some(line) => self.move_to(Pos::new(line, 0)),
+                None => self.command_failed = true,
+            },
             // See `handle_g_key`'s own matching arm: a mark/register-name
             // continuation swallows its argument, anything else
             // unrecognised (`zm`, …) is a complete two-key chord reported
@@ -3225,23 +3323,135 @@ impl VimEngine {
             Key::Char(c) if is_mark_or_register_shaped(c) => self.pending = Pending::Swallow,
             _ => self.mark_unhandled(),
         }
+        Vec::new()
+    }
+
+    /// `zF`: folds `count` lines total from the cursor (default 1, a
+    /// no-op) — [`Self::handle_z_key`]'s own count-only fold command.
+    fn fold_create_count<B: TextBuffer>(&mut self, buf: &B, count: usize) -> Vec<Effect> {
+        let pos = self.primary_pos();
+        let max_line = buf.line_count().saturating_sub(1);
+        let end = (pos.line + count.saturating_sub(1)).min(max_line);
+        if end <= pos.line {
+            self.command_failed = true;
+            return Vec::new();
+        }
+        vec![Effect::Fold(FoldAction::Close {
+            range: Range::new(Pos::new(pos.line, 0), Pos::new(end, 0)),
+        })]
+    }
+
+    /// `za`/`zA`: toggles the fold at the cursor — opens it
+    /// (`recursive` selects `zA`'s own recursive-open) if it's closed,
+    /// otherwise closes it the same way [`Self::fold_close`] does (`zC`'s
+    /// own doc explains why a recursive close isn't distinguishable from
+    /// a plain one in this crate's fold model, so `zA`'s close branch
+    /// reuses it unchanged).
+    fn fold_toggle<B: TextBuffer>(
+        &mut self,
+        buf: &mut B,
+        ctx: &HostContext,
+        recursive: bool,
+    ) -> Vec<Effect> {
+        let pos = self.primary_pos();
+        if let Some(range) = ctx.resolve_fold_query(pos) {
+            return vec![Effect::Fold(FoldAction::Open { range, recursive })];
+        }
+        self.fold_close(buf, ctx)
+    }
+
+    /// `zo`/`zO`: opens the closed fold at the cursor, recursively for
+    /// `zO`. A no-op, not a failure, when nothing there is closed —
+    /// matching real Vim's own leniency for a target that's already open.
+    fn fold_open(&mut self, ctx: &HostContext, recursive: bool) -> Vec<Effect> {
+        let pos = self.primary_pos();
+        match ctx.resolve_fold_query(pos) {
+            Some(range) => vec![Effect::Fold(FoldAction::Open { range, recursive })],
+            None => Vec::new(),
+        }
+    }
+
+    /// `zc`/`zC`/`za`/`zA`'s close branch: closes the fold *defined* at
+    /// the cursor, open or already closed (closing an already-closed one
+    /// is a harmless no-op — `View::close_fold`'s own idempotence).
+    /// Lifts the cursor to the fold's header when closing it would
+    /// otherwise hide the line the cursor is on. Vim's own bell-on-
+    /// failure when nothing is defined there at all.
+    fn fold_close<B: TextBuffer>(&mut self, buf: &B, ctx: &HostContext) -> Vec<Effect> {
+        let pos = self.primary_pos();
+        let Some(range) = ctx.resolve_fold_def_query(pos) else {
+            self.command_failed = true;
+            return Vec::new();
+        };
+        if pos.line > range.start.line && pos.line <= range.end.line {
+            self.move_to(motion::first_non_blank(buf, range.start.line));
+        }
+        vec![Effect::Fold(FoldAction::Close { range })]
+    }
+
+    /// `zv`: opens every closed fold hiding the cursor, at every nesting
+    /// level — real Vim's "View cursor line" (`:h zv`).
+    fn fold_reveal(&mut self, ctx: &HostContext) -> Vec<Effect> {
+        let pos = self.primary_pos();
+        ctx.resolve_fold_chain_at(pos)
+            .into_iter()
+            .map(|range| {
+                Effect::Fold(FoldAction::Open {
+                    range,
+                    recursive: false,
+                })
+            })
+            .collect()
+    }
+
+    /// `zd`/`zD`: deletes the fold at the cursor, recursively (every fold
+    /// nested inside it too) for `zD` — the closed fold the cursor's line
+    /// is in when there is one, otherwise the innermost defined fold
+    /// containing it (`:h zd`). Vim's own bell-on-failure when there's no
+    /// fold there at all.
+    fn fold_delete(&mut self, ctx: &HostContext, recursive: bool) -> Vec<Effect> {
+        let pos = self.primary_pos();
+        match ctx
+            .resolve_fold_query(pos)
+            .or_else(|| ctx.resolve_fold_def_query(pos))
+        {
+            Some(range) => vec![Effect::Fold(FoldAction::Delete { range, recursive })],
+            None => {
+                self.command_failed = true;
+                Vec::new()
+            }
+        }
     }
 
     /// The key after a `[`/`]` prefix (`first`) in Normal mode, with the
     /// count typed before it: `[[`/`]]` (section), `[(`/`])`/`[{`/`]}`
-    /// (unmatched bracket) and `[m`/`]m` (method start). Every other
-    /// continuation (`[c`/`]c`, `[p`/`]p`, `[%`/`]%`, …) isn't implemented,
-    /// reported unhandled the same way [`Self::handle_z_key`]'s own
-    /// unrecognised continuations are.
+    /// (unmatched bracket), `[m`/`]m` (method start) and `[z`/`]z` (start/
+    /// end of the fold defined at the cursor). Every other continuation
+    /// (`[c`/`]c`, `[p`/`]p`, `[%`/`]%`, …) isn't implemented, reported
+    /// unhandled the same way [`Self::handle_z_key`]'s own unrecognised
+    /// continuations are.
     fn handle_bracket_key<B: TextBuffer + ?Sized>(
         &mut self,
         buf: &B,
+        ctx: &HostContext,
         first: char,
         second: char,
         count: usize,
     ) -> Vec<Effect> {
         let forward = first == ']';
         let pos = self.primary_pos();
+        if second == 'z' {
+            // `[z`/`]z`: start/end of the fold *defined* at the cursor
+            // (open or closed) — `:h [z`.
+            let to =
+                ctx.resolve_fold_def_query(pos)
+                    .map(|range| if forward { range.end } else { range.start });
+            match to {
+                Some(to) => self.move_to(crate::operator::clamp_cursor_col(buf, to)),
+                None => self.command_failed = true,
+            }
+            return Vec::new();
+        }
         let to = match second {
             _ if second == first => {
                 let to = motion::section(buf, pos, count, forward);
@@ -4219,24 +4429,56 @@ mod tests {
         assert!(!engine.has_pending_normal_input());
     }
 
-    /// `zfjdd` — `zf` is Vim's fold-create operator, not implemented here:
-    /// its motion (`j`) is parsed and discarded through the same
-    /// operator-pending grammar `d`/`y`/`c` use (`operator::Op::Discard`),
-    /// never moving the cursor, so the following `dd` deletes the line the
-    /// cursor started on rather than whatever line a stray `j` would have
-    /// moved to.
+    /// `zfjdd` — `zf{motion}` is Vim's fold-create operator
+    /// (`operator::Op::Fold`): `j` resolves the same way `d`/`y`/`c`'s own
+    /// motion grammar does, landing the cursor on the new fold's header
+    /// (the range's own start, unchanged here since the cursor started
+    /// there) and returning an [`Effect::Fold`] for the host to carry
+    /// out. With no host (this test's bare [`HostContext`] has no
+    /// [`HostContext::hooks`]), nothing is actually hidden, so the
+    /// following `dd` deletes only the line the cursor is on, same as it
+    /// would with no fold at all.
     #[test]
-    fn zfj_as_an_unknown_z_command_swallows_its_argument() {
+    fn zfj_creates_a_fold_and_lands_on_its_header() {
         let mut buf = VecBuffer::from_text("abc\ndef");
         let ctx = HostContext::default();
         let mut engine = VimEngine::new();
         engine.handle_key(&mut buf, &ctx, Key::Char('z'));
         engine.handle_key(&mut buf, &ctx, Key::Char('f'));
-        engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('j'));
         assert_eq!(engine.selections().primary().head, Pos::new(0, 0));
+        assert_eq!(
+            effects,
+            vec![Effect::Fold(FoldAction::Close {
+                range: Range::new(Pos::new(0, 0), Pos::new(1, 0)),
+            })]
+        );
         engine.handle_key(&mut buf, &ctx, Key::Char('d'));
         engine.handle_key(&mut buf, &ctx, Key::Char('d'));
         assert_eq!(buf.text(), "def");
+    }
+
+    /// `2zfj` — the count typed before `z` is the fold operator's own
+    /// count (`:h v_zf`'s `[count]z` prefix), multiplying with the
+    /// motion's own the same way every other prefixed operator in this
+    /// file does (`handle_operator_motion`'s `Counts { op, motion }`).
+    /// `zf2jj` already covers the motion carrying its own count; this
+    /// covers the count landing on `z` itself.
+    #[test]
+    fn two_zfj_multiplies_the_prefix_count_into_the_fold_range() {
+        let mut buf = VecBuffer::from_text("abc\ndef\nghi");
+        let ctx = HostContext::default();
+        let mut engine = VimEngine::new();
+        engine.handle_key(&mut buf, &ctx, Key::Char('2'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('z'));
+        engine.handle_key(&mut buf, &ctx, Key::Char('f'));
+        let effects = engine.handle_key(&mut buf, &ctx, Key::Char('j'));
+        assert_eq!(
+            effects,
+            vec![Effect::Fold(FoldAction::Close {
+                range: Range::new(Pos::new(0, 0), Pos::new(2, 0)),
+            })]
+        );
     }
 
     fn ctx_with_window_width(window_width: usize) -> HostContext {
@@ -5448,7 +5690,7 @@ four five",
     /// naming both keys typed, in order, and leave the buffer untouched.
     #[test]
     fn two_key_unimplemented_chords_report_unhandled_with_the_full_sequence() {
-        for (first, second) in [('z', 'o'), ('g', 't'), ('g', 'x')] {
+        for (first, second) in [('z', 'g'), ('g', 't'), ('g', 'x')] {
             let mut buf = VecBuffer::from_text("abc");
             let ctx = HostContext::default();
             let mut engine = VimEngine::new();

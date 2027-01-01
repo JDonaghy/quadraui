@@ -152,13 +152,12 @@ AREA_NOTES = {
         "ex-command grammar at all yet",
     ),
     "fold": (
-        "Non-fold-related fixtures in the same file (plain motions/edits "
-        "that don't depend on a fold actually existing)",
-        "Folding itself (`zf`/`zo`/`zc`/`za`/`zM`/`zR`/`zC`/`zF`/`zj`/"
-        "`zk`/`]z`/`[z`, `'foldmethod'`, an operator or scroll crossing a "
-        "closed fold, "
-        "`:fold`/`:foldclose`/`:folddoopen`/`:folddoclosed`) isn't "
-        "implemented at all",
+        "Manual folds: the `z` fold commands (`zf`/`zF`/`zo`/`zO`/`zc`/"
+        "`zC`/`za`/`zA`/`zv`/`zM`/`zR`/`zd`/`zD`/`zE`/`zj`/`zk`/`[z`/"
+        "`]z`), and motions/operators crossing a closed fold",
+        "`'foldmethod'` `indent`/`marker` fold levels (`'foldlevel'`, "
+        "`'foldnestmax'`, `'foldmarker'`) and the "
+        "`:fold`/`:foldclose`/`:folddoopen`/`:folddoclosed` ex commands",
     ),
     "mac": (
         "Recording and replaying a macro (`q`/`@`/`@@`), including "

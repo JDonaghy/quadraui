@@ -16932,6 +16932,150 @@ fn editor_widget_searches_with_incremental_highlight_and_n_repeats() {
     assert_eq!(sel.head, quadraui_text::Pos::new(1, 8), "{sel:?}");
 }
 
+/// `za` on `fn main() {` folds the indented block under it with no fold
+/// defined first (the range the document detects there), hiding both
+/// body lines, and `za` again shows them.
+#[test]
+fn editor_widget_za_hides_and_shows_an_indented_block() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('z');
+    driver.type_char('a');
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+    assert!(driver.screen_contains("fn main"), "{}", driver.screen());
+
+    driver.type_char('z');
+    driver.type_char('a');
+    assert!(
+        driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+}
+
+/// `zfj` from the `let greeting` line folds it together with the
+/// `println!` line below, hiding the latter; `za` toggles that same
+/// manually defined fold open and closed again.
+#[test]
+fn editor_widget_zfj_then_za_toggles_a_manual_fold() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('j');
+    driver.type_char('z');
+    driver.type_char('f');
+    driver.type_char('j');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+    assert!(
+        driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+
+    driver.type_char('z');
+    driver.type_char('a');
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+
+    driver.type_char('z');
+    driver.type_char('a');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+}
+
+/// VS Code's `Ctrl+Shift+[` with the cursor inside `main`'s body folds
+/// that indented block with no fold defined first, and `Down` afterwards
+/// leaves it folded instead of reopening it.
+#[test]
+fn editor_widget_vscode_ctrl_shift_bracket_folds_the_block_and_down_keeps_it_folded() {
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::with_startup_keymap("vscode")),
+        60,
+        12,
+    );
+    focus_editor(&mut driver);
+    driver.press_named(NamedKey::Down);
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Char('['),
+        modifiers: Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    });
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+    assert!(driver.screen_contains("fn main"), "{}", driver.screen());
+
+    driver.press_named(NamedKey::Down);
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+}
+
+/// `zM` closes every fold on the view, even one `zo` left open; `zR`
+/// opens every one of them back up — Vim's own "close/open the lot"
+/// regardless of which `z` command defined or opened each one.
+#[test]
+fn editor_widget_zm_then_zr_closes_and_opens_every_fold() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('j');
+    driver.type_char('z');
+    driver.type_char('f');
+    driver.type_char('j');
+    driver.type_char('z');
+    driver.type_char('o');
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+
+    driver.type_char('z');
+    driver.type_char('M');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+
+    driver.type_char('z');
+    driver.type_char('R');
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+}
+
+/// A `/` search match landing on a line hidden inside a closed fold
+/// opens that fold immediately, the same way a real jump or mark would
+/// — the cursor never lands on a line the view isn't drawing.
+#[test]
+fn editor_widget_search_into_a_closed_fold_opens_it() {
+    let mut driver = editor_driver();
+    focus_editor(&mut driver);
+    driver.type_char('j');
+    driver.type_char('z');
+    driver.type_char('f');
+    driver.type_char('j');
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+
+    driver.type_char('/');
+    for c in "println".chars() {
+        driver.type_char(c);
+    }
+    driver.press_named(NamedKey::Enter);
+
+    assert!(
+        driver.screen_contains("println!"),
+        "a match inside a closed fold should open it: {}",
+        driver.screen()
+    );
+    let sel = *driver.app().editor.selections().expect("view").primary();
+    assert_eq!(sel.head.line, 2, "{sel:?}");
+}
+
 #[test]
 fn editor_widget_shows_the_search_prompt_while_typed_in_visual_mode() {
     let mut driver = editor_driver();
