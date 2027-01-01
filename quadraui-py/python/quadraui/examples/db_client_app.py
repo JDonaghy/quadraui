@@ -15,10 +15,12 @@ callbacks. What is where:
   second sidebar panel hosts the AI assistant (`Chat` over a `ChatModel`).
 * **Query tab** -- `ToolbarStrip`, a `TabBar` of open tables, and a `Split`
   of a `CodeEditor` over a `Table`.
-* **Panes** -- Settings, New Connection, the export wizard, the schema
-  diff, the performance chart, the ER diagram, a terminal and a
-  multi-statement result view each replace the query tab's body while
-  `self.pane` names them.
+* **Workspace tabs** -- the schema diff, the performance chart, the ER
+  diagram, a terminal and a multi-statement result view each open as their
+  own closable tab in the `TabBar` (the toolbar, editor and results are
+  hidden while one is active).
+* **Panes** -- Settings, New Connection, the export wizard and the palette
+  are shown while `self.pane` names them.
 * **Typed leaves** -- `Palette`, `CommandCenter`, `DiffView`, `Chart`,
   `Terminal` and `Progress` report through callbacks like any other node.
 * **Time** -- `App(on_tick=)` drives the toast auto-dismiss, the export
@@ -187,6 +189,32 @@ PANEL_AI = "panel:ai"
 SETTINGS_ITEM = "panel:settings"
 BOTTOM_OUTPUT_TAB = "bottom:output"
 BOTTOM_TERMINAL_TAB = "bottom:terminal"
+
+
+ER_TAB_ID = "er"
+PERF_TAB_ID = "perf"
+TERM_TAB_ID = "term"
+
+
+def tab_kind_of(tab_id: str) -> str:
+    """A tab's kind, derived from its id: a bare table name is a query tab."""
+    if tab_id.startswith("diff:"):
+        return "diff"
+    if tab_id.startswith("mq:"):
+        return "mq"
+    return {ER_TAB_ID: "er", PERF_TAB_ID: "perf", TERM_TAB_ID: "term"}.get(tab_id, "query")
+
+
+def tab_label(tab_id: str) -> str:
+    kind = tab_kind_of(tab_id)
+    if kind == "diff":
+        return f"Diff: {tab_id[len('diff:'):]}"
+    return {
+        "er": "ER Diagram",
+        "perf": "Performance",
+        "mq": "Multi-statement Query",
+        "term": "Terminal",
+    }.get(kind, tab_id)
 
 
 def plain(text: str) -> "StyledText":
@@ -941,15 +969,21 @@ class DbClientApp:
         self.results_selected = 0
         self.column_overrides: List[Optional[float]] = []
         self.auto_run = False
+        # GAP: no `Workspace` wire kind in the bindings (open/activate/close
+        # events, Ctrl-Tab document cycling), so the app keeps the open-tab
+        # list, the active index and the close-neighbour logic itself. Each
+        # entry is a tab id; `tab_kind_of` derives its kind from the prefix.
         self.open_tabs: List[str] = []
         self.active_tab_idx = 0
+        self.multi_query_seq = 0
 
         # Settings and the other forms.
         self.settings = AppSettings()
         self.settings_draft = AppSettings()
         self.new_conn = NewConnectionDraft()
 
-        # Which full-body pane (if any) replaces the query tab.
+        # Which full-body pane (palette, settings, export, new connection) is
+        # up over the active tab.
         self.pane: Optional[str] = None
 
         self.export = ExportState()
@@ -1129,9 +1163,30 @@ class DbClientApp:
             self.tree_cursor = [self.connection_idx, 0, self.connection.tables.index(table)]
         self.message = f"opened {table}"
 
+    @property
+    def active_tab_kind(self) -> str:
+        if 0 <= self.active_tab_idx < len(self.open_tabs):
+            return tab_kind_of(self.open_tabs[self.active_tab_idx])
+        return "query"
+
+    def open_workspace_tab(self, tab_id: str) -> None:
+        """Opens the tab `tab_id`, or activates it when it is already open."""
+        if tab_id in self.open_tabs:
+            self.active_tab_idx = self.open_tabs.index(tab_id)
+        else:
+            self.open_tabs.append(tab_id)
+            self.active_tab_idx = len(self.open_tabs) - 1
+
+    def land_on(self, index: int) -> None:
+        """Makes the tab at `index` active; only a query tab reloads a table."""
+        self.active_tab_idx = index
+        tab_id = self.open_tabs[index]
+        if tab_kind_of(tab_id) == "query":
+            self.open_table(tab_id, move_cursor=False)
+
     def activate_tab(self, index: int) -> None:
         if 0 <= index < len(self.open_tabs):
-            self.open_table(self.open_tabs[index], move_cursor=False)
+            self.land_on(index)
 
     def close_tab(self, index: int) -> None:
         """Closes a tab; the active one hands over to its left neighbour."""
@@ -1145,8 +1200,7 @@ class DbClientApp:
         elif active in self.open_tabs:
             self.active_tab_idx = self.open_tabs.index(active)
         else:
-            self.active_tab_idx = max(0, index - 1)
-            self.open_table(self.open_tabs[self.active_tab_idx], move_cursor=False)
+            self.land_on(max(0, index - 1))
 
     def reorder_tab(self, from_index: int, to_index: int) -> None:
         if not 0 <= from_index < len(self.open_tabs):
@@ -1343,18 +1397,30 @@ class DbClientApp:
 
     # --- panes ----------------------------------------------------------------------
 
+    WORKSPACE_PANES = {"schema_diff", "performance", "er_diagram", "terminal", "multi_query"}
+
     def open_pane(self, name: Optional[str]) -> None:
-        """Shows the pane `name` in place of the query tab (`None` goes back)."""
+        """Shows the pane `name`: a workspace tab for the diff, performance, ER,
+        terminal and multi-query views, otherwise a pane over the active tab
+        (`None` closes the pane)."""
+        if name in self.WORKSPACE_PANES:
+            self.pane = None
+            if name == "schema_diff":
+                self.open_workspace_tab(f"diff:{self.selected_table}")
+            elif name == "performance":
+                self.open_workspace_tab(PERF_TAB_ID)
+            elif name == "er_diagram":
+                self.open_workspace_tab(ER_TAB_ID)
+            elif name == "terminal":
+                self.open_workspace_tab(TERM_TAB_ID)
+            else:
+                self.multi_query_seq += 1
+                self.open_workspace_tab(f"mq:{self.multi_query_seq}")
+            return
         self.pane = name
 
     def close_pane(self) -> None:
         self.open_pane(None)
-
-    def back_band(self, label: str) -> Node:
-        return Row(
-            Button(f"← Back ({label})", id="db:pane-back", on_click=self.close_pane, size="content"),
-            size="content",
-        )
 
     # --- settings ---------------------------------------------------------------------
 
@@ -1960,8 +2026,8 @@ class DbClientApp:
     def tab_bar_view(self) -> Node:
         return TabBar(
             [
-                {"label": table, "is_active": i == self.active_tab_idx, "is_closable": True}
-                for i, table in enumerate(self.open_tabs)
+                {"label": tab_label(tab_id), "is_active": i == self.active_tab_idx, "is_closable": True}
+                for i, tab_id in enumerate(self.open_tabs)
             ],
             id="db:tabs",
             active_accent=ACCENT,
@@ -2016,18 +2082,19 @@ class DbClientApp:
         return Column(self.tab_bar_view(), self.toolbar_view(), editor_and_results)
 
     def view(self) -> Node:
-        builders = self.pane_builders()
-        build = builders.get(self.pane) if self.pane else None
-        return build() if build else self.query_tab_view()
+        if self.pane == "palette":
+            return self.palette_view()
+        build = self.workspace_tab_builders().get(self.active_tab_kind)
+        # A workspace tab replaces the toolbar, editor and results.
+        return Column(self.tab_bar_view(), build()) if build else self.query_tab_view()
 
-    def pane_builders(self) -> Dict[str, Callable[[], Node]]:
+    def workspace_tab_builders(self) -> Dict[str, Callable[[], Node]]:
         return {
-            "palette": self.palette_view,
-            "schema_diff": self.schema_diff_view,
-            "performance": self.performance_view,
-            "er_diagram": self.er_diagram_view,
-            "terminal": lambda: Column(self.back_band("terminal"), self.terminal_view("db:terminal")),
-            "multi_query": self.multi_query_view,
+            "diff": self.schema_diff_view,
+            "perf": self.performance_view,
+            "er": self.er_diagram_view,
+            "term": lambda: self.terminal_view("db:terminal"),
+            "mq": self.multi_query_view,
         }
 
     # --- schema diff ------------------------------------------------------------------------
@@ -2039,7 +2106,9 @@ class DbClientApp:
         self.open_pane("schema_diff")
 
     def schema_diff_view(self) -> Node:
-        left, right, hunks = build_schema_diff(self.selected_table or self.connection.tables[0])
+        active_id = self.open_tabs[self.active_tab_idx] if self.open_tabs else ""
+        table = active_id[len("diff:"):] if active_id.startswith("diff:") else (self.selected_table or self.connection.tables[0])
+        left, right, hunks = build_schema_diff(table)
         diff = DiffView(
             left,
             right,
@@ -2053,7 +2122,7 @@ class DbClientApp:
             on_scroll=lambda offset: setattr(self, "diff_scroll_offset", offset),
             on_pane_focus=lambda pane: setattr(self, "diff_focused_pane", pane),
         )
-        return Column(self.back_band("schema diff"), diff)
+        return diff
 
     # --- performance ------------------------------------------------------------------------
 
@@ -2097,7 +2166,7 @@ class DbClientApp:
                       id="db:perf-summary", size="content"),
             size="content",
         )
-        return Column(self.back_band("performance"), band, chart)
+        return Column(band, chart)
 
     # --- ER diagram -----------------------------------------------------------------------------
 
@@ -2107,7 +2176,6 @@ class DbClientApp:
 
     def er_diagram_view(self) -> Node:
         band = Row(
-            Button("← Back (ER diagram)", id="db:pane-back", on_click=self.close_pane, size="content"),
             Button("Reset view", id="er:reset-view", variant="Secondary", on_click=self.er.reset, size="content"),
             StatusBar([status_segment(" Drag pans · wheel zooms · or arrows and +/- ", muted=True)], [],
                       id="db:er-hint", size="content"),
@@ -2175,7 +2243,7 @@ class DbClientApp:
                         "bold": False, "action_id": None}], [], id=f"db:multiquery:sql:{i}", size="content")
             for i, line in enumerate(MULTI_QUERY_SQL.split("\n"))
         ]
-        return Column(self.back_band("multi-statement results"), *sql_lines, sections_view)
+        return Column(*sql_lines, sections_view)
 
     def on_multi_collapse(self, section: int, collapsed: bool) -> None:
         self.multi_collapsed[section] = collapsed
@@ -2250,7 +2318,7 @@ class DbClientApp:
             self.on_files_dropped(event["FilesDropped"]["paths"])
             return True
 
-        if "KeyPressed" in event and (self.pane == "terminal" or self.bottom_tab == BOTTOM_TERMINAL_TAB):
+        if "KeyPressed" in event and (self.active_tab_kind == "term" or self.bottom_tab == BOTTOM_TERMINAL_TAB):
             key_event = event["KeyPressed"]
             key_mods = key_event.get("modifiers") or {}
             if not (key_mods.get("ctrl") or key_mods.get("cmd")):
@@ -2274,7 +2342,7 @@ class DbClientApp:
         name = key_name(event)
         if name is None:
             return False
-        if self.pane is not None:
+        if self.pane is not None or self.active_tab_kind != "query":
             return True
         self.message = ""
         if name == "Down":

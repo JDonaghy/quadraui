@@ -216,6 +216,38 @@ function rawLeaf(
 // swapped-body pane in this file: the New Connection form rebuilt from
 // `this.newConn`'s current fields, not a one-shot snapshot taken at
 // `showDialog`'s own call.
+type TabKind = "query" | "diff" | "er" | "perf" | "mq" | "term";
+const ER_TAB_ID = "er";
+const PERF_TAB_ID = "perf";
+const TERM_TAB_ID = "term";
+
+/** A tab's kind, derived from its id: a bare table name is a query tab. */
+function tabKindOf(id: string): TabKind {
+  if (id.startsWith("diff:")) return "diff";
+  if (id.startsWith("mq:")) return "mq";
+  if (id === ER_TAB_ID) return "er";
+  if (id === PERF_TAB_ID) return "perf";
+  if (id === TERM_TAB_ID) return "term";
+  return "query";
+}
+
+function tabLabel(id: string): string {
+  switch (tabKindOf(id)) {
+    case "diff":
+      return `Diff: ${id.slice("diff:".length)}`;
+    case "er":
+      return "ER Diagram";
+    case "perf":
+      return "Performance";
+    case "mq":
+      return "Multi-statement Query";
+    case "term":
+      return "Terminal";
+    default:
+      return id;
+  }
+}
+
 class DialogView extends Component {
   private readonly render: () => Renderable;
 
@@ -1141,10 +1173,8 @@ class DbClientApp {
   paletteQuery = "";
   paletteSelectedIdx = 0;
 
-  schemaDiffOpen = false;
   diffScrollOffset = 0;
   diffFocusedPane: "Left" | "Right" = "Left";
-  performanceOpen = false;
   perfRuns: PerfRun[] = PERF_INITIAL_RUN_MS.map((ms, i) => ({ id: i + 1, ms }));
   perfRunSeq = PERF_INITIAL_RUN_MS.length;
   /** Ticks left before the pending benchmark run lands; non-zero while it spins. */
@@ -1162,19 +1192,40 @@ class DbClientApp {
   aiPendingText = "";
   /** The benchmark `Spinner`'s `frame_idx`, advanced once per tick while a run is pending. */
   perfSpinnerFrame = 0;
-  erDiagramOpen = false;
   erPanX = ER_DEFAULT_PAN;
   erPanY = ER_DEFAULT_PAN;
   erZoom = 1;
 
+  // GAP: no `Workspace` wire kind in the bindings (open/activate/close events,
+  // Ctrl-Tab document cycling), so the app keeps the open-tab list, the active
+  // index and the close-neighbour logic itself. Each entry is a tab id; its
+  // kind comes from the id prefix (see `tabKindOf`).
   openTabs: string[] = [];
   activeTabIdx = 0;
+  private _multiQuerySeq = 0;
 
-  terminalOpen = false;
+  get activeTabKind(): TabKind {
+    const id = this.openTabs[this.activeTabIdx];
+    return id === undefined ? "query" : tabKindOf(id);
+  }
+  get schemaDiffOpen(): boolean {
+    return this.activeTabKind === "diff";
+  }
+  get performanceOpen(): boolean {
+    return this.activeTabKind === "perf";
+  }
+  get erDiagramOpen(): boolean {
+    return this.activeTabKind === "er";
+  }
+  get terminalOpen(): boolean {
+    return this.activeTabKind === "term";
+  }
+  get multiQueryOpen(): boolean {
+    return this.activeTabKind === "mq";
+  }
+
   terminalLines: { text: string; isCommand: boolean }[] = [];
   terminalInput = "";
-
-  multiQueryOpen = false;
 
   exportWizardOpen = false;
   exportStep: "Format" | "Destination" | "Progress" = "Format";
@@ -1397,9 +1448,25 @@ class DbClientApp {
   // `TabBar`/`TabBarEvent`, hand-built via `rawLeaf` -- wire-typed, no
   // `nodes.ts` constructor). -----------------------------------------------
 
+  private _openWorkspaceTab(id: string): void {
+    const existing = this.openTabs.indexOf(id);
+    if (existing === -1) {
+      this.openTabs.push(id);
+      this.activeTabIdx = this.openTabs.length - 1;
+    } else {
+      this.activeTabIdx = existing;
+    }
+  }
+
+  /** Lands on the tab at `index`; only a query tab reloads a table. */
+  private _landOn(index: number): void {
+    this.activeTabIdx = index;
+    const id = this.openTabs[index];
+    if (id !== undefined && tabKindOf(id) === "query") this._openTable(id, false);
+  }
+
   private _activateTab(index: number): void {
-    const table = this.openTabs[index];
-    if (table !== undefined) this._openTable(table, false);
+    if (this.openTabs[index] !== undefined) this._landOn(index);
   }
 
   private _closeTab(index: number): void {
@@ -1416,22 +1483,17 @@ class DbClientApp {
       this.activeTabIdx = stillOpenIdx;
     } else {
       // The active tab was the one just closed -- land on its left
-      // neighbour, or the new first tab if it was the first. `index - 1`,
-      // not `index`: after the splice above, the tab that used to be at
-      // `index + 1` has shifted into `index`, so clamping `index` itself
-      // (as this used to) lands one tab too far right, on the former
-      // *right* neighbour instead of the left one.
-      this.activeTabIdx = Math.max(0, index - 1);
-      this._openTable(this.openTabs[this.activeTabIdx], false);
+      // neighbour, or the new first tab if it was the first.
+      this._landOn(Math.max(0, index - 1));
     }
   }
 
   private _reorderTab(fromIndex: number, toIndex: number): void {
     if (fromIndex < 0 || fromIndex >= this.openTabs.length) return;
-    const activeTable = this.openTabs[this.activeTabIdx];
+    const activeId = this.openTabs[this.activeTabIdx];
     const [moved] = this.openTabs.splice(fromIndex, 1);
     this.openTabs.splice(Math.max(0, Math.min(this.openTabs.length, toIndex)), 0, moved);
-    this.activeTabIdx = this.openTabs.indexOf(activeTable);
+    this.activeTabIdx = this.openTabs.indexOf(activeId);
   }
 
   private _tabBarLeaf(): Renderable {
@@ -1439,8 +1501,8 @@ class DbClientApp {
       "tab_bar",
       "db:tabs",
       {
-        tabs: this.openTabs.map((table, i) => ({
-          label: table,
+        tabs: this.openTabs.map((id, i) => ({
+          label: tabLabel(id),
           is_active: i === this.activeTabIdx,
           is_closable: true,
         })),
@@ -1767,11 +1829,6 @@ class DbClientApp {
   private _closeAllPanes(): void {
     this.settingsOpen = false;
     this.paletteOpen = false;
-    this.schemaDiffOpen = false;
-    this.performanceOpen = false;
-    this.erDiagramOpen = false;
-    this.terminalOpen = false;
-    this.multiQueryOpen = false;
     this.exportWizardOpen = false;
     this.newConnOpen = false;
   }
@@ -1782,17 +1839,17 @@ class DbClientApp {
       return;
     }
     this._closeAllPanes();
-    this.schemaDiffOpen = true;
+    this._openWorkspaceTab(`diff:${this.selectedTable}`);
   }
 
   private _openPerformance(): void {
     this._closeAllPanes();
-    this.performanceOpen = true;
+    this._openWorkspaceTab(PERF_TAB_ID);
   }
 
   private _openErDiagram(): void {
     this._closeAllPanes();
-    this.erDiagramOpen = true;
+    this._openWorkspaceTab(ER_TAB_ID);
     this._resetErView();
   }
 
@@ -1808,7 +1865,7 @@ class DbClientApp {
 
   private _openTerminal(): void {
     this._closeAllPanes();
-    this.terminalOpen = true;
+    this._openWorkspaceTab(TERM_TAB_ID);
   }
 
   private _terminalSubmit(): void {
@@ -1846,7 +1903,8 @@ class DbClientApp {
 
   private _openMultiQuery(): void {
     this._closeAllPanes();
-    this.multiQueryOpen = true;
+    this._multiQuerySeq += 1;
+    this._openWorkspaceTab(`mq:${this._multiQuerySeq}`);
   }
 
   private _multiQueryLeaf(): Renderable {
@@ -2054,7 +2112,8 @@ class DbClientApp {
   }
 
   private _schemaDiffLeaf(): Renderable {
-    const table = this.selectedTable ?? this._connection.tables[0];
+    const activeId = this.openTabs[this.activeTabIdx] ?? "";
+    const table = activeId.startsWith("diff:") ? activeId.slice("diff:".length) : (this.selectedTable ?? this._connection.tables[0]);
     const { left, right, hunks } = buildSchemaDiff(table);
     return DiffView(left, right, hunks, {
       id: "db:schema-diff",
@@ -2163,22 +2222,15 @@ class DbClientApp {
     this.erPanY = y - worldY * newScale;
   }
 
-  /** Back + the "Reset view" button + the pan/zoom hint, like `db_client_app.rs`'s own ER band. */
+  /** The "Reset view" button + the pan/zoom hint, like `db_client_app.rs`'s own ER band. */
   private _erBand(): Renderable {
     return Row(
       [
-        Button("\u2190 Back (ER diagram)", { id: "db:pane-back", size: "content", onClick: () => this._closeAllPanes() }),
         Button("Reset view", { id: "er:reset-view", size: "content", variant: "Secondary", onClick: () => this._resetErView() }),
         StatusBar([statusSegment(" Drag pans \u00b7 wheel zooms \u00b7 or arrows and +/- ", { muted: true })], [], { id: "db:er-hint", size: "content" }),
       ],
       { size: "content" },
     );
-  }
-
-  private _backBand(label: string): Renderable {
-    return Row([Button(`← Back (${label})`, { id: "db:pane-back", size: "content", onClick: () => this._closeAllPanes() })], {
-      size: "content",
-    });
   }
 
   /** Copies the editor's selection to the system clipboard. */
@@ -2690,18 +2742,29 @@ class DbClientApp {
       body = this._paletteLeaf();
     } else if (this.settingsOpen) {
       body = this._settingsLeaf();
-    } else if (this.schemaDiffOpen) {
-      body = Column([this._backBand("schema diff"), this._schemaDiffLeaf()]);
-    } else if (this.performanceOpen) {
-      body = Column([this._backBand("performance"), this._performanceLeaf()]);
-    } else if (this.erDiagramOpen) {
-      body = Column([this._erBand(), this._erDiagramLeaf()]);
-    } else if (this.terminalOpen) {
-      body = Column([this._backBand("terminal"), this._terminalLeaf()]);
-    } else if (this.multiQueryOpen) {
-      body = Column([this._backBand("multi-statement results"), this._multiQueryLeaf()]);
     } else if (this.exportWizardOpen) {
       body = this._exportWizardLeaf();
+    } else if (this.activeTabKind !== "query") {
+      // A workspace tab replaces the toolbar, editor and results; closing the
+      // tab returns to the previous one.
+      let tabBody: Renderable;
+      switch (this.activeTabKind) {
+        case "diff":
+          tabBody = this._schemaDiffLeaf();
+          break;
+        case "perf":
+          tabBody = this._performanceLeaf();
+          break;
+        case "er":
+          tabBody = Column([this._erBand(), this._erDiagramLeaf()]);
+          break;
+        case "term":
+          tabBody = this._terminalLeaf();
+          break;
+        default:
+          tabBody = this._multiQueryLeaf();
+      }
+      body = Column([this._tabBarLeaf(), tabBody]);
     } else {
       const editorAndResults = Split(this._editorLeaf(), this._resultsLeaf(), {
         id: "db:body-split",
