@@ -17247,6 +17247,171 @@ fn editor_syntax_stays_correct_after_typing_and_undo() {
     );
 }
 
+// ─── EditorWidget::continue_pending_syntax driven from AppLogic::tick ──────
+
+/// A plain-`AppLogic` host with one `EditorWidget` and no `View`/
+/// `FrameTree` of its own — the "plain `AppLogic` app" embedding shape
+/// `docs/EDITOR_WIDGET_EMBEDDING.md` documents — whose own `tick` drives
+/// `EditorWidget::continue_pending_syntax` exactly as that doc's
+/// "Finishing a parse that ran out of budget" section describes.
+#[cfg(feature = "syntax")]
+mod syntax_tick_demo {
+    use quadraui::app::EditorWidget;
+    use quadraui::{AppLogic, Backend, DrawsPrimitives, Reaction, Rect, UiEvent};
+    use quadraui_syntax::{ParseClock, Syntax, SyntaxLanguage};
+    use std::time::Duration;
+
+    /// A [`ParseClock`] that reports elapsed time by call count rather
+    /// than wall time, so a test can force `Syntax::parse_budget` to run
+    /// out on a step count reproducible on any machine — the same
+    /// approach `quadraui-syntax/tests/incremental.rs`'s own (private)
+    /// `StepClock` uses.
+    pub struct StepClock {
+        allow: u32,
+        calls: u32,
+    }
+
+    impl StepClock {
+        pub fn new(allow: u32) -> Self {
+            Self { allow, calls: 0 }
+        }
+    }
+
+    impl ParseClock for StepClock {
+        fn start(&mut self) {
+            self.calls = 0;
+        }
+
+        fn elapsed(&mut self) -> Duration {
+            self.calls += 1;
+            if self.calls > self.allow {
+                Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            }
+        }
+    }
+
+    /// Enough statements that tree-sitter's own internal parse-action
+    /// counter — which drives the progress callback every 100 operations
+    /// — crosses a [`StepClock`]'s `allow` threshold several times over,
+    /// so draining a cancelled parse of this text takes several
+    /// `Syntax::continue_parse` calls, not just one.
+    pub fn pathological_rust(statements: usize) -> String {
+        let mut text = String::from("fn f() {\n");
+        for i in 0..statements {
+            text.push_str(&format!("    let v{i} = {i};\n"));
+        }
+        text.push_str("}\n");
+        text
+    }
+
+    pub struct SyntaxTickDemo {
+        pub editor: EditorWidget,
+    }
+
+    impl SyntaxTickDemo {
+        /// Attaches a `Syntax` rigged so its very first parse — of
+        /// [`pathological_rust`]'s own fixture — is already cancelled by
+        /// the time [`EditorWidget::with_syntax`] returns.
+        pub fn new() -> Self {
+            let mut syntax = Syntax::new_for_language(SyntaxLanguage::Rust);
+            syntax.set_parse_budget(Some(Duration::from_millis(1)));
+            syntax.set_parse_clock(Box::new(StepClock::new(2)));
+            let editor = EditorWidget::vim("syntax-tick-editor", &pathological_rust(2000))
+                .with_syntax(syntax);
+            Self { editor }
+        }
+
+        fn editor_rect(backend: &dyn Backend) -> Rect {
+            let vp = backend.viewport();
+            Rect::new(0.0, 0.0, vp.width, vp.height)
+        }
+    }
+
+    impl AppLogic for SyntaxTickDemo {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let rect = Self::editor_rect(backend);
+            backend.draw_primitive(rect, &self.editor.descriptor(rect));
+        }
+
+        fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+            let rect = Self::editor_rect(backend);
+            self.editor.handle_ui_event(&event, rect, true);
+            Reaction::Redraw
+        }
+
+        /// Exactly the "plain `AppLogic` app" `tick` shape
+        /// `docs/EDITOR_WIDGET_EMBEDDING.md` shows: redraw once
+        /// `continue_pending_syntax` reports the parse finished, ask to be
+        /// woken again soon otherwise, and do nothing once there's
+        /// nothing pending.
+        fn tick(&mut self, _backend: &mut dyn Backend) -> Reaction {
+            if !self.editor.pending_syntax() {
+                return Reaction::Continue;
+            }
+            if self.editor.continue_pending_syntax() {
+                Reaction::Redraw
+            } else {
+                Reaction::RedrawAfter(Duration::from_millis(1))
+            }
+        }
+    }
+}
+
+/// A parse cancelled by its budget leaves the screen showing the file's
+/// text with no syntax colour yet (`Syntax::is_stale`'s own doc); calling
+/// nothing but `TuiDriver::tick` — no key, no click — must still drive it
+/// to completion and repaint the keyword colour once it does, proving
+/// `EditorWidget::continue_pending_syntax` is reachable from an
+/// `AppLogic::tick` with no further input at all.
+#[cfg(feature = "syntax")]
+#[test]
+fn editor_widget_continues_a_stale_parse_from_tick_alone() {
+    let mut driver = TuiDriver::new(syntax_tick_demo::SyntaxTickDemo::new(), 60, 10);
+    let screen = driver.screen();
+    assert!(driver.screen_contains("fn f"), "{screen}");
+    assert!(
+        driver.app().editor.pending_syntax(),
+        "the rigged budget should have cancelled the very first parse:\n{screen}"
+    );
+
+    let theme = quadraui::Theme::default();
+    let keyword_fg = quadraui::tui::ratatui_color(theme.accent_fg);
+    let fn_cell = driver.find_bounds("fn f").expect("`fn` painted");
+    let fn_style = driver
+        .style_at(fn_cell.x as u16 + 1, fn_cell.y as u16)
+        .expect("styled cell");
+    assert_ne!(
+        fn_style.fg, keyword_fg,
+        "nothing should be highlighted while the parse is still pending:\n{screen}"
+    );
+
+    for _ in 0..10_000 {
+        if !driver.app().editor.pending_syntax() {
+            break;
+        }
+        driver.tick();
+    }
+    assert!(
+        !driver.app().editor.pending_syntax(),
+        "continue_pending_syntax, driven only by tick, never finished"
+    );
+
+    let fn_style = driver
+        .style_at(fn_cell.x as u16 + 1, fn_cell.y as u16)
+        .expect("styled cell");
+    assert_eq!(
+        fn_style.fg,
+        keyword_fg,
+        "ticks alone, with no further key, should finish the parse and repaint \
+         the keyword colour:\n{}",
+        driver.screen()
+    );
+}
+
 // ── Rust-native style-classes pilot (`tui_style_classes`) ─────────────────
 
 /// Resting paint: the "Save" button's own bracket colour, unhovered. The

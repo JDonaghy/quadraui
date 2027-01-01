@@ -659,6 +659,18 @@ impl Document {
         self.syntax.as_ref()
     }
 
+    /// The mutable counterpart of [`Self::syntax`] — for a caller that
+    /// needs to drive [`Syntax::continue_parse`] on an attached tree that
+    /// went stale (see that method's own doc), or change its
+    /// [`Syntax::set_parse_budget`]/[`Syntax::set_parse_clock`] after
+    /// [`Self::attach_syntax`]. Every edit path in this module already
+    /// reaches the attached `Syntax` itself; this is for a caller outside
+    /// it.
+    #[cfg(feature = "syntax")]
+    pub fn syntax_mut(&mut self) -> Option<&mut Syntax> {
+        self.syntax.as_mut()
+    }
+
     #[cfg(feature = "syntax")]
     pub fn detach_syntax(&mut self) -> Option<Syntax> {
         self.syntax.take()
