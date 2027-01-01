@@ -1557,6 +1557,29 @@ impl Drop for WidgetStateOwner {
     }
 }
 
+/// Gap (in the backend's own units) between an anchor's edge and a
+/// tooltip's own edge, in [`InteractionEngine::tooltip_layout`].
+///
+/// On a cell grid the gap is `line_height` — a whole row, TUI's own
+/// smallest unit, since a terminal has no sub-row gap to give a tooltip
+/// instead. On a pixel backend the gap is [`TOOLTIP_PIXEL_MARGIN`]: a
+/// `Toolbar` button's anchor is the painted pill itself (see
+/// [`quadraui::interactive::Interactive::sub_region_anchor`]), so a
+/// margin on the scale of a whole text line would push the tooltip well
+/// past the bottom of a band taller than the button, covering whatever
+/// sits directly under the band.
+fn tooltip_anchor_margin(cell_grid: bool, line_height: f32) -> f32 {
+    if cell_grid {
+        line_height
+    } else {
+        TOOLTIP_PIXEL_MARGIN
+    }
+}
+
+/// See [`tooltip_anchor_margin`]: a few pixels of breathing room below
+/// the anchor on a pixel backend, not a full text line.
+const TOOLTIP_PIXEL_MARGIN: f32 = 4.0;
+
 impl InteractionEngine {
     pub fn new() -> Self {
         Self::default()
@@ -2110,7 +2133,9 @@ impl InteractionEngine {
     }
 
     /// Places `tooltip` against `anchor`, sized by the tooltip's own
-    /// [`quadraui::primitive::Primitive::measure`].
+    /// [`quadraui::primitive::Primitive::measure`]. See
+    /// [`tooltip_anchor_margin`] for the gap between `anchor`'s edge and
+    /// the tooltip.
     fn tooltip_layout(
         &self,
         backend: &dyn Backend,
@@ -2130,7 +2155,8 @@ impl InteractionEngine {
         );
         let measure =
             TooltipMeasure::new(natural.width.unwrap_or(0.0), natural.height.unwrap_or(0.0));
-        tooltip.layout(anchor, viewport_rect(backend), measure, line_height)
+        let margin = tooltip_anchor_margin(backend.cell_grid(), line_height);
+        tooltip.layout(anchor, viewport_rect(backend), measure, margin)
     }
 
     // ── Completions ──────────────────────────────────────────────────
@@ -4503,8 +4529,8 @@ mod tests {
     };
 
     use super::{
-        style_token, theme_token, viewport_rect, EventSink, FilesDroppedTargetWireEvent,
-        InteractionEngine,
+        style_token, theme_token, tooltip_anchor_margin, viewport_rect, EventSink,
+        FilesDroppedTargetWireEvent, InteractionEngine,
     };
     use crate::drag::find_split_tree_layout;
     use crate::drag::DragGestureWireEvent;
@@ -13398,6 +13424,24 @@ mod tests {
             .engine
             .tooltip_layout(backend, &tooltip, Rect::new(5.0, 5.0, 1.0, 1.0));
         assert_eq!((layout.bounds.width, layout.bounds.height), (6.0, 3.0));
+    }
+
+    /// [`InteractionEngine::tooltip_layout`]'s anchor margin: a whole
+    /// row on a cell grid (TUI's own smallest unit — see the test above
+    /// for the real `tooltip_layout` call that resolves to it), but a
+    /// few pixels — not a whole text line — on a pixel backend, so a
+    /// `Toolbar` button's painted-pill anchor doesn't push the tooltip
+    /// past the bottom of a band taller than the button and over
+    /// whatever sits directly under it.
+    #[test]
+    fn tooltip_anchor_margin_is_a_row_on_cells_but_a_few_pixels_on_pixel_backends() {
+        assert_eq!(tooltip_anchor_margin(true, 1.0), 1.0);
+        let pixel_margin = tooltip_anchor_margin(false, 20.0);
+        assert_eq!(pixel_margin, 4.0);
+        assert!(
+            pixel_margin < 20.0,
+            "the pixel-backend margin must be smaller than a whole text line, got {pixel_margin}"
+        );
     }
 
     /// The binding-host leg of the context menu's event parity: a click
