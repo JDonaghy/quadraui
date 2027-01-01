@@ -1272,15 +1272,6 @@ mod tests {
                 &crate::PaintEnv::new(&theme, &style),
             );
 
-            // The caption patch is the only plain (non-rounded) fill
-            // `paint_chrome` issues for `Group`.
-            assert_eq!(
-                surface.fills.len(),
-                1,
-                "expected exactly the caption's own patch fill: {:?}",
-                surface.fills
-            );
-            let patch = surface.fills[0].0;
             let container_rect = layout.area;
             let child_rect = layout.children[0].rect;
 
@@ -1290,6 +1281,23 @@ mod tests {
                     && inner.x + inner.width <= outer.x + outer.width
                     && inner.y + inner.height <= outer.y + outer.height
             };
+
+            // The caption patch is the only plain (non-rounded) fill
+            // `paint_chrome` issues for `Group`. The child may paint its
+            // own background fill inside its rect (whether it does
+            // depends on the enabled features), so those are excluded.
+            let chrome_fills: Vec<_> = surface
+                .fills
+                .iter()
+                .filter(|(r, _)| !within(child_rect, *r))
+                .collect();
+            assert_eq!(
+                chrome_fills.len(),
+                1,
+                "expected exactly the caption's own patch fill: {:?}",
+                surface.fills
+            );
+            let patch = chrome_fills[0].0;
             let intersects = |a: Rect, b: Rect| {
                 a.x < b.x + b.width
                     && b.x < a.x + a.width
