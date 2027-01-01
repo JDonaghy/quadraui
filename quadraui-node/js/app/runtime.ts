@@ -983,18 +983,19 @@ export interface AppOptions {
   onEvent?(event: unknown): boolean | void;
   /**
    * Called when the window's own close control (an OS close button, Cmd-Q,
-   * Alt-F4, ...) is about to close it -- never for {@link App.quit}, which
-   * ends the run unconditionally. Returning `true` vetoes the close and
-   * keeps the window open; returning `undefined` (no explicit `return`, the
-   * common case for an app with nothing to confirm) or `false` lets it
-   * close, same as with no handler registered at all. An app that wants a
-   * confirm returns `true` here, opens {@link App.confirm}/{@link
-   * App.showDialog}, and calls {@link App.quit} once the user agrees --
-   * `quit()` called from that later callback (after this handler's own
-   * dispatch has already returned) still ends the run. It is the first
-   * handler of the chain {@link App.setOnWindowClose} adds to; the first
-   * one to return `true` vetoes the close and stops the rest of the chain
-   * from running.
+   * Alt-F4, ...) is about to close it, and for a built-in quit key
+   * ({@link quitKeys}: an unclaimed `q`/Escape, or Ctrl-C) as well -- never
+   * for {@link App.quit}, which ends the run unconditionally. Returning
+   * `true` vetoes the close (or the quit key) and keeps the app running;
+   * returning `undefined` (no explicit `return`, the common case for an app
+   * with nothing to confirm) or `false` lets it close, same as with no
+   * handler registered at all. An app that wants a confirm returns `true`
+   * here, opens {@link App.confirm}/{@link App.showDialog}, and calls
+   * {@link App.quit} once the user agrees -- `quit()` called from that later
+   * callback (after this handler's own dispatch has already returned) still
+   * ends the run. It is the first handler of the chain
+   * {@link App.setOnWindowClose} adds to; the first one to return `true`
+   * vetoes the close/quit and stops the rest of the chain from running.
    */
   onWindowClose?(): boolean | void;
   /**
@@ -1025,6 +1026,11 @@ export interface AppOptions {
    * `q` or Escape quit unless the focused widget takes the key, and Ctrl-C
    * quits unless a focused text field takes it. `false` turns all three
    * off. Defaults to `true`.
+   *
+   * A quit key runs the same {@link onWindowClose} veto chain as the
+   * window's own close control before it actually quits -- a handler that
+   * returns `true` there keeps the app running for `q`/Escape/Ctrl-C too,
+   * not just an OS close button or Cmd-Q/Alt-F4.
    */
   quitKeys?: boolean;
   /**
@@ -1203,6 +1209,8 @@ export class App {
    * Every registered `onWindowClose` handler, in registration order:
    * `AppOptions.onWindowClose` first, then each {@link setOnWindowClose}
    * call -- the `WindowClose`-only counterpart of {@link _onEventHandlers}.
+   * Run by {@link _runOnWindowCloseHandlers}, for both a `WindowClose`
+   * event and a built-in quit key.
    */
   private _onWindowCloseHandlers: Array<() => boolean | void> = [];
   private _onTick: (() => unknown) | undefined;
@@ -2090,6 +2098,22 @@ export class App {
   }
 
   /**
+   * Runs the `onWindowClose` chain (`AppOptions.onWindowClose` first, then
+   * each `setOnWindowClose` registration, in registration order) and
+   * reports whether any of them vetoed the close by returning `true`. A
+   * snapshot, so a handler that registers or unsubscribes another one
+   * mid-call changes the chain from the next call on, not this one.
+   */
+  private _runOnWindowCloseHandlers(): boolean {
+    for (const handler of this._onWindowCloseHandlers.slice()) {
+      if (handler() === true) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Returns `true` only for the one case `_handle` must answer specially:
    * a registered `onWindowClose` handler vetoed a `WindowClose` event. Every
    * other path -- including a `WindowClose` with no handler, or one whose
@@ -2103,10 +2127,8 @@ export class App {
       // chance to also claim this event. See `AppOptions.onWindowClose`'s
       // own doc for why "anything but true" must fall through to the same
       // path a plain, unclaimed `WindowClose` already took.
-      for (const handler of this._onWindowCloseHandlers.slice()) {
-        if (handler() === true) {
-          return true;
-        }
+      if (this._runOnWindowCloseHandlers()) {
+        return true;
       }
     }
     if (typeof event === "object" && event !== null && (event as Record<string, unknown>).User === QUIT_WAKE) {
@@ -2152,7 +2174,14 @@ export class App {
       }
     }
     if (claimed !== true && this._quitKeys && isQuitKey(event)) {
-      this._quitRequested = true;
+      // A quit key goes through the same veto as a `WindowClose` -- it
+      // quits only once every `onWindowClose` handler declines, so an app
+      // confirming unsaved work there also covers `q`/Escape/Ctrl-C, not
+      // just the window's own close control. `quit()` itself stays
+      // unconditional; this only gates the built-in quit keys.
+      if (!this._runOnWindowCloseHandlers()) {
+        this._quitRequested = true;
+      }
     }
     return false;
   }
