@@ -7,8 +7,8 @@
 //! placement of its own.
 
 use quadraui::{
-    AppLogic, Backend, Child, Chrome, Container, DrawsPrimitives, Flow, Overflow, Priority,
-    Reaction, Rect, TextDisplay, TextDisplayLine, UiEvent, WidgetId,
+    AppLogic, Backend, Child, Chrome, Container, DrawsPrimitives, Flow, Reaction, Rect,
+    TextDisplay, TextDisplayLine, UiEvent, WidgetId,
 };
 
 fn leaf(id: &str, text: &str) -> TextDisplay {
@@ -50,6 +50,7 @@ impl AppLogic for ContainerApp {
 mod tui {
     use super::*;
     use quadraui::tui::testing::TuiDriver;
+    use quadraui::{Overflow, Priority};
 
     const RECT: Rect = Rect::new(0.0, 0.0, 20.0, 4.0);
 
