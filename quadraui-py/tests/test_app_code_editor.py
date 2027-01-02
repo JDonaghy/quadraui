@@ -461,7 +461,7 @@ def test_document_undo_redo_cut_copy_paste_select_all_work_with_no_keys_to_synth
 
 
 def _edit_menu_app(doc, item_id, action):
-    """The literal gap `examples/db_client_app.py`'s own `&Edit` menu
+    """The literal gap `quadraui/examples/db_client_app.py`'s own `&Edit` menu
     names (`"GAP: the Edit menu stays disabled"`): an `on_activate`
     handler for a real `MenuBar` click can now call straight through to
     `Document.select_all`/`cut`/`undo`, with no `take_injected_events`-style

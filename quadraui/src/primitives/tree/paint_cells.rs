@@ -13,8 +13,8 @@ use ratatui::layout::Rect;
 
 use crate::cell_surface::{solid_style, CellStyle, CellSurface};
 use crate::primitives::tree::{
-    row_actions_for, RowAction, TreeRow, TreeRowActions, TreeRowEditState, TreeRowMeasure,
-    TreeView, TreeViewLayout,
+    row_action_visible, row_actions_for, RowAction, TreeRow, TreeRowActions, TreeRowEditState,
+    TreeRowMeasure, TreeView, TreeViewLayout,
 };
 use crate::style::Style;
 use crate::theme::Theme;
@@ -71,18 +71,6 @@ fn tree_row_action_layout(
         cursor = start.saturating_sub(usize::from(w > 0));
     }
     (cursor, cols)
-}
-
-/// Whether `action` paints its glyph on a row that is (`row_hovered`)
-/// hovered by the mouse or (`row_selected`) the keyboard's selected row
-/// — [`crate::primitives::tree::RowActionVisibility::Always`] ignores
-/// both and always paints.
-fn row_action_visible(action: &RowAction, row_hovered: bool, row_selected: bool) -> bool {
-    use crate::primitives::tree::RowActionVisibility;
-    match action.visibility {
-        RowActionVisibility::Always => true,
-        RowActionVisibility::OnHover => row_hovered || row_selected,
-    }
 }
 
 /// Paint a tree cell — indent + chevron + icon, column 0 of a `TreeView`

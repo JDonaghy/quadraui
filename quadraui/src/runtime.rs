@@ -946,8 +946,17 @@ where
     let mut reaction = Reaction::Continue;
     for (owner, routed) in routing.deliveries {
         if let Some(node) = tree.find(&owner) {
-            reaction = reaction
-                .merge(dispatch_widget_routed_event(owner, node, &routed, backend, app).reaction());
+            reaction = reaction.merge(
+                dispatch_widget_routed_event(
+                    owner,
+                    node.rect,
+                    node.widget.as_ref(),
+                    &routed,
+                    backend,
+                    app,
+                )
+                .reaction(),
+            );
         }
     }
     if routing.claimed {
@@ -958,9 +967,10 @@ where
 }
 
 /// `MouseDown` arm of [`route_widget_event`]: hit-test, click-to-focus,
-/// then deliver [`PointerKind::Down`]. A press no node claims goes to the
-/// innermost clickable container under it ([`route_press`]).
-/// `Bubble(Continue)` when the press landed on no widget and no container.
+/// then deliver [`PointerKind::Down`]. A press no node claims bubbles
+/// outward through its ancestors, then to the innermost flat clickable
+/// container under it ([`route_press`]). `Bubble(Continue)` when the
+/// press landed on no widget and no container claimed it either.
 fn route_widget_pointer_down<B, A>(
     position: Point,
     button: MouseButton,
@@ -987,9 +997,21 @@ where
 /// [`route_widget_double_click`]): deliver `kind` to the node under
 /// `position` — moving keyboard focus to it first for a `Down` on a focus
 /// target — then, when no node claimed the press
-/// ([`NodeAnswer::claims_press`]), report it to the innermost clickable
-/// container ([`FrameTree::container_at`]) containing `position` as
-/// [`UiEvent::ContainerClicked`], folding in the node's own side effect.
+/// ([`NodeAnswer::claims_press`]), offer the same press to each ancestor
+/// in turn ([`FrameTree::parent_of`]'s chain, resolved back to a widget
+/// via [`crate::frame_tree::resolve_in_node`]) before falling back to the
+/// innermost flat clickable container ([`FrameTree::container_at`]) —
+/// [`crate::primitives::container::Container::clickable`]'s own report
+/// and a flat [`FrameTree::push_container`]'s report both arrive as
+/// [`UiEvent::ContainerClicked`] through this one path
+/// (`docs/decisions/DECISIONS.md` D-041). Whichever ancestor first claims
+/// it stops the walk; none claiming it folds every side effect along the
+/// way into the flat container's own handling, or, when no container
+/// claims it either, into a final result that stays `Claimed` if the node
+/// or any ancestor already answered `Handled::Consumed`/`Handled::Event`
+/// without `claims_press` (a non-focusable widget like a button-less
+/// `Dialog` intercepting a click), and is `Bubble` only when every step —
+/// node, ancestor and flat container — truly ignored the press.
 fn route_press<B, A>(
     position: Point,
     kind: PointerKind,
@@ -1007,36 +1029,156 @@ where
         PointerKind::DoubleClick(button) => (button, true),
         _ => unreachable!("route_press only routes presses"),
     };
-    let (outcome, claimed) = match tree.hit_test(position) {
-        None => (WidgetRouteOutcome::Bubble(Reaction::Continue), false),
-        Some(node) => {
-            let id = node.id;
-            let focusable = !matches!(node.widget.focus(), FocusSpec::None);
-            if focusable && !double_click {
-                backend.set_focus(Some(id));
-            }
-            let routed = RoutedEvent::Pointer {
-                kind,
-                sub: None,
-                local: local_point(position, node.rect),
-                mods,
-            };
-            let (outcome, answer) = dispatch_widget_press(id, node, &routed, backend, app);
-            (outcome, answer.claims_press(focusable))
-        }
+    let Some(node) = tree.hit_test(position) else {
+        return bubble_to_flat_container(
+            position,
+            button,
+            double_click,
+            WidgetRouteOutcome::Bubble(Reaction::Continue),
+            backend,
+            app,
+            tree,
+        );
     };
-    if claimed {
+    // Descend into the hit node's own `DynWidget::children()` (a
+    // no-op for a childless widget, so a flat tree's `id`/`rect`
+    // below are `node`'s own) for the deepest one `position`
+    // actually lands on — the nested child it is, or `node`
+    // itself for a gap none of its children cover.
+    let layout = crate::backend::layout_like_paint(&*backend, node.widget.as_ref(), node.rect);
+    let hit = crate::frame_tree::deepest_in_node(
+        tree,
+        node.id,
+        node.rect,
+        node.widget.as_ref(),
+        layout.as_ref(),
+        position,
+    );
+    let id = hit.id;
+    let focusable = !matches!(hit.widget.focus(), FocusSpec::None);
+    if focusable && !double_click {
+        backend.set_focus(Some(id));
+    }
+    let routed = RoutedEvent::Pointer {
+        kind,
+        sub: None,
+        local: local_point(position, hit.rect),
+        mods,
+    };
+    let (outcome, answer) = dispatch_widget_press(id, hit.rect, hit.widget, &routed, backend, app);
+    if answer.claims_press(focusable) {
         return outcome;
     }
+
+    // The deepest node ignored the press: offer it to each ancestor in
+    // turn, outermost-bound, resolving every ancestor's current widget
+    // value back from the same root `node`/`layout` `deepest_in_node`
+    // just descended from. An ancestor is never a focus target of its
+    // own for this walk (`focusable = false` below) — only the deepest
+    // node's own `focus()` answer, already handled above, ever moves
+    // focus on a press.
+    //
+    // A step that is `Claimed` but whose `NodeAnswer` still didn't
+    // `claims_press` (a non-focusable, non-capturing widget that answered
+    // `Handled::Consumed` — e.g. a modal `Dialog` with no buttons
+    // intercepting a click on its box) keeps bubbling to find a more
+    // specific claimant, but it already consumed the press: `accumulated`
+    // tracks the claimed/bubbled kind across the whole walk, merging in
+    // every step's `Reaction` along the way, so the final fallback doesn't
+    // hand the same press to `app.handle` as if nothing had touched it.
+    let mut accumulated = outcome;
+    let mut current = id;
+    // `visited` guards against `parent_of`'s index ever pointing the walk
+    // back on itself (a reused `WidgetId` across two branches, or an
+    // ancestor sharing an id with its own descendant) — a cycle there
+    // would otherwise hang event routing. One entry per node actually
+    // visited keeps this O(depth) on the ordinary, acyclic tree.
+    let mut visited = vec![current];
+    while let Some(parent_id) = tree.parent_of(&current) {
+        if visited.contains(&parent_id) {
+            break;
+        }
+        let Some((parent_rect, parent_widget, _)) = crate::frame_tree::resolve_in_node(
+            tree,
+            node.id,
+            node.rect,
+            node.widget.as_ref(),
+            layout.as_ref(),
+            &parent_id,
+        ) else {
+            break;
+        };
+        let routed = RoutedEvent::Pointer {
+            kind,
+            sub: None,
+            local: local_point(position, parent_rect),
+            mods,
+        };
+        let (parent_outcome, parent_answer) =
+            dispatch_widget_press(parent_id, parent_rect, parent_widget, &routed, backend, app);
+        if parent_answer.claims_press(false) {
+            return parent_outcome;
+        }
+        accumulated = match (accumulated, parent_outcome) {
+            (WidgetRouteOutcome::Bubble(a), WidgetRouteOutcome::Bubble(b)) => {
+                WidgetRouteOutcome::Bubble(a.merge(b))
+            }
+            (WidgetRouteOutcome::Claimed(a), other) | (other, WidgetRouteOutcome::Claimed(a)) => {
+                WidgetRouteOutcome::Claimed(a.merge(other.reaction()))
+            }
+        };
+        visited.push(parent_id);
+        current = parent_id;
+    }
+
+    bubble_to_flat_container(
+        position,
+        button,
+        double_click,
+        accumulated,
+        backend,
+        app,
+        tree,
+    )
+}
+
+/// [`route_press`]'s last fallback: the innermost flat clickable
+/// container ([`FrameTree::container_at`]) containing `position` — the
+/// flat form of the same bubbling mechanism the nested ancestor walk
+/// above runs, for a container pushed via [`FrameTree::push_container`]
+/// rather than held as a [`crate::primitives::container::Container`]
+/// node in the tree. `accumulated` carries the claimed/bubbled kind and
+/// every side effect the node and its ancestors already produced while
+/// declining the press (`Claimed` if any of them already answered
+/// `Handled::Consumed`/`Handled::Event` without `claims_press` — e.g. a
+/// non-focusable widget like a button-less `Dialog` intercepting a
+/// click — `Bubble` only when every one of them truly ignored it). A
+/// container that claims it folds `accumulated`'s `Reaction` into its own
+/// [`UiEvent::ContainerClicked`] handling; when none does, `accumulated`
+/// is returned as-is, so a press already `Claimed` upstream never leaks
+/// through to `app.handle` as a raw, unrouted event.
+fn bubble_to_flat_container<B, A>(
+    position: Point,
+    button: MouseButton,
+    double_click: bool,
+    accumulated: WidgetRouteOutcome,
+    backend: &mut B,
+    app: &mut A,
+    tree: &FrameTree,
+) -> WidgetRouteOutcome
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
     let Some(container) = tree.container_at(position) else {
-        return outcome;
+        return accumulated;
     };
     let clicked = UiEvent::ContainerClicked {
         container: container.id,
         button,
         double_click,
     };
-    WidgetRouteOutcome::Claimed(outcome.reaction().merge(app.handle(clicked, backend)))
+    WidgetRouteOutcome::Claimed(accumulated.reaction().merge(app.handle(clicked, backend)))
 }
 
 /// `DoubleClick` arm of [`route_widget_event`]: hit-test, then deliver
@@ -1091,15 +1233,26 @@ where
     let Some(node) = tree.hit_test(position) else {
         return WidgetRouteOutcome::Bubble(Reaction::Continue);
     };
-    let id = node.id;
-    let local = local_point(position, node.rect);
+    // The same deepest-match descent `route_press` runs — a wheel over a
+    // nested child scrolls the child, not its container.
+    let layout = crate::backend::layout_like_paint(&*backend, node.widget.as_ref(), node.rect);
+    let hit = crate::frame_tree::deepest_in_node(
+        tree,
+        node.id,
+        node.rect,
+        node.widget.as_ref(),
+        layout.as_ref(),
+        position,
+    );
+    let id = hit.id;
+    let local = local_point(position, hit.rect);
     let routed = RoutedEvent::Wheel {
         dx: delta.x,
         dy: delta.y,
         local,
         mods: Modifiers::default(),
     };
-    dispatch_widget_routed_event(id, node, &routed, backend, app)
+    dispatch_widget_routed_event(id, hit.rect, hit.widget, &routed, backend, app)
 }
 
 /// `MouseUp` arm of [`route_widget_event`]: deliver [`PointerKind::Up`] to
@@ -1107,9 +1260,12 @@ where
 /// [`EventHost::capture_pointer`]), the same capture-bypasses-hit-test rule
 /// [`route_widget_move`] follows — a release has to reach the widget that
 /// is still dragging even if the pointer has since left its bounds.
-/// `Bubble(Continue)` when nothing is captured, including a capture whose
-/// widget id this frame's tree doesn't have — there is nothing to
-/// release either way.
+/// Resolved through [`dispatch_to_id`], so a capture held by a nested
+/// descendant (reached only through its container's own
+/// [`DynWidget::children`]) still receives its `Up` and can release
+/// itself. `Bubble(Continue)` when nothing is captured, including a
+/// capture whose widget id this frame's tree doesn't have, at any depth —
+/// there is nothing to release either way.
 fn route_widget_pointer_up<B, A>(
     position: Point,
     button: MouseButton,
@@ -1124,16 +1280,20 @@ where
     let Some(captured_id) = backend.widget_routing_mut().and_then(|r| r.captured) else {
         return WidgetRouteOutcome::Bubble(Reaction::Continue);
     };
-    let Some(node) = tree.find(&captured_id) else {
-        return WidgetRouteOutcome::Bubble(Reaction::Continue);
-    };
-    let routed = RoutedEvent::Pointer {
-        kind: PointerKind::Up(button),
-        sub: None,
-        local: local_point(position, node.rect),
-        mods: Modifiers::default(),
-    };
-    dispatch_widget_routed_event(captured_id, node, &routed, backend, app)
+    dispatch_to_id(
+        tree,
+        captured_id,
+        backend,
+        app,
+        |_| true,
+        |rect| RoutedEvent::Pointer {
+            kind: PointerKind::Up(button),
+            sub: None,
+            local: local_point(position, rect),
+            mods: Modifiers::default(),
+        },
+    )
+    .unwrap_or(WidgetRouteOutcome::Bubble(Reaction::Continue))
 }
 
 /// `KeyPressed` arm of [`route_widget_event`]: route to whichever widget
@@ -1171,7 +1331,14 @@ where
         modifiers,
         repeat,
     });
-    dispatch_widget_routed_event(focused, node, &routed, backend, app)
+    dispatch_widget_routed_event(
+        focused,
+        node.rect,
+        node.widget.as_ref(),
+        &routed,
+        backend,
+        app,
+    )
 }
 
 /// `CompositionStarted`/`CompositionUpdated`/`CompositionCommitted`/
@@ -1198,7 +1365,14 @@ where
     let Some(node) = tree.find(&focused) else {
         return WidgetRouteOutcome::Bubble(Reaction::Continue);
     };
-    dispatch_widget_routed_event(focused, node, &routed, backend, app)
+    dispatch_widget_routed_event(
+        focused,
+        node.rect,
+        node.widget.as_ref(),
+        &routed,
+        backend,
+        app,
+    )
 }
 
 /// [`preprocess_event`]'s step 2b: move keyboard focus `delta` stops
@@ -1229,7 +1403,14 @@ where
     tree_focus.set_focus_visible(true);
     let routed = RoutedEvent::FocusIn(Some(next));
     Some(
-        match dispatch_widget_routed_event(id, node, &routed, backend, app) {
+        match dispatch_widget_routed_event(
+            id,
+            node.rect,
+            node.widget.as_ref(),
+            &routed,
+            backend,
+            app,
+        ) {
             WidgetRouteOutcome::Claimed(outcome) => outcome,
             WidgetRouteOutcome::Bubble(reaction) => reaction.merge(EventOutcome::Redraw),
         },
@@ -1278,6 +1459,10 @@ where
 /// a drag/resize/scrollbar-track gesture depends on. Otherwise falls
 /// through to [`route_widget_hover`] for plain Enter/Leave tracking.
 ///
+/// Resolved through [`dispatch_to_id`], so a capture held by a nested
+/// descendant still receives every `Move` while captured, not just the
+/// root node it is reached through.
+///
 /// Returns the `Reaction` [`dispatch_widget_routed_event`] produced
 /// (`Reaction::Continue` when nothing was dispatched, e.g. the captured
 /// id doesn't name a live node anymore) — the move is never *claimed*
@@ -1295,18 +1480,81 @@ where
     A: AppLogic,
 {
     if let Some(captured_id) = backend.widget_routing_mut().and_then(|r| r.captured) {
-        if let Some(node) = tree.find(&captured_id) {
-            let routed = RoutedEvent::Pointer {
+        if let Some(outcome) = dispatch_to_id(
+            tree,
+            captured_id,
+            backend,
+            app,
+            |_| true,
+            |rect| RoutedEvent::Pointer {
                 kind: PointerKind::Move,
                 sub: None,
-                local: local_point(position, node.rect),
+                local: local_point(position, rect),
                 mods: Modifiers::default(),
-            };
-            return dispatch_widget_routed_event(captured_id, node, &routed, backend, app)
-                .reaction();
+            },
+        ) {
+            return outcome.reaction();
         }
     }
     route_widget_hover(position, backend, app, tree)
+}
+
+/// Dispatch `make_routed(rect)` to whichever node currently addresses
+/// `target`: a root node ([`FrameTree::find`]'s already-flat, already-fast
+/// path), or — when no root names it — a descendant reached through one
+/// of them via [`DynWidget::children`], resolved by id the same way
+/// [`deepest_in_node`][crate::frame_tree::deepest_in_node] resolves by
+/// point. Skips the dispatch (answering `None`, same as not finding
+/// `target` at all) when `guard` declines the widget it found — e.g.
+/// [`route_widget_hover_move`]'s `RECEIVES_HOVER_MOVES` opt-in. `None`
+/// when neither a root nor a descendant names `target` (the widget left
+/// this frame's tree entirely).
+fn dispatch_to_id<B, A>(
+    tree: &FrameTree,
+    target: WidgetId,
+    backend: &mut B,
+    app: &mut A,
+    guard: impl Fn(&dyn crate::primitive::DynWidget) -> bool,
+    make_routed: impl FnOnce(crate::event::Rect) -> RoutedEvent,
+) -> Option<WidgetRouteOutcome>
+where
+    B: PreprocessBackend + crate::Backend,
+    A: AppLogic,
+{
+    if let Some(node) = tree.find(&target) {
+        if !guard(node.widget.as_ref()) {
+            return None;
+        }
+        let routed = make_routed(node.rect);
+        return Some(dispatch_widget_routed_event(
+            target,
+            node.rect,
+            node.widget.as_ref(),
+            &routed,
+            backend,
+            app,
+        ));
+    }
+    for node in tree.nodes() {
+        let layout = crate::backend::layout_like_paint(&*backend, node.widget.as_ref(), node.rect);
+        if let Some((rect, widget, _layout)) = crate::frame_tree::resolve_in_node(
+            tree,
+            node.id,
+            node.rect,
+            node.widget.as_ref(),
+            layout.as_ref(),
+            &target,
+        ) {
+            if !guard(widget) {
+                return None;
+            }
+            let routed = make_routed(rect);
+            return Some(dispatch_widget_routed_event(
+                target, rect, widget, &routed, backend, app,
+            ));
+        }
+    }
+    None
 }
 
 /// [`route_widget_move`]'s no-capture path: synthesize
@@ -1330,8 +1578,27 @@ where
     B: PreprocessBackend + crate::Backend,
     A: AppLogic,
 {
+    // Descend into the hit node's own `DynWidget::children()` — a no-op
+    // for a childless widget, so a flat tree hovers exactly the node
+    // `tree.hit` already names — for the deepest one `position` actually
+    // lands on, so a nested child is what gets tracked as hovered, not
+    // its container.
     let hit_id = match tree.hit(position) {
-        Some(crate::frame_tree::FrameHit::Node(node)) => Some(node.id),
+        Some(crate::frame_tree::FrameHit::Node(node)) => {
+            let layout =
+                crate::backend::layout_like_paint(&*backend, node.widget.as_ref(), node.rect);
+            Some(
+                crate::frame_tree::deepest_in_node(
+                    tree,
+                    node.id,
+                    node.rect,
+                    node.widget.as_ref(),
+                    layout.as_ref(),
+                    position,
+                )
+                .id,
+            )
+        }
         _ => None,
     };
     let Some(routing) = backend.widget_routing_mut() else {
@@ -1344,30 +1611,42 @@ where
 
     let mut reaction = Reaction::Continue;
     if let Some(prev_id) = previous {
-        if let Some(prev_node) = tree.find(&prev_id) {
-            let routed = RoutedEvent::Pointer {
-                kind: PointerKind::Leave,
-                sub: None,
-                local: local_point(position, prev_node.rect),
-                mods: Modifiers::default(),
-            };
-            reaction = reaction.merge(
-                dispatch_widget_routed_event(prev_id, prev_node, &routed, backend, app).reaction(),
-            );
-        }
+        reaction = reaction.merge(
+            dispatch_to_id(
+                tree,
+                prev_id,
+                backend,
+                app,
+                |_| true,
+                |rect| RoutedEvent::Pointer {
+                    kind: PointerKind::Leave,
+                    sub: None,
+                    local: local_point(position, rect),
+                    mods: Modifiers::default(),
+                },
+            )
+            .map(|outcome| outcome.reaction())
+            .unwrap_or(Reaction::Continue),
+        );
     }
     if let Some(new_id) = hit_id {
-        if let Some(new_node) = tree.find(&new_id) {
-            let routed = RoutedEvent::Pointer {
-                kind: PointerKind::Enter,
-                sub: None,
-                local: local_point(position, new_node.rect),
-                mods: Modifiers::default(),
-            };
-            reaction = reaction.merge(
-                dispatch_widget_routed_event(new_id, new_node, &routed, backend, app).reaction(),
-            );
-        }
+        reaction = reaction.merge(
+            dispatch_to_id(
+                tree,
+                new_id,
+                backend,
+                app,
+                |_| true,
+                |rect| RoutedEvent::Pointer {
+                    kind: PointerKind::Enter,
+                    sub: None,
+                    local: local_point(position, rect),
+                    mods: Modifiers::default(),
+                },
+            )
+            .map(|outcome| outcome.reaction())
+            .unwrap_or(Reaction::Continue),
+        );
     }
     if let Some(routing) = backend.widget_routing_mut() {
         routing.hovered = hit_id;
@@ -1393,16 +1672,21 @@ where
     let Some(id) = hovered else {
         return Reaction::Continue;
     };
-    let Some(node) = tree.find(&id).filter(|n| n.widget.receives_hover_moves()) else {
-        return Reaction::Continue;
-    };
-    let routed = RoutedEvent::Pointer {
-        kind: PointerKind::Move,
-        sub: None,
-        local: local_point(position, node.rect),
-        mods: Modifiers::default(),
-    };
-    dispatch_widget_routed_event(id, node, &routed, backend, app).reaction()
+    dispatch_to_id(
+        tree,
+        id,
+        backend,
+        app,
+        |widget| widget.receives_hover_moves(),
+        |rect| RoutedEvent::Pointer {
+            kind: PointerKind::Move,
+            sub: None,
+            local: local_point(position, rect),
+            mods: Modifiers::default(),
+        },
+    )
+    .map(|outcome| outcome.reaction())
+    .unwrap_or(Reaction::Continue)
 }
 
 /// `local` coordinates for a point relative to `rect`'s origin — what
@@ -1523,7 +1807,8 @@ impl EventHost for WidgetEventHost<'_> {
 /// have used this frame).
 fn dispatch_widget_routed_event<B, A>(
     id: WidgetId,
-    node: &FrameTreeNode,
+    rect: crate::event::Rect,
+    widget: &dyn crate::primitive::DynWidget,
     routed: &RoutedEvent,
     backend: &mut B,
     app: &mut A,
@@ -1532,7 +1817,7 @@ where
     B: PreprocessBackend + crate::Backend,
     A: AppLogic,
 {
-    dispatch_widget_press(id, node, routed, backend, app).0
+    dispatch_widget_press(id, rect, widget, routed, backend, app).0
 }
 
 /// How a node answered a routed event: the [`Handled`] variant it
@@ -1567,7 +1852,8 @@ impl NodeAnswer {
 /// answered, for the press arms that fall back to a clickable container.
 fn dispatch_widget_press<B, A>(
     id: WidgetId,
-    node: &FrameTreeNode,
+    rect: crate::event::Rect,
+    widget: &dyn crate::primitive::DynWidget,
     routed: &RoutedEvent,
     backend: &mut B,
     app: &mut A,
@@ -1586,13 +1872,13 @@ where
     // with, so this hit-test runs against the geometry that was painted —
     // text measured as it was drawn, rows shifted by the scroll they
     // were drawn at.
-    let layout = crate::backend::layout_like_paint(&*backend, node.widget.as_ref(), node.rect);
+    let layout = crate::backend::layout_like_paint(&*backend, widget, rect);
     let currently_focused = backend.focus_tree().focused().copied();
 
     let mut intents = WidgetHostIntents::default();
     let text_surface = backend.paint_surface();
     let outcome = crate::widget_state::with_widget_states(|states| {
-        let state = states.state_for(id, node.widget.as_ref());
+        let state = states.state_for(id, widget);
         let mut host = WidgetEventHost {
             currently_focused,
             units,
@@ -1600,7 +1886,7 @@ where
             text_surface,
         };
         let mut cx = EventCx::new(id, &mut host);
-        node.widget.handle(state, routed, &*layout, &mut cx)
+        widget.handle(state, routed, &*layout, &mut cx)
     });
 
     if let Some((focus_id, sub)) = intents.focus_request {
@@ -1647,10 +1933,10 @@ where
     let requested = if matches!(outcome, Handled::Ignored) {
         None
     } else {
-        let after = crate::backend::layout_like_paint(&*backend, node.widget.as_ref(), node.rect);
+        let after = crate::backend::layout_like_paint(&*backend, widget, rect);
         crate::widget_state::with_widget_states(|states| {
-            let state = states.state_for(id, node.widget.as_ref());
-            node.widget.data_requested(state, &*after)
+            let state = states.state_for(id, widget);
+            widget.data_requested(state, &*after)
         })
     };
     let answer = match &outcome {
@@ -3729,6 +4015,472 @@ mod widget_routing_tests {
                 Reaction::Continue,
                 Reaction::Redraw,
             ]
+        );
+    }
+}
+
+/// End-to-end proof that the widget-contract routing engine recurses into
+/// a pushed node's own [`crate::primitive::DynWidget::children`] — the
+/// [`Container`] nesting case, against the real [`crate::tui::TuiBackend`]
+/// exactly as [`widget_routing_tests`] proves the flat case.
+#[cfg(all(test, feature = "tui"))]
+mod container_routing_tests {
+    use super::*;
+    use crate::a11y::{A11yInfo, A11yPrimitive};
+    use crate::event::Rect;
+    use crate::interactive::{Interactive, WidgetAction};
+    use crate::layout::stack::StackChild;
+    use crate::primitive::{LayoutCtx, Primitive};
+    use crate::runner::Reaction;
+    use crate::tui::TuiBackend;
+    use crate::{Backend, Child, Container, Flow, SectionSize};
+
+    /// A focusable leaf with a persistent `hovered`/`pressed` flag, a
+    /// tooltip for itself, and a pointer capture it takes on press and
+    /// releases on the matching `Up` — the minimal [`Interactive`] widget
+    /// needed to prove a press, hover, tooltip and capture/release all
+    /// reach *this exact value*, under *its own* id, rather than the
+    /// [`Container`] wrapping it.
+    #[derive(Debug)]
+    struct Leaf {
+        id: WidgetId,
+        tooltip: Option<&'static str>,
+    }
+
+    impl Leaf {
+        fn new(id: WidgetId) -> Self {
+            Self { id, tooltip: None }
+        }
+
+        fn with_tooltip(id: WidgetId, tooltip: &'static str) -> Self {
+            Self {
+                id,
+                tooltip: Some(tooltip),
+            }
+        }
+    }
+
+    #[derive(Debug, Default, Clone, PartialEq)]
+    struct LeafState {
+        pressed: bool,
+        hovered: bool,
+        released: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Pressed;
+
+    impl WidgetAction for Pressed {
+        fn into_ui_event(self, id: WidgetId) -> UiEvent {
+            UiEvent::FocusChanged(Some(id))
+        }
+    }
+
+    impl A11yPrimitive for Leaf {
+        fn a11y_info(&self) -> A11yInfo {
+            A11yInfo::default()
+        }
+    }
+
+    impl Primitive for Leaf {
+        type Layout = Rect;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(
+            &self,
+            _layout: &Rect,
+            _surface: &mut dyn crate::paint_surface::PaintSurface,
+            _env: &crate::PaintEnv,
+        ) {
+        }
+    }
+
+    impl Interactive for Leaf {
+        type State = LeafState;
+        type Action = Pressed;
+
+        fn focus(&self) -> FocusSpec {
+            FocusSpec::Stop
+        }
+
+        fn handle(
+            &self,
+            state: &mut LeafState,
+            event: &RoutedEvent,
+            _layout: &Rect,
+            cx: &mut EventCx,
+        ) -> Handled<Pressed> {
+            match event {
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Down(_),
+                    ..
+                } => {
+                    state.pressed = true;
+                    cx.capture_pointer();
+                    Handled::Event(Pressed)
+                }
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Up(_),
+                    ..
+                } => {
+                    state.released = true;
+                    cx.release_pointer();
+                    Handled::Consumed
+                }
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Enter,
+                    ..
+                } => {
+                    state.hovered = true;
+                    Handled::Consumed
+                }
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Leave,
+                    ..
+                } => {
+                    state.hovered = false;
+                    Handled::Consumed
+                }
+                _ => Handled::Ignored,
+            }
+        }
+
+        /// One self-addressed sub-region covering the whole widget, in
+        /// widget-local coordinates (matching every other
+        /// `sub_regions` impl's own convention) — lets [`Leaf`] describe
+        /// a tooltip for *itself* through the same
+        /// [`Interactive::sub_region_tooltip`] mechanism a composite
+        /// uses for one of its parts, so
+        /// [`crate::frame_tree::FrameTree::tooltip_at`] has something to
+        /// resolve for a plain leaf with no sub-parts of its own.
+        fn sub_regions(&self, layout: &Rect) -> Vec<(Rect, crate::interactive::SubTarget)> {
+            vec![(
+                Rect::new(0.0, 0.0, layout.width, layout.height),
+                crate::interactive::SubTarget(0),
+            )]
+        }
+
+        fn sub_region_id(
+            &self,
+            _layout: &Rect,
+            _sub: crate::interactive::SubTarget,
+        ) -> Option<WidgetId> {
+            Some(self.id)
+        }
+
+        fn sub_region_tooltip(
+            &self,
+            _layout: &Rect,
+            _sub: crate::interactive::SubTarget,
+        ) -> Option<String> {
+            self.tooltip.map(str::to_string)
+        }
+    }
+
+    /// The tooltip [`nested_tree`]'s leaf answers for itself.
+    const LEAF_TOOLTIP: &str = "leaf tooltip";
+
+    /// `Row(row) [ Column(column) [ Leaf(leaf), fixed to its own single
+    /// top row of the column's 10 ]]` — the column's own rect
+    /// (0,0,20,10) has rows below the leaf that neither it nor any
+    /// other child covers, the gap-between-children case. `row_clickable`
+    /// makes the outermost `Row` a clickable container, for the
+    /// ancestor-bubbling tests below; `false` reproduces the plain tree
+    /// every other test in this module uses.
+    fn nested_tree(
+        row: WidgetId,
+        column: WidgetId,
+        leaf: WidgetId,
+        row_clickable: bool,
+    ) -> FrameTree {
+        let column_widget = Container::new(column, Flow::Column).with_children([Child::new(
+            Leaf::with_tooltip(leaf, LEAF_TOOLTIP),
+        )
+        .with_size(StackChild {
+            size: SectionSize::Fixed(1),
+            min: None,
+            max: None,
+        })]);
+        let row_widget = Container::new(row, Flow::Row)
+            .with_children([Child::new(column_widget)])
+            .with_clickable(row_clickable);
+        let mut tree = FrameTree::new();
+        tree.push(row, Rect::new(0.0, 0.0, 20.0, 10.0), Box::new(row_widget));
+        tree
+    }
+
+    struct NestedApp {
+        row: WidgetId,
+        column: WidgetId,
+        leaf: WidgetId,
+        row_clickable: bool,
+        received: Vec<UiEvent>,
+    }
+
+    impl AppLogic for NestedApp {
+        type AreaId = ();
+
+        fn render(&self, _backend: &mut dyn crate::Backend, _area: ()) {}
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn crate::Backend) -> Reaction {
+            let reaction = match &event {
+                UiEvent::MouseMoved { .. } => Reaction::Continue,
+                _ => Reaction::Redraw,
+            };
+            self.received.push(event);
+            reaction
+        }
+
+        fn frame_tree(&self, _area: ()) -> FrameTree {
+            nested_tree(self.row, self.column, self.leaf, self.row_clickable)
+        }
+    }
+
+    fn harness() -> (TuiBackend, NestedApp) {
+        (
+            TuiBackend::new(),
+            NestedApp {
+                row: WidgetId::new("row"),
+                column: WidgetId::new("column"),
+                leaf: WidgetId::new("leaf"),
+                row_clickable: false,
+                received: Vec::new(),
+            },
+        )
+    }
+
+    /// [`harness`], with the outermost `Row` made a clickable container —
+    /// the ancestor-bubbling tests' own fixture.
+    fn clickable_row_harness() -> (TuiBackend, NestedApp) {
+        let (backend, mut app) = harness();
+        app.row_clickable = true;
+        (backend, app)
+    }
+
+    fn mouse_down_at(x: f32, y: f32) -> UiEvent {
+        UiEvent::MouseDown {
+            widget: None,
+            button: MouseButton::Left,
+            position: Point::new(x, y),
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn leaf_state(app: &NestedApp) -> LeafState {
+        crate::widget_state::with_widget_states(|states| {
+            states
+                .state_for(app.leaf, &Leaf::new(app.leaf))
+                .downcast_mut::<LeafState>()
+                .unwrap()
+                .clone()
+        })
+    }
+
+    /// A click inside the leaf's own rect, however deep it is nested,
+    /// focuses and reaches it under its own id — never the `Row`/`Column`
+    /// wrapping it.
+    #[test]
+    fn a_click_reaches_the_nested_leaf_under_its_own_id() {
+        let (mut backend, mut app) = harness();
+
+        preprocess_event(mouse_down_at(1.0, 0.0), &mut backend, &mut app);
+
+        assert_eq!(backend.focus_tree().focused(), Some(&(app.leaf, None)));
+        assert!(leaf_state(&app).pressed);
+        assert_eq!(
+            app.received,
+            vec![UiEvent::FocusChanged(Some(app.leaf))],
+            "the leaf's own `Pressed` action, not a Row/Column event"
+        );
+    }
+
+    /// Hovering the leaf's own rect flips its own persisted `hovered`
+    /// flag — the same `Enter`/`Leave` synthesis [`widget_routing_tests`]
+    /// proves flat, now through two levels of `Container` nesting.
+    #[test]
+    fn hovering_the_nested_leaf_flips_its_own_hovered_flag() {
+        let (mut backend, mut app) = harness();
+
+        preprocess_event(
+            UiEvent::MouseMoved {
+                position: Point::new(1.0, 0.0),
+                buttons: Default::default(),
+            },
+            &mut backend,
+            &mut app,
+        );
+        assert!(
+            leaf_state(&app).hovered,
+            "a point inside the leaf's own rect must hover the leaf, not its container"
+        );
+
+        preprocess_event(
+            UiEvent::MouseMoved {
+                position: Point::new(1.0, 5.0),
+                buttons: Default::default(),
+            },
+            &mut backend,
+            &mut app,
+        );
+        assert!(
+            !leaf_state(&app).hovered,
+            "moving into the column's own gap below the leaf must leave it"
+        );
+    }
+
+    /// A click in the column's own gap — inside its rect but below the
+    /// leaf's fixed top 1 row — reaches neither the leaf nor any other
+    /// child: hit-testing answers the `Row`/`Column` nodes themselves,
+    /// which are `non_interactive!` and so report nothing, leaving the
+    /// raw event to bubble to the app untouched. A hover into the same
+    /// gap proves the deepest-match descent actually landed on the
+    /// `Column`, not just that it missed the `Leaf`.
+    #[test]
+    fn a_click_in_the_gap_between_children_answers_the_container_not_the_leaf() {
+        let (mut backend, mut app) = harness();
+
+        preprocess_event(mouse_down_at(1.0, 5.0), &mut backend, &mut app);
+
+        assert_eq!(backend.focus_tree().focused(), None);
+        assert!(!leaf_state(&app).pressed);
+        assert_eq!(app.received, vec![mouse_down_at(1.0, 5.0)]);
+
+        preprocess_event(
+            UiEvent::MouseMoved {
+                position: Point::new(1.0, 5.0),
+                buttons: Default::default(),
+            },
+            &mut backend,
+            &mut app,
+        );
+        assert_eq!(
+            backend.widget_routing_mut().unwrap().hovered,
+            Some(app.column),
+            "the gap's deepest match is the Column itself, not the Row or the Leaf"
+        );
+    }
+
+    /// The gap click from the test above, against [`clickable_row_harness`]:
+    /// the deepest match (the `Column`) still ignores it — it is not
+    /// clickable — but the ancestor-bubbling walk offers the same press
+    /// to its parent, the clickable `Row`, two levels up, which claims it
+    /// as [`UiEvent::ContainerClicked`]. The press never reaches the
+    /// `Leaf`, which this click's position doesn't even cover.
+    #[test]
+    fn a_child_ignoring_a_press_lets_its_clickable_grandparent_claim_it() {
+        let (mut backend, mut app) = clickable_row_harness();
+
+        preprocess_event(mouse_down_at(1.0, 5.0), &mut backend, &mut app);
+
+        assert_eq!(
+            backend.focus_tree().focused(),
+            None,
+            "a clickable container is never a focus target"
+        );
+        assert!(!leaf_state(&app).pressed);
+        assert_eq!(
+            app.received,
+            vec![UiEvent::ContainerClicked {
+                container: app.row,
+                button: MouseButton::Left,
+                double_click: false,
+            }],
+            "the Row two levels up claims the press the Column ignored"
+        );
+    }
+
+    /// The same [`clickable_row_harness`], but the press lands on the
+    /// `Leaf` itself: the `Leaf` claims it (it always does, for a `Down`),
+    /// so the ancestor walk never starts — the clickable `Row` sees
+    /// nothing, even though it encloses the point too.
+    #[test]
+    fn a_child_that_claims_the_press_stops_the_bubble() {
+        let (mut backend, mut app) = clickable_row_harness();
+
+        preprocess_event(mouse_down_at(1.0, 0.0), &mut backend, &mut app);
+
+        assert_eq!(backend.focus_tree().focused(), Some(&(app.leaf, None)));
+        assert!(leaf_state(&app).pressed);
+        assert_eq!(
+            app.received,
+            vec![UiEvent::FocusChanged(Some(app.leaf))],
+            "the Leaf's own claimed press, no ContainerClicked from the Row above it"
+        );
+    }
+
+    /// The leaf's own [`Interactive::sub_region_tooltip`] answers under
+    /// its own id — the "tooltip works per child" half of the
+    /// container-routing contract — resolved by [`FrameTree::tooltip_at`]
+    /// through the same deepest-match descent press and hover use.
+    /// Outside the leaf's rect, the deepest match is the `Column`, which
+    /// has no sub-regions of its own, so there is no tooltip.
+    #[test]
+    fn a_tooltip_reaches_the_nested_leaf_under_its_own_id() {
+        let (backend, app) = harness();
+
+        let tree = app.frame_tree(());
+        let (id, text, rect) = tree
+            .tooltip_at(Point::new(1.0, 0.0), &backend)
+            .expect("the leaf's own tooltip");
+        assert_eq!(id, app.leaf);
+        assert_eq!(text, LEAF_TOOLTIP);
+        assert_eq!(rect, Rect::new(0.0, 0.0, 20.0, 1.0));
+
+        assert!(
+            tree.tooltip_at(Point::new(1.0, 5.0), &backend).is_none(),
+            "the Column the gap answers has no tooltip of its own"
+        );
+
+        // The descent `tooltip_at` just ran through recorded every level,
+        // not just the leaf's own immediate parent — the internal index a
+        // later ancestor-bubbling walk (D-041) climbs with.
+        assert_eq!(tree.parent_of(&app.leaf), Some(app.column));
+        assert_eq!(tree.parent_of(&app.column), Some(app.row));
+        assert_eq!(tree.parent_of(&app.row), None, "a root node has no parent");
+    }
+
+    /// A nested descendant that captures the pointer on press still
+    /// receives its matching `Up` (and can release itself with it),
+    /// resolved by [`dispatch_to_id`] the same way a root capture
+    /// already was. Without that resolution the capture can never be
+    /// released: `tree.find` only sees root nodes, never the `Leaf`
+    /// nested two levels inside `Row`/`Column`.
+    #[test]
+    fn a_nested_capture_releases_on_its_own_pointer_up() {
+        let (mut backend, mut app) = harness();
+
+        preprocess_event(mouse_down_at(1.0, 0.0), &mut backend, &mut app);
+        assert_eq!(
+            backend.widget_routing_mut().unwrap().captured,
+            Some(app.leaf),
+            "the Leaf's own `capture_pointer` call must be recorded under its own id"
+        );
+
+        preprocess_event(
+            UiEvent::MouseUp {
+                widget: None,
+                button: MouseButton::Left,
+                position: Point::new(1.0, 0.0),
+            },
+            &mut backend,
+            &mut app,
+        );
+        assert!(
+            leaf_state(&app).released,
+            "the nested Leaf must receive its own PointerKind::Up to release itself"
+        );
+        assert_eq!(
+            backend.widget_routing_mut().unwrap().captured,
+            None,
+            "the Leaf's own `release_pointer` call must clear the capture"
         );
     }
 }

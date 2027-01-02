@@ -75,14 +75,35 @@ Other patterns worth knowing before you reinvent them:
 The same Beekeeper-Studio-shaped SQL client exists for Rust
 (`quadraui` crate, `examples/common/db_client_app.rs`), Node
 (`@quadraui/node`, `examples/db_client_app.ts`) and Python
-(`examples/db_client_app.py` in the quadraui repo,
-https://github.com/JDonaghy/quadraui/tree/main/quadraui-py/examples — not
-inside the wheel). Read it before designing a large Python app: it uses
-`ShellApp` chrome, `ToolbarStrip`, `CodeEditor` + `Table` in `Split`s,
-`Chat`/`ChatModel`, a `Widget` subclass for the ER diagram (raw pointer and
-wheel events), forms, a palette and an export wizard. Query execution and AI
-replies are mocked. Python names are snake_case with `on_*` callbacks; each
-construct maps one-to-one to the Node version.
+(`quadraui/examples/db_client_app.py`, shipped inside this wheel — find it
+with `python -c "import quadraui.examples.db_client_app as m; print(m.__file__)"`
+and run it with `python -m quadraui.examples.db_client_app [--tui|--native]`;
+with no flag it prints one screen and exits). Read it before designing a
+large Python app: it uses `ShellApp` chrome (codicon activity bar), a pill
+`ToolbarStrip` with an overflow menu, a `CodeEditor` over a `Document`, a
+`Table`, `MultiSectionView` with `TableBody` sections, `Chat`/`ChatModel`
+with markdown replies (`markdown_to_styled`), a `Widget` subclass for the ER
+diagram (raw pointer and wheel events), forms, a palette and an export
+wizard. Query execution and AI replies are mocked. Python names are
+snake_case with `on_*` callbacks; each construct maps one-to-one to the
+Node version.
+
+Recipes, found by name in the file:
+
+- **Pill toolbar on a pixel host:** `ToolbarStrip(..., valign="Center",
+  button_height=, button_padding=)`; put actions directly in the strip, not
+  in a `Group` (group children ignore `button_padding`). `on_overflow(id,
+  rect)` gives the chevron's bounds: open the menu at `rect.x, rect.y +
+  rect.height`.
+- **Padded, centred text and buttons:** `Text(s, padding={"x": n},
+  valign="Center")`, `Button(..., height=, valign=)`, `ComboBox(...,
+  padding_x=)`.
+- **Editable text and the Edit menu:** `CodeEditor(doc, ...)` over a
+  `Document`; `doc.undo()/redo()/select_all()/cut()/copy()`. In a handler,
+  write the clipboard with `app.actions.clipboard_write_text`, not
+  `app.qui` (it is borrowed mid-dispatch and raises `Already borrowed`).
+- **Known gap:** a handler cannot read the clipboard, so Paste is disabled
+  (marked `GAP:`).
 
 Every place the Python binding lacked something is marked `# GAP:` in the
 file. Check those before assuming a capability is missing or present:

@@ -23,14 +23,26 @@
 //! [`Primitive::paint_cells`] this type already implements — see
 //! [`Chrome`]'s own doc for each variant's look and TUI degrade.
 //!
-//! Not yet wired up: a `Container` has no `adapt` and no event routing of
-//! its own — [`crate::interactive::Interactive`] is implemented via
-//! [`crate::non_interactive!`]. A later slice of the container epic adds
-//! those.
+//! [`Container::clickable`] makes a `Container` report a press/
+//! double-click no child claimed as [`crate::UiEvent::ContainerClicked`]
+//! under its own id, through its [`crate::interactive::Interactive`]
+//! impl — the nested counterpart of the flat
+//! [`crate::frame_tree::FrameTree::push_container`] mechanism, reached
+//! the same way any other [`crate::interactive::Interactive::handle`]
+//! answer bubbles outward through [`crate::DynWidget::children`]'s
+//! parent chain (`docs/decisions/DECISIONS.md` D-041). A non-clickable
+//! container (the default) is `Interactive` but always
+//! [`crate::Handled::Ignored`], so an event it doesn't claim keeps
+//! bubbling to its own ancestors exactly as before this field existed.
+//!
+//! Not yet wired up: a `Container` has no `adapt` of its own. A later
+//! slice of the container epic adds it.
 
 use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive, A11yRole};
-use crate::event::Rect;
-use crate::interactive::Never;
+use crate::event::{MouseButton, Rect};
+use crate::interactive::{
+    EventCx, FocusSpec, Interactive, Never, PointerKind, RoutedEvent, WidgetAction,
+};
 use crate::layout::stack::{
     quantise_margin_horizontal, quantise_margin_vertical, quantise_spacing_horizontal,
     quantise_spacing_vertical, stack_rects, Spacing, StackChild, StackStyle,
@@ -44,6 +56,7 @@ use crate::style::Style;
 use crate::types::{Color, WidgetId};
 #[cfg(feature = "tui")]
 use crate::CellSurface;
+use crate::{Handled, UiEvent};
 
 /// Which axis (or grid) a [`Container`] lays its [`Child`]ren out along.
 ///
@@ -265,6 +278,12 @@ pub struct Container {
     /// follows (e.g. [`crate::BoardModel::selected_card_id`]). No effect
     /// on [`Chrome::None`].
     pub selected: bool,
+    /// Whether this container reports a press/double-click no child
+    /// claims as [`crate::UiEvent::ContainerClicked`] under
+    /// [`Self::id`] — see the module doc. Defaults to `false`, so an
+    /// existing `Container` built before this field keeps bubbling an
+    /// unclaimed press outward to its own ancestors untouched.
+    pub clickable: bool,
 }
 
 impl Container {
@@ -279,6 +298,7 @@ impl Container {
             spacing: Spacing::default(),
             chrome: Chrome::default(),
             selected: false,
+            clickable: false,
         }
     }
 
@@ -309,6 +329,12 @@ impl Container {
     /// This container with [`Self::selected`] replaced.
     pub fn with_selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// This container with [`Self::clickable`] replaced.
+    pub fn with_clickable(mut self, clickable: bool) -> Self {
+        self.clickable = clickable;
         self
     }
 
@@ -870,7 +896,76 @@ impl A11yPrimitive for Container {
     }
 }
 
-crate::non_interactive!(Container);
+/// [`Container::clickable`]'s own reported action: a press or
+/// double-click no child claimed, rides [`crate::UiEvent::ContainerClicked`]
+/// under the container's own id via [`WidgetAction::into_ui_event`] — the
+/// nested counterpart of the flat
+/// [`crate::frame_tree::FrameTree::push_container`] mechanism's own
+/// report, same fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContainerClick {
+    button: MouseButton,
+    double_click: bool,
+}
+
+impl WidgetAction for ContainerClick {
+    fn into_ui_event(self, id: WidgetId) -> UiEvent {
+        UiEvent::ContainerClicked {
+            container: id,
+            button: self.button,
+            double_click: self.double_click,
+        }
+    }
+}
+
+impl Interactive for Container {
+    type State = ();
+    type Action = ContainerClick;
+
+    /// Never a focus stop, clickable or not — matches the flat
+    /// [`crate::frame_tree::FrameTree::push_container`] contract.
+    fn focus(&self) -> FocusSpec {
+        FocusSpec::None
+    }
+
+    /// [`Self::clickable`] reports a press/double-click as
+    /// [`ContainerClick`] so the routing engine's ancestor-bubbling walk
+    /// (`docs/decisions/DECISIONS.md` D-041) can offer it to this
+    /// container when none of its children claimed it — the path
+    /// [`crate::interactive::Handled::Event`] takes to becoming
+    /// [`crate::UiEvent::ContainerClicked`]. `Ignored` for every other
+    /// event, and always `Ignored` when not clickable, so a plain
+    /// `Container` keeps bubbling an unclaimed press straight past
+    /// itself to its own ancestors.
+    fn handle(
+        &self,
+        _state: &mut (),
+        event: &RoutedEvent,
+        _layout: &ContainerLayout,
+        _cx: &mut EventCx,
+    ) -> Handled<ContainerClick> {
+        if !self.clickable {
+            return Handled::Ignored;
+        }
+        match event {
+            RoutedEvent::Pointer {
+                kind: PointerKind::Down(button),
+                ..
+            } => Handled::Event(ContainerClick {
+                button: *button,
+                double_click: false,
+            }),
+            RoutedEvent::Pointer {
+                kind: PointerKind::DoubleClick(button),
+                ..
+            } => Handled::Event(ContainerClick {
+                button: *button,
+                double_click: true,
+            }),
+            _ => Handled::Ignored,
+        }
+    }
+}
 
 impl std::fmt::Debug for Container {
     /// Prints [`Self::children`] through [`Child`]'s own manual `Debug`
@@ -884,6 +979,7 @@ impl std::fmt::Debug for Container {
             .field("spacing", &self.spacing)
             .field("chrome", &self.chrome)
             .field("selected", &self.selected)
+            .field("clickable", &self.clickable)
             .finish()
     }
 }

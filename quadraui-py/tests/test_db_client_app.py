@@ -1,4 +1,4 @@
-"""Black-box coverage for `examples/db_client_app.py`, the Python port of the
+"""Black-box coverage for `quadraui/examples/db_client_app.py`, the Python port of the
 Beekeeper-Studio-style SQL client.
 
 Every feature is driven through the real `event -> handle -> render` path on
@@ -20,7 +20,7 @@ import pytest
 
 from quadraui.testing import harness
 
-_EXAMPLE_PATH = pathlib.Path(__file__).resolve().parent.parent / "examples" / "db_client_app.py"
+_EXAMPLE_PATH = pathlib.Path(__file__).resolve().parent.parent / "python" / "quadraui" / "examples" / "db_client_app.py"
 
 
 def _load_example():

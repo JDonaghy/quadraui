@@ -44,6 +44,15 @@ impl RopeBuffer {
         end - start - self.terminator_len(start, end)
     }
 
+    /// The rope's lines from `index` on, each *including* its line
+    /// terminator (`ropey::Rope::lines_at`'s convention). One descent to
+    /// `index`, then amortised `O(1)` per line — what a caller reading a
+    /// run of consecutive lines wants instead of [`TextBuffer::line`]'s
+    /// several descents per line. `index` is clamped to the line count.
+    pub(crate) fn lines_at(&self, index: usize) -> ropey::iter::Lines<'_> {
+        self.rope.lines_at(index.min(self.rope.len_lines()))
+    }
+
     /// `[start, end)` char bounds of line `index` in the rope, *including*
     /// its line terminator (if any) — `ropey::Rope::line`'s own convention.
     /// `None` if `index` doesn't exist.
