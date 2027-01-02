@@ -10,6 +10,7 @@ use crate::backend::Backend;
 use crate::event::{Rect, UiEvent};
 use crate::frame::{record_captured_frame, OwnedFrame, ScreenLayout, Surface};
 use crate::frame_tree::FrameTree;
+use crate::primitive::{DynWidget, PrimitiveLayout};
 use crate::primitives::form::{Form, FormEvent};
 use crate::runner::{AppLogic, Reaction};
 use crate::types::WidgetId;
@@ -74,9 +75,14 @@ impl<V: View> Run<V> {
         self.view
     }
 
-    /// Builds the view and lays it out at `metrics`.
-    fn rebuild(&self, frame: &mut Frame<V::Msg>, metrics: Metrics) {
-        let placement = self.view.view().place(&metrics);
+    /// Builds the view and lays it out at `metrics` with `layout`.
+    fn rebuild(
+        &self,
+        frame: &mut Frame<V::Msg>,
+        metrics: Metrics,
+        layout: impl FnOnce(&dyn DynWidget, Rect) -> Box<dyn PrimitiveLayout>,
+    ) {
+        let placement = self.view.view().place(&metrics, layout);
         let mut placed = placement.leaves;
         for leaf in &mut placed {
             if let Some(form) = leaf.widget.as_any_mut().downcast_mut::<Form>() {
@@ -91,12 +97,22 @@ impl<V: View> Run<V> {
     }
 
     /// The kept frame, rebuilt first if the state changed since it was
-    /// laid out.
+    /// laid out. No [`crate::Backend`] is in reach here (this runs off
+    /// [`AppLogic::frame_tree`]/[`AppLogic::extra_tab_stops`], which take
+    /// none), so a stale rebuild this finds re-lays the tree out with
+    /// [`Metrics::ctx`]'s bare ctx rather than [`crate::backend::layout_like_paint`] —
+    /// the geometry a pointer event resolves against always comes from
+    /// [`Self::render`]'s own fresh layout instead (`crate::runtime`'s
+    /// `route_press`/`dispatch_to_id` call [`crate::backend::layout_like_paint`]
+    /// themselves), so this path only feeds focus-tree/tab-stop
+    /// bookkeeping between paints, never a hit test.
     fn current(&self) -> std::cell::RefMut<'_, Frame<V::Msg>> {
         let mut frame = self.frame.borrow_mut();
         if frame.stale {
             if let Some(metrics) = frame.metrics {
-                self.rebuild(&mut frame, metrics);
+                self.rebuild(&mut frame, metrics, |root, area| {
+                    root.layout(&metrics.ctx(), area)
+                });
             }
         }
         frame
@@ -179,7 +195,9 @@ impl<V: View> AppLogic for Run<V> {
         };
         let mut frame = self.frame.borrow_mut();
         frame.focused = backend.focus_tree().focused_id().copied();
-        self.rebuild(&mut frame, metrics);
+        self.rebuild(&mut frame, metrics, |root, area| {
+            crate::backend::layout_like_paint(&*backend, root, area)
+        });
         // The stacks lower onto chrome-less containers, which paint
         // nothing of their own, so the frame paints as its leaves in
         // order, each through the full per-widget paint contract (state
