@@ -422,6 +422,9 @@ export interface Checkbox {
   value?: boolean; // Whether the box is checked.
 }
 
+/** How a `Container` paints its own background and border, independent of `Flow` (which only arranges children). Painted before any child, inset from `Container::spacing`'s own margin, through the same `Primitive::paint`/`Primitive::paint_cells` this type already implements — no new `Backend` method, no per-backend widget file. */
+export type Chrome = ("none" | "fill" | "frame") | _ChromeDict;
+
 /** One or more named style sets: a name, a whitespace-separated list of names, or an array of names. */
 export type ClassValue = string | string[];
 
@@ -1005,6 +1008,7 @@ export type LabelPosition = "Left" | "Top" | "Inline" | "Hidden";
 /** The sibling keys every node dict may carry. */
 export interface LayoutColumnNode {
   align?: AlignValue | null;
+  border?: Chrome | null; // This column's own background/border — see `crate::layout::LayoutContainer::chrome`.
   class?: ClassValue | null;
   column: LayoutNode[];
   gap?: number | null;
@@ -1119,6 +1123,7 @@ export type LayoutNode = LayoutRowNode | LayoutColumnNode | LayoutGridNode | Lay
 /** The sibling keys every node dict may carry. */
 export interface LayoutRowNode {
   align?: AlignValue | null;
+  border?: Chrome | null; // This row's own background/border — see `crate::layout::LayoutContainer::chrome`.
   class?: ClassValue | null;
   gap?: number | null;
   id?: string | null; // Makes this row clickable — see `crate::layout::LayoutContainer::id`.
@@ -2536,6 +2541,12 @@ export interface _ChatEventTurnClicked {
 export interface _ChatEventTurnCollapsed {
   collapsed: boolean;
   turn_idx: number;
+}
+
+export type _ChromeDict = { group: _ChromeGroup; };
+
+export interface _ChromeGroup {
+  caption?: string; // Painted at the top of the box; a container with an empty caption paints a plain `Self::Frame` border.
 }
 
 export interface _ColumnWidthContent {

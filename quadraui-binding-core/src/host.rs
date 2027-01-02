@@ -45,7 +45,7 @@ use quadraui::{
 
 use crate::engine::{widget_part_tooltip, InteractionEngine};
 use crate::hit::{HitDetail, PaintedHit};
-use crate::layout::{LayoutNode, LayoutTabs, LeafDescriptor, StyleSets};
+use crate::layout::{LayoutContainer, LayoutNode, LayoutTabs, LeafDescriptor, StyleSets};
 use crate::render::{
     layout_container_rects, natural_main_length, scroll_content_slots, scroll_viewport_and_track,
     ScrollMetrics, ScrollSlots,
@@ -53,6 +53,7 @@ use crate::render::{
 use quadraui::layout::stack::{
     apply_split_gap, quantise_spacing_horizontal, quantise_spacing_vertical, shrink_main_axis,
 };
+use quadraui::primitive::LayoutCtx as DynLayoutCtx;
 use quadraui::WidgetStateStore;
 
 /// The host-side half of a binding's `AppLogic`: a bag of optional
@@ -639,6 +640,24 @@ pub fn resolve_layout_tabs_active(engine: &InteractionEngine, tabs: &mut LayoutT
 /// see [`apply_split_divider_drag`]'s own doc. A `TitleBarContent`
 /// recurses into [`crate::layout::carve_titlebar_leading_edge`]'s rect.
 ///
+/// `container`'s children inset inside `area` — [`LayoutContainer::content_rect`],
+/// fed `backend`'s own style/metrics/[`quadraui::primitive::Units`], so a
+/// `"border"`-chromed `Row`/`Column` resolves nested state (a `Scroll`'s
+/// viewport, a `Split`'s pane) against the exact rect
+/// [`crate::render::paint_layout`]'s own `Row`/`Column` arm paints its
+/// children into.
+fn resolve_container_content_rect(
+    backend: &dyn Backend,
+    area: Rect,
+    container: &LayoutContainer,
+) -> Rect {
+    let char_width = backend.char_width();
+    let line_height = backend.line_height();
+    let style = backend.style();
+    let units = DynLayoutCtx::new(line_height, char_width, false).units();
+    container.content_rect(area, &style, char_width, line_height, units)
+}
+
 /// Call once per frame, immediately before [`crate::render::paint_layout`]
 /// — `node` is mutated in place, so the exact same tree handed to
 /// `paint_layout` right after is the resolved one.
@@ -651,18 +670,14 @@ pub fn resolve_layout_node(
     let widget_state = engine.widget_state();
     match node {
         LayoutNode::Row(container) => {
-            let char_width = backend.char_width();
-            let line_height = backend.line_height();
-            let inner = container.spacing.inset(area, char_width, line_height);
+            let inner = resolve_container_content_rect(backend, area, container);
             let rects = layout_container_rects(backend, inner, container, true);
             for (child, rect) in container.children.iter_mut().zip(rects) {
                 resolve_layout_node(engine, backend, rect, &mut child.node);
             }
         }
         LayoutNode::Column(container) => {
-            let char_width = backend.char_width();
-            let line_height = backend.line_height();
-            let inner = container.spacing.inset(area, char_width, line_height);
+            let inner = resolve_container_content_rect(backend, area, container);
             let rects = layout_container_rects(backend, inner, container, false);
             for (child, rect) in container.children.iter_mut().zip(rects) {
                 resolve_layout_node(engine, backend, rect, &mut child.node);
@@ -2231,6 +2246,82 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A `"column"` node's `"border": "frame"` both paints the border
+    /// itself (through the same chrome-painting [`quadraui::Container`]
+    /// logic an in-tree `Container` reuses, never re-derived for this
+    /// binding layer) and insets its one child by the border's own width
+    /// — both against the real `resolve_layout_node` +
+    /// `crate::render::paint_layout` pass a binding actually renders
+    /// through, not just the two functions' own geometry math in
+    /// isolation.
+    #[test]
+    fn row_column_chrome_frame_paints_a_border_and_insets_its_child_by_one_cell() {
+        struct FramedColumnLogic {
+            engine: InteractionEngine,
+        }
+
+        impl AppLogic for FramedColumnLogic {
+            type AreaId = ();
+
+            fn render(&self, backend: &mut dyn Backend, _area: ()) {
+                let viewport = backend.viewport();
+                let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+                let mut node = LayoutNode::Column(LayoutContainer {
+                    chrome: quadraui::Chrome::Frame,
+                    ..LayoutContainer::new(
+                        vec![LayoutNode::Leaf(LayoutLeaf {
+                            id: "go".to_string(),
+                            descriptor: LeafDescriptor::Widget {
+                                kind: "button",
+                                widget: Rc::new(Button::new(WidgetId::new("go"), "Go")),
+                            },
+                        })],
+                        Spacing::default(),
+                    )
+                });
+                resolve_layout_node(&self.engine, backend, area, &mut node);
+                let mut hits = Vec::new();
+                paint_layout(backend, area, &node, &mut hits);
+                self.engine.set_hits(hits);
+            }
+
+            fn handle(&mut self, _event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+                Reaction::Continue
+            }
+        }
+
+        let logic = FramedColumnLogic {
+            engine: InteractionEngine::new(),
+        };
+        let mut driver = TuiDriver::new(logic, 10, 4);
+        driver.render();
+
+        // The border glyph itself, painted into the chromed box's own
+        // top-left cell -- confirms the chrome actually painted, not just
+        // that the geometry resolved.
+        assert!(
+            driver.screen_contains("┌"),
+            "a \"border\": \"frame\" column must paint its own border:\n{}",
+            driver.screen()
+        );
+
+        // The button's own painted rect starts one cell in from the
+        // unchromed area on both axes -- the border's own width, on top
+        // of the (zero here) margin/padding.
+        let hits = driver.app().engine.hit_map();
+        let button_area = hits
+            .iter()
+            .find_map(|hit| match hit {
+                PaintedHit::Widget { area, widget, .. } if widget.as_any().is::<Button>() => {
+                    Some(*area)
+                }
+                _ => None,
+            })
+            .expect("the button must have painted");
+        assert_eq!(button_area.x, 1.0, "child must shrink past the left border");
+        assert_eq!(button_area.y, 1.0, "child must shrink past the top border");
     }
 
     /// A controlled offset resolved through [`resolve_layout_node`] (not

@@ -9,7 +9,7 @@
 use serde_json::Value;
 
 use quadraui::{
-    BorderSet, Color, Icon, ScrollAxis, SectionSize, SidebarPanel, Split, SplitDirection,
+    BorderSet, Chrome, Color, Icon, ScrollAxis, SectionSize, SidebarPanel, Split, SplitDirection,
     SplitTree, TabBar, TabBarSegment, TabChrome, TabIcon, TabItem, WidgetId,
 };
 
@@ -122,11 +122,11 @@ pub const LAYOUT_NODE_KEYS: [&str; 8] = [
 // that test instead of silently drifting into a false "unknown key"
 // warning (or a strict-mode app's new hard rejection) the first time a real
 // app sends it.
-pub(super) const ROW_SHAPE_KEYS: [&str; 8] = [
-    "row", "padding", "margin", "gap", "justify", "align", "wrap", "id",
+pub(super) const ROW_SHAPE_KEYS: [&str; 9] = [
+    "row", "padding", "margin", "gap", "justify", "align", "wrap", "id", "border",
 ];
-pub(super) const COLUMN_SHAPE_KEYS: [&str; 8] = [
-    "column", "padding", "margin", "gap", "justify", "align", "wrap", "id",
+pub(super) const COLUMN_SHAPE_KEYS: [&str; 9] = [
+    "column", "padding", "margin", "gap", "justify", "align", "wrap", "id", "border",
 ];
 pub(super) const GRID_SHAPE_KEYS: [&str; 3] = ["grid", "padding", "margin"];
 pub(super) const SPLIT_SHAPE_KEYS: [&str; 4] = ["split", "padding", "margin", "gap"];
@@ -184,6 +184,7 @@ fn layout_node_from_value_inner(
         let align = align_from_value(what, value, "\"row\"")?;
         let wrap = wrap_from_value(what, value, "\"row\"")?;
         let id = dict_str(what, value, "id")?;
+        let chrome = chrome_from_value(what, value, "\"row\"")?;
         return Ok(LayoutNode::Row(LayoutContainer {
             children,
             spacing,
@@ -191,6 +192,7 @@ fn layout_node_from_value_inner(
             align,
             wrap,
             id,
+            chrome,
         }));
     }
     if let Some(v) = obj_get(value, "column") {
@@ -201,6 +203,7 @@ fn layout_node_from_value_inner(
         let align = align_from_value(what, value, "\"column\"")?;
         let wrap = wrap_from_value(what, value, "\"column\"")?;
         let id = dict_str(what, value, "id")?;
+        let chrome = chrome_from_value(what, value, "\"column\"")?;
         return Ok(LayoutNode::Column(LayoutContainer {
             children,
             spacing,
@@ -208,6 +211,7 @@ fn layout_node_from_value_inner(
             align,
             wrap,
             id,
+            chrome,
         }));
     }
     if let Some(v) = obj_get(value, "grid") {
@@ -492,6 +496,31 @@ fn align_from_value(what: &str, value: &Value, label: &str) -> Result<Align, Dec
 fn wrap_from_value(what: &str, value: &Value, label: &str) -> Result<bool, DecodeError> {
     let context = format!("{what} › {label}");
     Ok(opt_bool(value, "wrap", &context)?.unwrap_or(false))
+}
+
+/// `"border"`'s accepted shapes: `[Chrome]`'s own snake-case `serde`
+/// spelling — `"fill"`, `"frame"`, `"none"`, or `{"group": {"caption":
+/// str}}` (`"caption"` optional, defaulting to an empty one).
+const CHROME_VALUES: [&str; 4] = ["fill", "frame", "group", "none"];
+
+/// Decodes a `"row"`/`"column"` node's optional `"border"` key into
+/// [`crate::layout::LayoutContainer::chrome`] — see that field's own doc.
+/// Missing is [`Chrome::default`] (`Chrome::None`), matching every
+/// `"row"`/`"column"` node decoded before this key existed.
+fn chrome_from_value(what: &str, value: &Value, label: &str) -> Result<Chrome, DecodeError> {
+    let Some(v) = obj_get(value, "border") else {
+        return Ok(Chrome::default());
+    };
+    let context = format!("{what} › {label}");
+    serde_json::from_value(v.clone()).map_err(|_| {
+        DecodeError::borrow(
+            &context,
+            format!(
+                "\"border\" must be one of {CHROME_VALUES:?} (a bare string, or \
+                 {{\"group\": {{\"caption\": str}}}})"
+            ),
+        )
+    })
 }
 
 /// Decodes a layout node's optional `"padding"`/`"margin"`/`"gap"` spacing
@@ -1221,7 +1250,7 @@ pub mod schema {
 
     use schemars::{JsonSchema, Schema, SchemaGenerator};
 
-    use quadraui::{Color, Icon, SectionSize, TabBarSegment, TabChrome, Toolbar};
+    use quadraui::{Chrome, Color, Icon, SectionSize, TabBarSegment, TabChrome, Toolbar};
 
     /// A `"padding"` value: one number for every side, an `{x, y}` pair,
     /// or per-side numbers.
@@ -1423,6 +1452,10 @@ pub mod schema {
         /// Makes this row clickable — see [`crate::layout::LayoutContainer::id`].
         #[serde(default)]
         pub id: Option<String>,
+        /// This row's own background/border — see
+        /// [`crate::layout::LayoutContainer::chrome`].
+        #[serde(default)]
+        pub border: Option<Chrome>,
         #[serde(flatten)]
         pub common: NodeCommon,
     }
@@ -1445,6 +1478,10 @@ pub mod schema {
         /// Makes this column clickable — see [`crate::layout::LayoutContainer::id`].
         #[serde(default)]
         pub id: Option<String>,
+        /// This column's own background/border — see
+        /// [`crate::layout::LayoutContainer::chrome`].
+        #[serde(default)]
+        pub border: Option<Chrome>,
         #[serde(flatten)]
         pub common: NodeCommon,
     }

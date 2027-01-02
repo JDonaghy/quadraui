@@ -57,6 +57,7 @@ use crate::types::{Color, WidgetId};
 #[cfg(feature = "tui")]
 use crate::CellSurface;
 use crate::{Handled, UiEvent};
+use serde::{Deserialize, Serialize};
 
 /// Which axis (or grid) a [`Container`] lays its [`Child`]ren out along.
 ///
@@ -128,8 +129,16 @@ pub enum Flow {
 ///
 /// `#[non_exhaustive]`: a later slice (the launcher glyph `Group` is
 /// meant to grow towards) is additive.
+///
+/// `Serialize`/`Deserialize` (snake-case tagged: `"fill"`, `"frame"`,
+/// `{"group": {"caption": "..."}}`) so a binding layer outside this crate
+/// can decode one straight off its own wire format — see
+/// `quadraui-binding-core`'s `LayoutContainer::chrome`, the `"border"`
+/// sibling key on a `"row"`/`"column"` node.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
 pub enum Chrome {
     /// No background, no border — today's `Container`, unchanged.
     #[default]
@@ -147,8 +156,103 @@ pub enum Chrome {
     Group {
         /// Painted at the top of the box; a container with an empty
         /// caption paints a plain [`Self::Frame`] border.
+        #[serde(default)]
         caption: String,
     },
+}
+
+impl Chrome {
+    /// This chrome's border stroke width, in `char_width`/`line_height`'s
+    /// own units: always exactly one cell on a cell grid (there is no
+    /// fractional cell border to approximate), else
+    /// [`crate::Style::border_width`] — `0.0` for [`Self::None`]/
+    /// [`Self::Fill`], which paint no border at all. Exposed so a caller
+    /// with no in-tree [`Container`] of its own (e.g.
+    /// `quadraui-binding-core`'s own `"row"`/`"column"` nodes) can still
+    /// size a chrome box's content inset exactly as [`Container`]'s own
+    /// [`Primitive::layout`]/[`Primitive::measure`] do.
+    pub fn border_width(&self, style: &Style, units: Units) -> f32 {
+        match self {
+            Chrome::Frame | Chrome::Group { .. } => match units {
+                Units::Cells => 1.0,
+                Units::Pixels => style.border_width,
+            },
+            Chrome::None | Chrome::Fill => 0.0,
+        }
+    }
+
+    /// The height [`Self::Group`]'s caption reserves above its border box
+    /// at layout/measure time, approximated from the chrome font's own
+    /// `line_height` (there is no [`crate::paint_surface::PaintSurface`]
+    /// to measure the caption's real text height against at layout time —
+    /// see [`Container::paint_chrome`]'s own doc for where the paint-time
+    /// exact measure is used instead). `0.0` for every variant but
+    /// [`Self::Group`] with a non-empty caption, and `0.0` on a cell grid
+    /// (`line_height <= 1.0`), which never reserves a band at all.
+    pub fn caption_band(&self, line_height: f32) -> f32 {
+        match self {
+            Chrome::Group { caption } if !caption.is_empty() && line_height > 1.0 => line_height,
+            _ => 0.0,
+        }
+    }
+
+    /// This chrome's geometry over `rect`: the box [`Self::Fill`]/
+    /// [`Self::Frame`]/[`Self::Group`] paint (inset from `rect` by
+    /// `spacing`'s own margin, then by `caption_band` on its top edge
+    /// only), that box's own border width, and the content rect children
+    /// are placed in and clipped to — the border inset further by
+    /// `spacing`'s padding. See [`Container::chrome_geometry`]'s own
+    /// (now-forwarding) doc for the full box-model rationale.
+    fn geometry(
+        &self,
+        rect: Rect,
+        spacing: &Spacing,
+        char_width: f32,
+        line_height: f32,
+        border: f32,
+        caption_band: f32,
+    ) -> ChromeGeometry {
+        let margin_h = quantise_margin_horizontal(spacing.margin, char_width);
+        let margin_v = quantise_margin_vertical(spacing.margin, line_height);
+        let after_margin = inset_rect(rect, margin_h, margin_v);
+        let band = caption_band.max(0.0).min(after_margin.height);
+        let border_rect = Rect::new(
+            after_margin.x,
+            after_margin.y + band,
+            after_margin.width,
+            after_margin.height - band,
+        );
+        let after_border = inset_rect(border_rect, border, border);
+        let content_rect = spacing.padding.inset(after_border, char_width, line_height);
+        ChromeGeometry {
+            border_rect,
+            border_width: border,
+            content_rect,
+        }
+    }
+
+    /// [`Self::geometry`]'s content rect alone — the box a caller with no
+    /// in-tree [`Container`] places its own children inside (e.g.
+    /// `quadraui-binding-core`'s own `"row"`/`"column"` nodes, whose
+    /// children are a decoded wire tree rather than a
+    /// [`crate::DynWidget`] list, so there is no [`ContainerLayout`] to
+    /// read this rect off of). `border`/`caption_band` are
+    /// [`Self::border_width`]/[`Self::caption_band`]'s own results —
+    /// passed in rather than resolved here, so a caller that already has
+    /// the resolved [`crate::Style`] (for `border`) and chrome-font
+    /// `line_height` (for `caption_band`) doesn't pass them again.
+    pub fn content_rect(
+        &self,
+        rect: Rect,
+        spacing: &Spacing,
+        char_width: f32,
+        line_height: f32,
+        border: f32,
+        caption_band: f32,
+    ) -> Rect {
+        self.geometry(rect, spacing, char_width, line_height, border, caption_band)
+            .content_rect
+    }
 }
 
 /// Where a [`Child`] sits on a [`Flow::Grid`]: its starting cell plus how
@@ -378,22 +482,6 @@ impl Container {
         matches!(self.flow, Flow::Row)
     }
 
-    /// [`Self::chrome`]'s border stroke width, in `char_width`/
-    /// `line_height`'s own units: always exactly one cell on a cell
-    /// grid (there is no fractional cell border to approximate), else
-    /// [`crate::Style::border_width`] resolved through `style_override`
-    /// — `0.0` for [`Chrome::None`]/[`Chrome::Fill`], which paint no
-    /// border at all.
-    fn border_width(&self, style: &Style, units: Units) -> f32 {
-        match self.chrome {
-            Chrome::Frame | Chrome::Group { .. } => match units {
-                Units::Cells => 1.0,
-                Units::Pixels => style.border_width,
-            },
-            Chrome::None | Chrome::Fill => 0.0,
-        }
-    }
-
     /// Resolves [`crate::Style::border_width`]/[`crate::Style::corner_radius`]
     /// through `style_override`'s metric tokens — the shared "did a
     /// style override narrow this token" step every other
@@ -434,7 +522,12 @@ impl Container {
     /// native units — paint re-derives this rather than reading it off
     /// [`ContainerLayout`], which does not carry it: adding a field there
     /// would be a breaking change on an already-published,
-    /// non-`#[non_exhaustive]` layout type).
+    /// non-`#[non_exhaustive]` layout type). A thin forward onto
+    /// [`Chrome::geometry`] (private to this module, reused the same way
+    /// by [`Chrome::content_rect`] for a caller with no in-tree
+    /// `Container` of its own) passing [`Self::spacing`] — kept here,
+    /// rather than inlined at each call site, so this type's own doc and
+    /// call sites read exactly as before `Chrome` grew this logic.
     fn chrome_geometry(
         &self,
         rect: Rect,
@@ -443,43 +536,14 @@ impl Container {
         border: f32,
         caption_band: f32,
     ) -> ChromeGeometry {
-        let margin_h = quantise_margin_horizontal(self.spacing.margin, char_width);
-        let margin_v = quantise_margin_vertical(self.spacing.margin, line_height);
-        let after_margin = inset_rect(rect, margin_h, margin_v);
-        let band = caption_band.max(0.0).min(after_margin.height);
-        let border_rect = Rect::new(
-            after_margin.x,
-            after_margin.y + band,
-            after_margin.width,
-            after_margin.height - band,
-        );
-        let after_border = inset_rect(border_rect, border, border);
-        let content_rect = self
-            .spacing
-            .padding
-            .inset(after_border, char_width, line_height);
-        ChromeGeometry {
-            border_rect,
-            border_width: border,
-            content_rect,
-        }
-    }
-
-    /// The height [`Chrome::Group`]'s caption reserves above `border_rect`
-    /// at layout/measure time, approximated from the chrome font's own
-    /// `line_height` (there is no [`crate::paint_surface::PaintSurface`]
-    /// to measure the caption's real text height against here, unlike
-    /// [`Self::paint_chrome`], which knows it exactly and passes that
-    /// instead — see [`Self::chrome_geometry`]'s own doc for why the two
-    /// call sites can read slightly differently and still never collide).
-    /// `0.0` for every [`Chrome`] variant but [`Chrome::Group`] with a
-    /// non-empty caption, and `0.0` on a cell grid (`line_height <= 1.0`),
-    /// which never reserves a band at all.
-    fn caption_band(&self, line_height: f32) -> f32 {
-        match &self.chrome {
-            Chrome::Group { caption } if !caption.is_empty() && line_height > 1.0 => line_height,
-            _ => 0.0,
-        }
+        self.chrome.geometry(
+            rect,
+            &self.spacing,
+            char_width,
+            line_height,
+            border,
+            caption_band,
+        )
     }
 
     /// [`Self::chrome`]'s resting `(fill, border)` colours: `selected_bg`/
@@ -544,7 +608,7 @@ impl Container {
             return rect;
         }
         let style = Self::resolved_style(env.style(), env.style_override);
-        let border = self.border_width(&style, Units::Pixels);
+        let border = self.chrome.border_width(&style, Units::Pixels);
         let caption = match &self.chrome {
             Chrome::Group { caption } if !caption.is_empty() => Some(caption.as_str()),
             _ => None,
@@ -597,8 +661,13 @@ impl Container {
             return rect;
         }
         let style = Self::resolved_style(env.style(), env.style_override);
-        let geometry =
-            self.chrome_geometry(rect, 1.0, 1.0, self.border_width(&style, Units::Cells), 0.0);
+        let geometry = self.chrome_geometry(
+            rect,
+            1.0,
+            1.0,
+            self.chrome.border_width(&style, Units::Cells),
+            0.0,
+        );
         let (bg, border_color) = self.resolved_colors(env);
         let r = crate::primitive::cell_grid_rect(geometry.border_rect);
         cells.fill(
@@ -629,8 +698,8 @@ impl Container {
     /// build on.
     fn child_rects(&self, ctx: &LayoutCtx, rect: Rect) -> Vec<Rect> {
         let style = Self::resolved_style(ctx.style(), ctx.style_override());
-        let border = self.border_width(&style, ctx.units());
-        let band = self.caption_band(ctx.line_height);
+        let border = self.chrome.border_width(&style, ctx.units());
+        let band = self.chrome.caption_band(ctx.line_height);
         let area = self
             .chrome_geometry(rect, ctx.char_width, ctx.line_height, border, band)
             .content_rect;
@@ -797,8 +866,8 @@ impl Primitive for Container {
                     .spacing
                     .outset(content, ctx.char_width, ctx.line_height);
                 let style = Self::resolved_style(ctx.style(), ctx.style_override());
-                let border = self.border_width(&style, ctx.units()) * 2.0;
-                let band = self.caption_band(ctx.line_height);
+                let border = self.chrome.border_width(&style, ctx.units()) * 2.0;
+                let band = self.chrome.caption_band(ctx.line_height);
                 NaturalSize::new(
                     padded.width.map(|w| w + border),
                     padded.height.map(|h| h + border + band),

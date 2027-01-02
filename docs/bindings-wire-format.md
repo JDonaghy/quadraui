@@ -515,6 +515,7 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`ChatRole`](#wire-chatrole)
 - [`ChatTurn`](#wire-chatturn)
 - [`Checkbox`](#wire-checkbox)
+- [`Chrome`](#wire-chrome)
 - [`ClassValue`](#wire-classvalue)
 - [`Color`](#wire-color)
 - [`Column`](#wire-column)
@@ -811,6 +812,8 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`_ChatEventTranscriptScrolled`](#wire-_chateventtranscriptscrolled)
 - [`_ChatEventTurnClicked`](#wire-_chateventturnclicked)
 - [`_ChatEventTurnCollapsed`](#wire-_chateventturncollapsed)
+- [`_ChromeDict`](#wire-_chromedict)
+- [`_ChromeGroup`](#wire-_chromegroup)
 - [`_ColumnWidthContent`](#wire-_columnwidthcontent)
 - [`_ControlWidthDict`](#wire-_controlwidthdict)
 - [`_DataTableEventCellEditCancelled`](#wire-_datatableeventcelleditcancelled)
@@ -1811,6 +1814,13 @@ A standalone boolean toggle.
 | `focused` | `boolean` | no | Whether to paint the focused-row wash. |
 | `id` | `WidgetId` | yes |  |
 | `value` | `boolean` | no | Whether the box is checked. |
+
+<a id="wire-chrome"></a>
+#### `Chrome`
+
+How a `Container` paints its own background and border, independent of `Flow` (which only arranges children). Painted before any child, inset from `Container::spacing`'s own margin, through the same `Primitive::paint`/`Primitive::paint_cells` this type already implements — no new `Backend` method, no per-backend widget file.
+
+Alias for `("none" | "fill" | "frame") | _ChromeDict`.
 
 <a id="wire-classvalue"></a>
 #### `ClassValue`
@@ -2852,6 +2862,7 @@ The sibling keys every node dict may carry.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `align` | `AlignValue \| null` | no |  |
+| `border` | `Chrome \| null` | no | This column's own background/border — see `crate::layout::LayoutContainer::chrome`. |
 | `class` | `ClassValue \| null` | no |  |
 | `column` | `LayoutNode[]` | yes |  |
 | `gap` | `number \| null` | no |  |
@@ -2989,6 +3000,7 @@ The sibling keys every node dict may carry.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `align` | `AlignValue \| null` | no |  |
+| `border` | `Chrome \| null` | no | This row's own background/border — see `crate::layout::LayoutContainer::chrome`. |
 | `class` | `ClassValue \| null` | no |  |
 | `gap` | `number \| null` | no |  |
 | `id` | `string \| null` | no | Makes this row clickable — see `crate::layout::LayoutContainer::id`. |
@@ -5386,6 +5398,22 @@ Exactly one of the tags below is present on the wire (a discriminated union):
 | --- | --- | --- | --- |
 | `collapsed` | `boolean` | yes |  |
 | `turn_idx` | `number` | yes |  |
+
+<a id="wire-_chromedict"></a>
+#### `_ChromeDict`
+
+Exactly one of the tags below is present on the wire (a discriminated union):
+
+| Tag | Payload type | Description |
+| --- | --- | --- |
+| `group` | `_ChromeGroup` | `Self::Frame` with `caption` painted at the top of the box — the ribbon group-box look. |
+
+<a id="wire-_chromegroup"></a>
+#### `_ChromeGroup`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `caption` | `string` | no | Painted at the top of the box; a container with an empty caption paints a plain `Self::Frame` border. |
 
 <a id="wire-_columnwidthcontent"></a>
 #### `_ColumnWidthContent`

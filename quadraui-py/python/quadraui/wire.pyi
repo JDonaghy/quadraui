@@ -420,6 +420,9 @@ class Checkbox(TypedDict):
     id: WidgetId
     value: NotRequired[bool]  # Whether the box is checked.
 
+# How a `Container` paints its own background and border, independent of `Flow` (which only arranges children). Painted before any child, inset from `Container::spacing`'s own margin, through the same `Primitive::paint`/`Primitive::paint_cells` this type already implements — no new `Backend` method, no per-backend widget file.
+Chrome = Union[Literal['none', 'fill', 'frame'], _ChromeDict]
+
 # One or more named style sets: a name, a whitespace-separated list of names, or an array of names.
 ClassValue = Union[str, List[str]]
 
@@ -1025,6 +1028,7 @@ LayoutColumnNode = TypedDict(
     "LayoutColumnNode",
     {
         "align": NotRequired[Optional[AlignValue]],
+        "border": NotRequired[Optional[Chrome]],  # This column's own background/border — see `crate::layout::LayoutContainer::chrome`.
         "class": NotRequired[Optional[ClassValue]],
         "column": List[LayoutNode],
         "gap": NotRequired[Optional[float]],
@@ -1146,6 +1150,7 @@ LayoutRowNode = TypedDict(
     "LayoutRowNode",
     {
         "align": NotRequired[Optional[AlignValue]],
+        "border": NotRequired[Optional[Chrome]],  # This row's own background/border — see `crate::layout::LayoutContainer::chrome`.
         "class": NotRequired[Optional[ClassValue]],
         "gap": NotRequired[Optional[float]],
         "id": NotRequired[Optional[str]],  # Makes this row clickable — see `crate::layout::LayoutContainer::id`.
@@ -2621,6 +2626,12 @@ class _ChatEventTurnClicked(TypedDict):
 class _ChatEventTurnCollapsed(TypedDict):
     collapsed: bool
     turn_idx: int
+
+class _ChromeDict(TypedDict):
+    group: _ChromeGroup  # `Self::Frame` with `caption` painted at the top of the box — the ribbon group-box look.
+
+class _ChromeGroup(TypedDict):
+    caption: NotRequired[str]  # Painted at the top of the box; a container with an empty caption paints a plain `Self::Frame` border.
 
 class _ColumnWidthContent(TypedDict):
     max: float

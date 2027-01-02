@@ -10,8 +10,8 @@ use std::rc::Rc;
 use serde::{Deserialize, Deserializer};
 
 use quadraui::{
-    Backend, Button, Rect, ScrollAxis, ScrollView, SectionSize, Split, SplitDirection, Style,
-    TabBar, Theme, WidgetId,
+    Backend, Button, Chrome, Container, Flow, Rect, ScrollAxis, ScrollView, SectionSize, Split,
+    SplitDirection, Style, TabBar, Theme, WidgetId,
 };
 
 use quadraui::primitive::{DynWidget, LayoutCtx as DynLayoutCtx, Size as DynSize};
@@ -227,6 +227,49 @@ fn push_container_hit(container: &LayoutContainer, area: Rect, hits: &mut Vec<Pa
     }
 }
 
+/// Paints `container`'s own [`Chrome`] (if any) over `area` and returns the
+/// rect its children are placed in — [`LayoutContainer::content_rect`]'s
+/// own margin/border/padding inset, the same rect
+/// [`crate::host::resolve_layout_node`] resolves nested container state
+/// against.
+///
+/// Paints through an ad hoc, zero-child [`Container`] —
+/// [`DrawsPrimitives::draw_primitive`] resolves the real hover/style-
+/// override-aware colours and the pixel-vs-cell surface exactly as any
+/// in-tree `Container` would, so [`Chrome`]'s own paint logic is never
+/// re-derived here. `container.id`, when set, becomes the chrome box's
+/// own id, so a hovered clickable row/column tints the same way a
+/// [`Container::clickable`] one does; an un-addressable row/column (the
+/// common case) gets a throwaway id derived from this call's own address,
+/// unique for the one [`DrawsPrimitives::draw_primitive`] call below and
+/// never looked up again, so two un-addressable chromed containers
+/// painted the same frame can never collide on it.
+fn paint_container_chrome(
+    backend: &mut dyn Backend,
+    area: Rect,
+    container: &LayoutContainer,
+    horizontal: bool,
+) -> Rect {
+    let char_width = backend.char_width();
+    let line_height = backend.line_height();
+    if matches!(container.chrome, Chrome::None) {
+        return inset_for_spacing(area, container, char_width, line_height);
+    }
+    let style = backend.style();
+    let units = DynLayoutCtx::new(line_height, char_width, false).units();
+    let content_rect = container.content_rect(area, &style, char_width, line_height, units);
+    let id = match &container.id {
+        Some(id) => WidgetId::new(id.clone()),
+        None => WidgetId::new(format!("__chrome:{container:p}")),
+    };
+    let flow = if horizontal { Flow::Row } else { Flow::Column };
+    let chrome_box = Container::new(id, flow)
+        .with_chrome(container.chrome.clone())
+        .with_spacing(container.spacing);
+    let _ = backend.draw_primitive(area, &chrome_box);
+    content_rect
+}
+
 /// Paints a layout tree into `area`, recording a [`PaintedHit`] for every
 /// piece of chrome a later pointer event resolves against.
 ///
@@ -251,9 +294,7 @@ pub fn paint_layout(
 ) {
     match node {
         LayoutNode::Row(container) => {
-            let char_width = backend.char_width();
-            let line_height = backend.line_height();
-            let area = inset_for_spacing(area, container, char_width, line_height);
+            let area = paint_container_chrome(backend, area, container, true);
             push_container_hit(container, area, hits);
             let rects = layout_container_rects(backend, area, container, true);
             for (child, rect) in container.children.iter().zip(rects) {
@@ -261,9 +302,7 @@ pub fn paint_layout(
             }
         }
         LayoutNode::Column(container) => {
-            let char_width = backend.char_width();
-            let line_height = backend.line_height();
-            let area = inset_for_spacing(area, container, char_width, line_height);
+            let area = paint_container_chrome(backend, area, container, false);
             push_container_hit(container, area, hits);
             let rects = layout_container_rects(backend, area, container, false);
             for (child, rect) in container.children.iter().zip(rects) {
@@ -2346,6 +2385,7 @@ mod tests {
             align: Align::Stretch,
             wrap: false,
             id: None,
+            chrome: Chrome::default(),
         };
         let area = Rect::new(0.0, 0.0, 40.0, 8.0);
         let rects = layout_container_rects(&mut tui(), area, &column, false);
@@ -2394,6 +2434,7 @@ mod tests {
             align,
             wrap: false,
             id: None,
+            chrome: Chrome::default(),
         }
     }
 
@@ -2592,6 +2633,7 @@ mod tests {
             align: Align::Stretch,
             wrap: false,
             id: None,
+            chrome: Chrome::default(),
         };
 
         // A realistic pane: 40 columns wide, tall enough that the
@@ -2709,6 +2751,7 @@ mod tests {
             align: Align::Stretch,
             wrap: false,
             id: None,
+            chrome: Chrome::default(),
         };
 
         let end = fixed_with_gap();
