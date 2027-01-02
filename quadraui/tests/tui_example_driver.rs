@@ -19348,3 +19348,44 @@ fn tree_row_actions_demo_v_shows_every_row_s_action() {
         );
     }
 }
+
+/// A label exactly as wide as its row has no room to spare for an
+/// `OnHover` action's column — it paints in full only while that column
+/// isn't reserved (unhovered), and truncates the moment hovering reserves
+/// it. An `Always` action's row truncates either way.
+#[test]
+fn tree_row_actions_demo_on_hover_action_reclaims_its_column_unhovered() {
+    // `Cargo.toml` (10 cells) plus the row's 2-cell indent exactly fills a
+    // 12-column tree area, leaving no room for the `OnHover` pin button's
+    // 3-cell "PIN" fallback — the label only fits unhovered, once the
+    // button's column isn't reserved.
+    let mut driver = TuiDriver::new(TreeRowActionsDemo::new(), 12, 10);
+    assert!(
+        driver.screen_contains("Cargo.toml"),
+        "unhovered, the label fills the row with no action column reserved:\n{}",
+        driver.screen()
+    );
+
+    let (_, y) = driver.find("Cargo.toml").expect("Cargo.toml visible");
+    driver.mouse_move(5.0, y);
+    assert!(
+        !driver.screen_contains("Cargo.toml"),
+        "hovering reserves the pin button's column and truncates the label:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("PIN"),
+        "the pin button paints once its row is hovered:\n{}",
+        driver.screen()
+    );
+
+    // `Always` visibility reserves the action's column — and truncates
+    // the same label — whether or not the row is hovered.
+    let mut always = TuiDriver::new(TreeRowActionsDemo::new(), 12, 10);
+    always.type_char('v');
+    assert!(
+        !always.screen_contains("Cargo.toml"),
+        "an `Always` action truncates the label even unhovered:\n{}",
+        always.screen()
+    );
+}
