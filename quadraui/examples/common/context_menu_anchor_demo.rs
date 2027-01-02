@@ -11,7 +11,7 @@
 //!
 //! Controls:
 //! - click a trigger    open its menu
-//! - Escape              dismiss the open menu
+//! - Escape              dismiss the open menu; quit if none is open
 //! - q                   quit
 
 use quadraui::DrawsPrimitives;
@@ -25,7 +25,6 @@ const TRIGGER_WIDTH: f32 = 12.0;
 
 pub struct ContextMenuAnchorDemo {
     ctx_menu: ContextMenuController,
-    last_action: Option<String>,
 }
 
 impl Default for ContextMenuAnchorDemo {
@@ -38,7 +37,6 @@ impl ContextMenuAnchorDemo {
     pub fn new() -> Self {
         Self {
             ctx_menu: ContextMenuController::new(),
-            last_action: None,
         }
     }
 
@@ -106,10 +104,6 @@ impl AppLogic for ContextMenuAnchorDemo {
 
     fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
         match self.ctx_menu.handle(&event, backend) {
-            ContextMenuOutcome::Event(UiEvent::ContextMenuItemActivated(id)) => {
-                self.last_action = Some(id.as_str().to_string());
-                return Reaction::Redraw;
-            }
             ContextMenuOutcome::Event(_) => return Reaction::Redraw,
             ContextMenuOutcome::Consumed => return Reaction::Redraw,
             ContextMenuOutcome::Ignored => {}

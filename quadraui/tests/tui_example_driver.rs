@@ -12706,7 +12706,13 @@ fn context_menu_style_demo_m_cycles_requested_style() {
 #[test]
 fn context_menu_anchor_demo_top_trigger_menu_does_not_cover_it() {
     let mut driver = TuiDriver::new(ContextMenuAnchorDemo::new(), 40, 10);
-    assert!(driver.screen_contains("Top"), "{}", driver.screen());
+    let top_row_before = driver
+        .screen()
+        .lines()
+        .next()
+        .expect("a 10-row screen has a row 0")
+        .to_string();
+    assert!(top_row_before.contains("Top"), "{top_row_before}");
 
     let (x, y) = driver
         .find("Top")
@@ -12718,10 +12724,15 @@ fn context_menu_anchor_demo_top_trigger_menu_does_not_cover_it() {
         driver.screen_contains("Cut"),
         "clicking the trigger should open the menu:\n{screen}"
     );
-    assert!(
-        driver.screen_contains("Top"),
-        "the Top trigger's own row must stay visible once its menu is open, \
-         not be covered by the menu's border ring:\n{screen}"
+    // Compare the trigger's own row verbatim rather than just re-finding
+    // "Top" on screen: a row-0 ring edge would still leave "Top" matchable
+    // elsewhere if the flip logic put the menu anywhere but directly below,
+    // so only an unchanged row 0 proves the ring never painted over it.
+    let top_row_after = screen.lines().next().expect("a 10-row screen has a row 0");
+    assert_eq!(
+        top_row_before, top_row_after,
+        "the Top trigger's own row must stay pixel-for-pixel unchanged once its \
+         menu is open, not be covered by the menu's border ring:\n{screen}"
     );
 }
 
@@ -12733,6 +12744,14 @@ fn context_menu_anchor_demo_top_trigger_menu_does_not_cover_it() {
 #[test]
 fn context_menu_anchor_demo_bottom_trigger_menu_does_not_cover_it() {
     let mut driver = TuiDriver::new(ContextMenuAnchorDemo::new(), 40, 10);
+    let bottom_row_before = driver
+        .screen()
+        .lines()
+        .nth(9)
+        .expect("a 10-row screen has a row 9")
+        .to_string();
+    assert!(bottom_row_before.contains("Bottom"), "{bottom_row_before}");
+
     let (x, y) = driver
         .find("Bottom")
         .unwrap_or_else(|| panic!("the Bottom trigger must be visible:\n{}", driver.screen()));
@@ -12743,10 +12762,14 @@ fn context_menu_anchor_demo_bottom_trigger_menu_does_not_cover_it() {
         driver.screen_contains("Cut"),
         "clicking the trigger should open the menu:\n{screen}"
     );
-    assert!(
-        driver.screen_contains("Bottom"),
-        "the Bottom trigger's own row must stay visible once its flipped-Above \
-         menu is open, not be covered by the menu's border ring:\n{screen}"
+    // Compare the trigger's own row verbatim, not just re-find "Bottom" on
+    // screen — only an unchanged row 9 proves the flipped-Above ring never
+    // painted over it.
+    let bottom_row_after = screen.lines().nth(9).expect("a 10-row screen has a row 9");
+    assert_eq!(
+        bottom_row_before, bottom_row_after,
+        "the Bottom trigger's own row must stay pixel-for-pixel unchanged once its \
+         flipped-Above menu is open, not be covered by the menu's border ring:\n{screen}"
     );
 }
 

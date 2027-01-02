@@ -174,6 +174,24 @@ fn menu_width(backend: &dyn Backend, items: &[ContextMenuItem]) -> f32 {
     crate::primitives::context_menu::level_width(&ctx, items, ctx.line_height)
 }
 
+/// The viewport and border-ring inset a single
+/// [`Primitive::layout`] call resolves for `menu` on `backend`: the
+/// viewport [`ContextMenu::layout`]/[`ContextMenu::layout_at`] place
+/// against, and the ring width [`paint_placed_menu`] grows the painted
+/// box by on every side (one cell on TUI, zero on GTK/macOS/Win). The
+/// rect handed to `layout_primitive` only selects which layout runs;
+/// neither resolved value depends on it, so any rect works here. Callers
+/// that need both values call this once instead of
+/// [`menu_viewport`]/[`menu_border_inset`] separately, which each run
+/// their own `layout_primitive` pass.
+///
+/// [`Primitive::layout`]: crate::primitive::Primitive::layout
+fn menu_viewport_and_inset(backend: &dyn Backend, menu: &ContextMenu) -> (Rect, f32) {
+    let vp = backend.viewport();
+    let layout = backend.layout_primitive(Rect::new(0.0, 0.0, vp.width, vp.height), menu);
+    (layout.viewport, layout.border_inset)
+}
+
 /// The rect a host hands [`ContextMenu::layout`]/[`ContextMenu::layout_at`]
 /// as its viewport: `backend`'s whole surface, inset on every side by the
 /// border ring [`ContextMenuPrimitiveLayout::border_inset`] reserves, so a
@@ -182,23 +200,21 @@ fn menu_width(backend: &dyn Backend, items: &[ContextMenuItem]) -> f32 {
 ///
 /// [`ContextMenuPrimitiveLayout::border_inset`]: crate::primitives::context_menu::ContextMenuPrimitiveLayout::border_inset
 pub(crate) fn menu_viewport(backend: &dyn Backend, menu: &ContextMenu) -> Rect {
-    let vp = backend.viewport();
-    backend
-        .layout_primitive(Rect::new(0.0, 0.0, vp.width, vp.height), menu)
-        .viewport
+    menu_viewport_and_inset(backend, menu).0
 }
 
 /// The border ring width [`paint_placed_menu`] grows the painted box by
 /// on every side: one cell on TUI, zero on GTK/macOS/Win. The rect handed
 /// in only selects which [`Primitive::layout`] runs; the resolved inset
-/// doesn't depend on it, so any rect works here.
+/// doesn't depend on it, so any rect works here. Non-test callers that
+/// also need the viewport use [`menu_viewport_and_inset`] directly to
+/// avoid a second `layout_primitive` pass; this wrapper exists for tests
+/// that only need the inset.
 ///
 /// [`Primitive::layout`]: crate::primitive::Primitive::layout
+#[cfg(test)]
 pub(crate) fn menu_border_inset(backend: &dyn Backend, menu: &ContextMenu) -> f32 {
-    let vp = backend.viewport();
-    backend
-        .layout_primitive(Rect::new(0.0, 0.0, vp.width, vp.height), menu)
-        .border_inset
+    menu_viewport_and_inset(backend, menu).1
 }
 
 /// Paints `menu` at its already-placed `layout` through the widget
@@ -486,8 +502,8 @@ impl ContextMenuController {
         // its top row when flipped `Above`. A point anchor (height 0, a
         // right-click position) has no trigger rect to clear and keeps its
         // current placement.
+        let (vp, inset) = menu_viewport_and_inset(backend, menu);
         let anchor = if anchor.height > 0.0 {
-            let inset = menu_border_inset(backend, menu);
             Rect::new(
                 anchor.x,
                 anchor.y - inset,
@@ -500,7 +516,6 @@ impl ContextMenuController {
         let lh = menu_line_height(backend);
         let (item_h, sep_h) = menu_item_heights(lh);
         let menu_width = menu_width(backend, &menu.items);
-        let vp = menu_viewport(backend, menu);
         menu.layout_at(anchor, vp, menu_width, |i| {
             if menu.items[i].is_separator() {
                 ContextMenuItemMeasure::new(sep_h)

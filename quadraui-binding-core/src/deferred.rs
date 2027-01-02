@@ -712,9 +712,29 @@ pub fn apply_pending_layout_dialog_content(
 mod tests {
     use super::*;
     use quadraui::tui::TuiBackend;
+    use quadraui::{ContextMenu, ContextMenuGlyphs, DrawsPrimitives};
 
     fn backend() -> TuiBackend {
         TuiBackend::new()
+    }
+
+    /// The border ring width the widget contract's own [`ContextMenu`]
+    /// layout resolves on `backend` — the same query
+    /// `ContextMenuController` makes internally — rather than a value
+    /// copied from it, so a change to the real inset shows up here
+    /// instead of drifting silently out of sync with this assertion.
+    fn painted_border_inset(backend: &dyn Backend) -> f32 {
+        let probe = ContextMenu {
+            id: WidgetId::new("probe-context-menu-border-inset"),
+            items: Vec::new(),
+            selected_idx: 0,
+            bg: None,
+            placement: ContextMenuPlacement::AnchorPoint,
+            glyphs: ContextMenuGlyphs::default(),
+        };
+        backend
+            .layout_primitive(Rect::new(0.0, 0.0, 0.0, 0.0), &probe)
+            .border_inset
     }
 
     #[test]
@@ -941,10 +961,8 @@ mod tests {
     /// with no relation to any particular trigger's bounds at all.
     #[test]
     fn apply_deferred_action_context_menu_rect_anchor_opens_below_or_flips_above() {
-        // The modal stack records the items box; TUI paints a one-cell
-        // border ring around it, and that painted edge is what must clear
-        // the trigger.
-        const TUI_BORDER_INSET: f32 = 1.0;
+        // The modal stack records the items box; TUI paints a border ring
+        // around it, and that painted edge is what must clear the trigger.
         let items =
             serde_json::json!({"items": [{"id": "a", "label": {"spans": [{"text": "A"}]}}]});
 
@@ -952,6 +970,7 @@ mod tests {
         let mut host = BindingHost::default();
         {
             let mut backend = backend();
+            let border_inset = painted_border_inset(&backend);
             let trigger = Rect::new(2.0, 2.0, 10.0, 1.0);
             let (action, _) = decode_overlay(
                 "t",
@@ -969,13 +988,14 @@ mod tests {
                 .map(|e| e.bounds)
                 .expect("the menu is open");
             assert_eq!(
-                bounds.y - TUI_BORDER_INSET,
+                bounds.y - border_inset,
                 trigger.y + trigger.height,
                 "painted ring of {bounds:?} should sit flush below the trigger"
             );
         }
 
         let mut backend2 = backend();
+        let border_inset = painted_border_inset(&backend2);
         let vp = backend2.viewport();
         let trigger = Rect::new(2.0, vp.height - 1.0, 10.0, 1.0);
         let (action, _) = decode_overlay(
@@ -994,7 +1014,7 @@ mod tests {
             .map(|e| e.bounds)
             .expect("the menu is open");
         assert!(
-            bounds.y + bounds.height + TUI_BORDER_INSET <= trigger.y,
+            bounds.y + bounds.height + border_inset <= trigger.y,
             "painted ring of {bounds:?} should sit above trigger {trigger:?}"
         );
     }
