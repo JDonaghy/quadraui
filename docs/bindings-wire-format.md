@@ -771,6 +771,8 @@ fixed, documented token list where a typo can only ever be a typo.
 - [`WidgetId`](#wire-widgetid)
 - [`WidgetKind`](#wire-widgetkind)
 - [`WidgetStateSnapshot`](#wire-widgetstatesnapshot)
+- [`Workspace`](#wire-workspace)
+- [`WorkspaceDoc`](#wire-workspacedoc)
 - [`WorkspaceEvent`](#wire-workspaceevent)
 - [`_AcceleratorScopeDict`](#wire-_acceleratorscopedict)
 - [`_ActivityBarEventItemClicked`](#wire-_activitybareventitemclicked)
@@ -2973,6 +2975,7 @@ A widget leaf: an `id` plus exactly one widget-kind key holding that kind's desc
 | `tree_table` | `TreeTable` | no |  |
 | `tree_table_controller` | `TreeTableControllerDescriptor` | no |  |
 | `wire_version` | `number \| null` | no |  |
+| `workspace` | `Workspace` | no |  |
 
 <a id="wire-layoutnode"></a>
 #### `LayoutNode`
@@ -3752,6 +3755,7 @@ A flat render frame: one optional descriptor per widget kind.
 | `tree_table` | `TreeTable \| null` | no |  |
 | `tree_table_controller` | `TreeTableControllerDescriptor \| null` | no |  |
 | `wire_version` | `number` | no |  |
+| `workspace` | `Workspace \| null` | no |  |
 
 <a id="wire-renderoutput"></a>
 #### `RenderOutput`
@@ -5013,7 +5017,7 @@ Alias for `string`.
 
 Every leaf widget kind key a layout-tree leaf node may carry.
 
-Alias for `"activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "row_action_tree" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller"`.
+Alias for `"activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "row_action_tree" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller" | "workspace"`.
 
 <a id="wire-widgetstatesnapshot"></a>
 #### `WidgetStateSnapshot`
@@ -5028,6 +5032,31 @@ What a binding's `widget_state(id)` reports for one id: the `quadraui::interacti
 | `scroll_offset` | `number \| null` | no | The resolved scroll row (absolute when windowed). |
 | `selected_idx` | `number \| null` | no | A list's or table's resolved selected row (absolute when windowed). |
 | `selected_path` | `number[] \| null` | no | A tree's resolved selected row. |
+
+<a id="wire-workspace"></a>
+#### `Workspace`
+
+An open-N-view-one document strip as a widget-contract descriptor: the documents, which one is active and which one is the preview. The app owns all of it (controlled mode) and applies the `WorkspaceEvent`s `Interactive::handle` reports with `Self::apply`, or changes it directly through the model methods (`Self::open`, `Self::close`, …), each of which reports what it changed.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `active` | `number \| null` | no | Index into `Self::docs` of the active document. |
+| `active_accent` | `Color \| null` | no | The active tab's accent colour, painted by the `TabBar` child this workspace builds (`None` paints no accent) — TUI as an underline, GTK as a 2px top bar. |
+| `docs` | `WorkspaceDoc[]` | no | Every open document, in strip order. |
+| `id` | `WidgetId` | yes | The strip's id — also its `TabBar` child's id. |
+| `preview` | `string \| null` | no | Opaque id of the single preview document, if any — see the module doc's *Preview tabs* section. |
+
+<a id="wire-workspacedoc"></a>
+#### `WorkspaceDoc`
+
+One document in a `Workspace`.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `closable` | `boolean` | no | When `false` the tab paints no close button and neither a click on it nor a middle click closes it from the strip. |
+| `dirty` | `boolean` | no | Unsaved-changes marker — the tab paints `●` instead of `×`. |
+| `id` | `string` | yes | Opaque, host-defined identity. |
+| `label` | `string` | yes | Text painted on the tab. |
 
 <a id="wire-workspaceevent"></a>
 #### `WorkspaceEvent`

@@ -532,6 +532,10 @@ widget_kinds! {
     // The full chat panel (status strip, transcript, composer): a composite,
     // ungated like its own `Primitive`/`Interactive` impls.
     "chat" => crate::compose::Chat,
+    // The open-N-view-one tab document set: a composite over `TabBar`,
+    // ungated like `Chat` — `impl Primitive`/`impl Interactive for
+    // Workspace` carry no feature gate.
+    "workspace" => crate::compose::Workspace,
     "password" => crate::PasswordInput,
     "textarea" => crate::TextArea,
     "text_input" => crate::TextInput,
@@ -1100,6 +1104,36 @@ mod tests {
             });
             match decode_widget("tab_bar", payload) {
                 Err(KindError::Decode { kind, .. }) => assert_eq!(kind, "tab_bar"),
+                other => panic!("expected Err(KindError::Decode), got {}", describe(other)),
+            }
+        }
+    }
+
+    mod workspace_kind {
+        use super::*;
+
+        #[test]
+        fn decodes_the_workspace_kind() {
+            let payload = serde_json::json!({
+                "id": "panel:docs",
+                "docs": [
+                    {"id": "doc:a", "label": "alpha.rs"},
+                    {"id": "doc:b", "label": "beta.rs"},
+                ],
+                "active": 1,
+            });
+            let widget = decode_widget("workspace", payload).expect("workspace decodes");
+            assert_eq!(widget.id().map(|id| id.as_str()), Some("panel:docs"));
+        }
+
+        #[test]
+        fn rejects_a_malformed_workspace_payload() {
+            let payload = serde_json::json!({
+                "id": "panel:docs",
+                "docs": "not-an-array",
+            });
+            match decode_widget("workspace", payload) {
+                Err(KindError::Decode { kind, .. }) => assert_eq!(kind, "workspace"),
                 other => panic!("expected Err(KindError::Decode), got {}", describe(other)),
             }
         }

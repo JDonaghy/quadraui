@@ -136,6 +136,8 @@ from .nodes import (
     TabBar,
     Tabs,
     Terminal,
+    Workspace,
+    WorkspaceDoc,
     TextArea,
     TextAreaField,
     Text,
@@ -216,4 +218,6 @@ __all__ = [
     "Chart",
     "DiffView",
     "Progress",
+    "Workspace",
+    "WorkspaceDoc",
 ]

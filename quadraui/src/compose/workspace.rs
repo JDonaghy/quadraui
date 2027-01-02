@@ -184,7 +184,8 @@ const CLOSE_COLS_ESTIMATE: usize = 2;
 /// *Downstream consumers* rule 2. Build with [`WorkspaceDoc::new`] plus
 /// the `with_*` setters.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WorkspaceDoc {
     /// Opaque, host-defined identity. Unique within one workspace.
     pub id: String,
@@ -193,8 +194,10 @@ pub struct WorkspaceDoc {
     /// When `false` the tab paints no close button and neither a click
     /// on it nor a middle click closes it from the strip. Defaults to
     /// `true`.
+    #[serde(default = "crate::primitives::tab_bar::default_true")]
     pub closable: bool,
     /// Unsaved-changes marker — the tab paints `●` instead of `×`.
+    #[serde(default)]
     pub dirty: bool,
 }
 
@@ -290,21 +293,26 @@ pub enum WorkspaceEvent {
 ///
 /// `#[non_exhaustive]`: build with [`Self::new`] plus the `with_*` setters.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Workspace {
     /// The strip's id — also its [`TabBar`] child's id.
     pub id: WidgetId,
     /// Every open document, in strip order.
+    #[serde(default)]
     pub docs: Vec<WorkspaceDoc>,
     /// Index into [`Self::docs`] of the active document.
+    #[serde(default)]
     pub active: Option<usize>,
     /// Opaque id of the single preview document, if any — see the module
     /// doc's *Preview tabs* section.
+    #[serde(default)]
     pub preview: Option<String>,
     /// The active tab's accent colour, painted by the [`TabBar`] child
     /// this workspace builds (`None` paints no accent) — TUI as an
     /// underline, GTK as a 2px top bar. `None` by default; a host sets
     /// one with [`Self::with_active_accent`].
+    #[serde(default)]
     pub active_accent: Option<Color>,
 }
 

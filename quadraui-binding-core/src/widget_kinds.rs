@@ -14,13 +14,14 @@ use quadraui::primitive::DynWidget;
 /// and each is painted, hit-tested and routed through the widget's own
 /// `Primitive`/`Interactive` contract, its `Interactive::State` kept
 /// across frames by [`crate::engine::InteractionEngine`].
-pub const WIDGET_KINDS: [&str; 51] = [
+pub const WIDGET_KINDS: [&str; 52] = [
     "text_display",
     "list",
     "tree",
     "row_action_tree",
     "data_table",
     "tab_bar",
+    "workspace",
     "form",
     "menu_bar",
     "tree_table",
@@ -156,6 +157,35 @@ pub fn chat_apply(
     serde_json::to_value(&chat).map_err(|err| format!("chat descriptor: {err}"))
 }
 
+/// Stores one `WorkspaceEvent` write-back on a `workspace` descriptor, both
+/// in their wire JSON form: [`quadraui::compose::Workspace::apply`] run on
+/// the decoded descriptor, then re-encoded, alongside the follow-up events
+/// that call reported (a `Closed` cascades into an `Activated` for the
+/// neighbour the library's own close rule picks). A binding keeps a
+/// workspace's controlled state as JSON and calls this for every event the
+/// workspace reports, so no binding carries its own copy of the
+/// close-neighbour or reorder bookkeeping `Workspace::apply` already does.
+///
+/// Fails with a message naming whichever of `workspace`/`event` did not
+/// decode.
+pub fn workspace_apply(
+    workspace: serde_json::Value,
+    event: serde_json::Value,
+) -> Result<(serde_json::Value, Vec<serde_json::Value>), String> {
+    let mut workspace: quadraui::compose::Workspace =
+        serde_json::from_value(workspace).map_err(|err| format!("workspace descriptor: {err}"))?;
+    let event: quadraui::compose::WorkspaceEvent =
+        serde_json::from_value(event).map_err(|err| format!("workspace event: {err}"))?;
+    let follow_up = workspace.apply(event);
+    let workspace =
+        serde_json::to_value(&workspace).map_err(|err| format!("workspace descriptor: {err}"))?;
+    let follow_up = follow_up
+        .into_iter()
+        .map(|event| serde_json::to_value(&event).map_err(|err| format!("workspace event: {err}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((workspace, follow_up))
+}
+
 /// Renders `markdown` through
 /// [`quadraui::compose::markdown::render_markdown_to_styled`] and joins the
 /// result into one [`quadraui::StyledText`] wire value, `'\n'` separating
@@ -248,6 +278,58 @@ mod tests {
         assert!(bad_chat.starts_with("chat descriptor:"), "{bad_chat}");
         let bad_event = chat_apply(json!({ "id": "ai" }), json!({ "Nope": {} })).unwrap_err();
         assert!(bad_event.starts_with("chat event:"), "{bad_event}");
+    }
+
+    /// Closing the active document cascades into the neighbour becoming
+    /// active -- `Workspace::close`'s own right-neighbour-then-left rule,
+    /// run through `workspace_apply` rather than copied by the caller.
+    #[test]
+    fn workspace_apply_runs_close_neighbour_rule_and_reports_the_cascade() {
+        use serde_json::json;
+        let workspace = json!({
+            "id": "panel:docs",
+            "docs": [
+                { "id": "doc:a", "label": "alpha.rs" },
+                { "id": "doc:b", "label": "beta.rs" },
+                { "id": "doc:c", "label": "gamma.rs" },
+            ],
+            "active": 0,
+        });
+
+        let (updated, follow_up) = workspace_apply(
+            workspace,
+            json!({ "Closed": { "id": "doc:a", "index": 0 } }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            updated["docs"],
+            json!([
+                { "id": "doc:b", "label": "beta.rs", "closable": true, "dirty": false },
+                { "id": "doc:c", "label": "gamma.rs", "closable": true, "dirty": false },
+            ])
+        );
+        assert_eq!(updated["active"], json!(0));
+        assert_eq!(
+            follow_up,
+            vec![
+                json!({ "Closed": { "id": "doc:a", "index": 0 } }),
+                json!({ "Activated": { "id": "doc:b", "index": 0 } }),
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_apply_names_the_side_that_did_not_decode() {
+        use serde_json::json;
+        let bad_workspace = workspace_apply(json!({ "docs": 3 }), json!("Opened")).unwrap_err();
+        assert!(
+            bad_workspace.starts_with("workspace descriptor:"),
+            "{bad_workspace}"
+        );
+        let bad_event =
+            workspace_apply(json!({ "id": "panel:docs" }), json!({ "Nope": {} })).unwrap_err();
+        assert!(bad_event.starts_with("workspace event:"), "{bad_event}");
     }
 
     /// Each construct the module doc table lists -- heading, bold, italic,

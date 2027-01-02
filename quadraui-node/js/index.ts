@@ -15,7 +15,7 @@
 // against that same `dist/` build.
 declare function require(id: string): unknown;
 
-import type { Chat, ChatEvent, ShellConfigDescriptor, StyledText } from "./wire";
+import type { Chat, ChatEvent, ShellConfigDescriptor, StyledText, Workspace, WorkspaceEvent } from "./wire";
 import * as host from "./app/host";
 
 type NativeModule = typeof import("../index.js");
@@ -596,6 +596,26 @@ export function registerScriptedWidget(
 export function chatApply(chat: Chat, event: ChatEvent): Chat {
   try {
     return native.chatApply(chat, event) as Chat;
+  } catch (err) {
+    throw toQuadrauiError(err);
+  }
+}
+
+/**
+ * Stores one `WorkspaceEvent` a `workspace` reported onto its descriptor
+ * and returns `[workspace, followUpEvents]` (the library's own
+ * `Workspace::apply`). `followUpEvents` is every `WorkspaceEvent` the
+ * library's own close-neighbour/reorder rules produced, in order -- a
+ * `Closed` on the active document is followed by the `Activated` for the
+ * neighbour `Workspace::close` picks. A workspace paints exactly the
+ * fields it is sent, so an app keeps the descriptor, runs each reported
+ * event through this, and replays `followUpEvents` through the same
+ * callbacks it wires to {@link Workspace}'s `onActivate`/`onClose`/etc.
+ * rather than re-deriving what they'd report.
+ */
+export function workspaceApply(workspace: Workspace, event: WorkspaceEvent): [Workspace, WorkspaceEvent[]] {
+  try {
+    return native.workspaceApply(workspace, event) as [Workspace, WorkspaceEvent[]];
   } catch (err) {
     throw toQuadrauiError(err);
   }

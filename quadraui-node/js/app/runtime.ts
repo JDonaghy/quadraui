@@ -765,6 +765,13 @@ const CONTAINER_EVENT_MAP: Record<
     ContextMenuRequested: ["on_context_menu", (p) => [p.index, p.position]],
     TabMiddleClicked: ["on_middle_click", (p) => [p.index]],
   },
+  Workspace: {
+    Opened: ["on_open", (p) => [p.id, p.index]],
+    Activated: ["on_activate", (p) => [p.id, p.index]],
+    Closed: ["on_close", (p) => [p.id, p.index]],
+    Reordered: ["on_reorder", (p) => [p.id, p.from, p.to]],
+    Promoted: ["on_promote", (p) => [p.id]],
+  },
   Toolbar: {
     ButtonClicked: ["on_click", (p) => [p.id, p.is_active]],
     GroupSelected: ["on_group_select", (p) => [p.group, p.id]],
