@@ -1720,6 +1720,32 @@ pub fn chat_apply(env: Env, chat: Unknown<'_>, event: Unknown<'_>) -> Result<Unk
     encode_via_json(env, "chatApply", &applied)
 }
 
+/// Stores one `WorkspaceEvent` the workspace reported onto its `workspace`
+/// descriptor and returns `[workspace, followUpEvents]` --
+/// [`quadraui_binding_core::workspace_apply`]. `followUpEvents` is every
+/// `WorkspaceEvent` the library's own close-neighbour/reorder rules
+/// produced, in order (a `Closed` on the active document is followed by
+/// the `Activated` for the neighbour it picks) -- a host replays them
+/// through the same callbacks it wires to `Workspace`'s `onActivate`/
+/// `onClose`/etc. rather than re-deriving what they'd report. A
+/// module-level function: it needs no live [`QuiApp`], only the two JSON
+/// shapes.
+#[cfg_attr(test, allow(dead_code))]
+#[napi(js_name = "workspaceApply")]
+pub fn workspace_apply(
+    env: Env,
+    workspace: Unknown<'_>,
+    event: Unknown<'_>,
+) -> Result<Unknown<'static>> {
+    let workspace = to_descriptor_value(workspace)
+        .map_err(|err| invalid_descriptor_error(format!("workspaceApply: {err}")))?;
+    let event = to_descriptor_value(event)
+        .map_err(|err| invalid_descriptor_error(format!("workspaceApply: {err}")))?;
+    let (applied, follow_up) = quadraui_binding_core::workspace_apply(workspace, event)
+        .map_err(|err| invalid_descriptor_error(format!("workspaceApply: {err}")))?;
+    encode_via_json(env, "workspaceApply", &(applied, follow_up))
+}
+
 /// Renders `markdown` into a `StyledText` object --
 /// [`quadraui_binding_core::markdown_to_styled`]. Headings, bold/italic,
 /// inline code, bullet/numbered lists and fenced code blocks all keep their

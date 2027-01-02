@@ -2,62 +2,65 @@
 // kind, built on `quadraui::Workspace`): open two documents, activate one,
 // close the active one, and confirm the app receives `onOpen`/`onActivate`/
 // `onClose` with the payload `WorkspaceEvent` carries -- the neighbour
-// becomes active because the app's own `onClose` callback applies the same
-// close-neighbour rule `quadraui::compose::workspace`'s module doc pins
-// (`Workspace` is a controlled-mode descriptor: the framework reports one
-// event per click, the same as `TabBar`/`Tabs`, and never mutates `docs`
-// itself). Mirrors `quadraui-py/tests/test_workspace_node.py` 1:1.
+// becomes active because the host's `onClose` callback runs the closed
+// event through `workspaceApply` (`quadraui::compose::Workspace::apply`),
+// so the close-neighbour rule the module doc pins is the framework's own,
+// not a copy held by the host (`Workspace` is a controlled-mode
+// descriptor: the framework reports one event per click, the same as
+// `TabBar`/`Tabs`, and never mutates `docs` itself). Mirrors
+// `quadraui-py/tests/test_workspace_node.py` 1:1.
 //
 // Run with `npm run build:debug` (or `npm run build`) then `npm test`.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
 const { App, Workspace, WorkspaceDoc } = require("@quadraui/node/app");
+const { workspaceApply } = require("@quadraui/node");
 
 interface Doc {
   id: string;
   label: string;
 }
 
-/** A minimal host: owns `docs`/`active` the way a real app would, and
- * applies `quadraui::Workspace::close`'s own right-neighbour-then-left
- * rule from its `onClose` callback -- the policy this binding doesn't
- * apply on the caller's behalf (see the module doc above). */
-class Host {
+interface WorkspaceDescriptor {
+  id: string;
   docs: Doc[];
   active: number | null;
+}
+
+/** A minimal host: keeps its `workspace` as the same wire descriptor
+ * `Workspace`/`WorkspaceDoc` paint, and runs every `onClose` through
+ * `workspaceApply` -- the library's own `Workspace::apply`/`close` -- so
+ * the neighbour that becomes active is whatever the framework's own
+ * close-neighbour rule picks, not a rule the host re-derives. */
+class Host {
+  workspace: WorkspaceDescriptor;
   opened: Array<[string, number]> = [];
   activated: Array<[string, number]> = [];
   closed: Array<[string, number]> = [];
 
   constructor(docs: Doc[], active: number | null) {
-    this.docs = docs;
-    this.active = active;
-  }
-
-  closeNeighbourRule(index: number): void {
-    const wasActive = this.active === index;
-    this.docs.splice(index, 1);
-    if (this.docs.length === 0) {
-      this.active = null;
-    } else if (wasActive) {
-      this.active = Math.min(index, this.docs.length - 1);
-    } else if (this.active !== null && this.active > index) {
-      this.active -= 1;
-    }
+    this.workspace = { id: "panel:docs", docs, active };
   }
 
   view() {
     return Workspace(
-      this.docs.map((d) => WorkspaceDoc({ id: d.id, label: d.label })),
+      this.workspace.docs.map((d) => WorkspaceDoc({ id: d.id, label: d.label })),
       {
-        id: "panel:docs",
-        activeIndex: this.active ?? undefined,
+        id: this.workspace.id,
+        activeIndex: this.workspace.active ?? undefined,
         onOpen: (id: string, index: number) => this.opened.push([id, index]),
         onActivate: (id: string, index: number) => this.activated.push([id, index]),
         onClose: (id: string, index: number) => {
           this.closed.push([id, index]);
-          this.closeNeighbourRule(index);
+          const [updated, followUp] = workspaceApply(this.workspace, { Closed: { id, index } });
+          this.workspace = updated as WorkspaceDescriptor;
+          for (const event of followUp as Array<Record<string, unknown>>) {
+            if ("Activated" in event) {
+              const activated = event.Activated as { id: string; index: number };
+              this.activated.push([activated.id, activated.index]);
+            }
+          }
         },
       },
     );
@@ -84,7 +87,7 @@ test("opening two documents then activating the first dispatches onOpen/onActiva
   assert.deepEqual(host.activated, [["doc:a", 0]]);
 });
 
-test("closing the active document reports onClose, and the host's own close-neighbour rule activates its right-hand neighbour", () => {
+test("closing the active document reports onClose, and workspaceApply's own close rule activates its right-hand neighbour", () => {
   const host = new Host(
     [
       { id: "doc:a", label: "alpha.rs" },
@@ -104,13 +107,15 @@ test("closing the active document reports onClose, and the host's own close-neig
 
   assert.deepEqual(host.closed, [["doc:a", 0]]);
   assert.deepEqual(
-    host.docs.map((d) => d.id),
+    host.workspace.docs.map((d) => d.id),
     ["doc:b", "doc:c"],
   );
   // `doc:b` slid into the closed tab's index -- its right-hand neighbour --
-  // becoming active, per the module doc's close-neighbour rule.
-  assert.equal(host.active, 0);
-  assert.equal(host.docs[host.active as number].id, "doc:b");
+  // becoming active, per `Workspace::close`'s own close-neighbour rule,
+  // run through `workspaceApply` rather than re-derived by the host.
+  assert.equal(host.workspace.active, 0);
+  assert.equal(host.workspace.docs[host.workspace.active as number].id, "doc:b");
+  assert.deepEqual(host.activated, [["doc:b", 0]]);
 });
 
 test("closing the last (rightmost) active document activates its left-hand neighbour instead", () => {
@@ -129,11 +134,12 @@ test("closing the last (rightmost) active document activates its left-hand neigh
 
   assert.deepEqual(host.closed, [["doc:b", 1]]);
   assert.deepEqual(
-    host.docs.map((d) => d.id),
+    host.workspace.docs.map((d) => d.id),
     ["doc:a"],
   );
-  assert.equal(host.active, 0);
-  assert.equal(host.docs[host.active as number].id, "doc:a");
+  assert.equal(host.workspace.active, 0);
+  assert.equal(host.workspace.docs[host.workspace.active as number].id, "doc:a");
+  assert.deepEqual(host.activated, [["doc:a", 0]]);
 });
 
 test("reorder and promote events reach onReorder/onPromote with the fields WorkspaceEvent carries", () => {

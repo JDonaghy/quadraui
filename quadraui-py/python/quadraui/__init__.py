@@ -196,6 +196,7 @@ from ._quadraui import (
     markdown_to_styled,
     set_app_identifier,
     thumbnail_for_path,
+    workspace_apply,
 )
 
 _quadraui = _ext.ext
@@ -265,6 +266,7 @@ __all__ = [
     "current_ctx",
     "app_path",
     "chat_apply",
+    "workspace_apply",
     "markdown_to_styled",
     "set_app_identifier",
     "install_crash_handler",

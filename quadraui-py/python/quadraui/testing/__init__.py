@@ -145,6 +145,7 @@ _EVENT_SCOPES = {
     "icon_grid": "IconGrid",
     "tabs": "TabBar",
     "tab_bar": "TabBar",
+    "workspace": "Workspace",
     "status_bar": "StatusBar",
     "tree_table_controller": "TreeTableController",
 }

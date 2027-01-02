@@ -7735,6 +7735,35 @@ fn chat_apply(
         .map_err(|err| InvalidDescriptorError::new_err(format!("chat_apply: {err}")))
 }
 
+/// Stores one `WorkspaceEvent` the workspace reported onto its `workspace`
+/// descriptor and returns `(workspace, follow_up_events)` --
+/// [`quadraui_binding_core::workspace_apply`]. `follow_up_events` is every
+/// `WorkspaceEvent` the library's own close-neighbour/reorder rules
+/// produced, in order (a `Closed` on the active document is followed by
+/// the `Activated` for the neighbour it picks) -- a host replays them
+/// through the same callbacks it wires to `Workspace`'s `on_activate`/
+/// `on_close`/etc. rather than re-deriving what they'd report.
+#[pyfunction]
+fn workspace_apply(
+    py: Python<'_>,
+    workspace: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let decode = |what: &str, value: &Bound<'_, PyAny>| -> PyResult<serde_json::Value> {
+        pythonize::depythonize(value).map_err(|err| {
+            InvalidDescriptorError::new_err(format!("workspace_apply: {what}: {err}"))
+        })
+    };
+    let (applied, follow_up) = quadraui_binding_core::workspace_apply(
+        decode("workspace", workspace)?,
+        decode("event", event)?,
+    )
+    .map_err(|err| InvalidDescriptorError::new_err(format!("workspace_apply: {err}")))?;
+    pythonize::pythonize(py, &(applied, follow_up))
+        .map(Bound::unbind)
+        .map_err(|err| InvalidDescriptorError::new_err(format!("workspace_apply: {err}")))
+}
+
 /// Renders `markdown` into a `StyledText` dict --
 /// [`quadraui_binding_core::markdown_to_styled`]. Headings, bold/italic,
 /// inline code, bullet/numbered lists and fenced code blocks all keep their
@@ -7839,6 +7868,7 @@ fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(icon_for_path, m)?)?;
     m.add_function(wrap_pyfunction!(thumbnail_for_path, m)?)?;
     m.add_function(wrap_pyfunction!(chat_apply, m)?)?;
+    m.add_function(wrap_pyfunction!(workspace_apply, m)?)?;
     m.add_function(wrap_pyfunction!(markdown_to_styled, m)?)?;
     m.add_function(wrap_pyfunction!(set_app_identifier, m)?)?;
     m.add_function(wrap_pyfunction!(install_crash_handler, m)?)?;

@@ -882,13 +882,15 @@ def Workspace(
     panel elsewhere in the tree); `docs` is just the bookkeeping model
     (`WorkspaceDoc(id, label)` entries), not a slot that takes children.
 
-    `active_index` pins which document is active from app state (the
-    wire's `active`); omit it to leave the choice framework-owned, and
-    update it from `on_activate`/`on_open` so a click and the pinned value
-    never fight. `preview` names the single preview document's id (see
-    `quadraui::compose::workspace`'s own doc for the preview-tab policy);
-    a document re-opened, selected, edited, saved or pinned while it is
-    the preview promotes it, reported as `on_promote(id)`.
+    `active_index` is which document is active (the wire's `active`).
+    `Workspace` is purely controlled: it paints no tab as active, and a
+    click changes nothing on screen, until the host passes this (the same
+    is true of `preview`). Update it from `on_activate`/`on_open`/
+    `on_close` so a click and this value never fight. `preview` names the
+    single preview document's id (see `quadraui::compose::workspace`'s
+    own doc for the preview-tab policy); a document re-opened, selected,
+    edited, saved or pinned while it is the preview promotes it, reported
+    as `on_promote(id)`.
 
     `on_open(id, index)` fires when a document is appended and made
     active (`WorkspaceEvent::Opened`); `on_activate(id, index)` when a

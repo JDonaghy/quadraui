@@ -861,10 +861,12 @@ export function WorkspaceDoc(spec: WorkspaceDocSpec): WorkspaceDocSpec {
 export interface WorkspaceOptions extends LayoutOptions {
   id?: string;
   /**
-   * Pins which document is active from app state -- the wire's
-   * `Workspace.active`. Omit it to leave the choice framework-owned;
-   * update it from {@link WorkspaceOptions.onActivate}/`onOpen` so a click
-   * and this pinned value never fight.
+   * Which document is active -- the wire's `Workspace.active`.
+   * `Workspace` is purely controlled: it paints no tab as active, and a
+   * click changes nothing on screen, until the host passes this (the
+   * same is true of {@link WorkspaceOptions.preview}). Update it from
+   * {@link WorkspaceOptions.onActivate}/`onOpen`/`onClose` so a click and
+   * this value never fight.
    */
   activeIndex?: number;
   /**

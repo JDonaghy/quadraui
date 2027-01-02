@@ -323,7 +323,7 @@ pub use services::{
 };
 pub use widget_kinds::{
     chat_apply, markdown_to_styled, register_widget_kind, register_widget_kind_with_schema,
-    widget_leaf_kinds, WIDGET_KINDS,
+    widget_leaf_kinds, workspace_apply, WIDGET_KINDS,
 };
 pub use wire::{
     decode_layout_dialog, decode_layout_node, decode_layout_node_with_styles, decode_popover,
