@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
-use super::node::{LeafCx, Metrics, Placed, PlacedContainer};
+use super::node::{LeafCx, Lowered, Metrics, Placed, PlacedContainer};
 use super::view::{is_ctrl_c, Command, Tasks, View};
 use crate::backend::Backend;
 use crate::event::{Rect, UiEvent};
@@ -36,6 +36,8 @@ struct Frame<M> {
     /// The metrics of the last paint; `None` before the first one.
     metrics: Option<Metrics>,
     placed: Vec<Placed<M>>,
+    /// The view tree's shape over `placed`, lowered onto a `Container`.
+    tree: Lowered,
     /// The clickable containers, outer before inner.
     containers: Vec<PlacedContainer<M>>,
     /// The state changed since `placed` was built.
@@ -57,6 +59,7 @@ impl<V: View> Run<V> {
             frame: RefCell::new(Frame {
                 metrics: None,
                 placed: Vec::new(),
+                tree: Lowered::Leaf(0),
                 containers: Vec::new(),
                 stale: true,
                 focused: None,
@@ -81,6 +84,7 @@ impl<V: View> Run<V> {
             }
         }
         frame.placed = placed;
+        frame.tree = placement.tree;
         frame.containers = placement.containers;
         frame.metrics = Some(metrics);
         frame.stale = false;
@@ -100,6 +104,14 @@ impl<V: View> Run<V> {
 }
 
 impl<M> Frame<M> {
+    /// The view as one widget at its area: the root of the `Container`
+    /// tree its stacks lower onto, holding every placed leaf. `None`
+    /// before the first layout.
+    fn root(&self) -> Option<(Rect, Box<dyn crate::primitive::DynWidget>)> {
+        let metrics = self.metrics?;
+        Some((metrics.area, self.tree.build(&self.placed)))
+    }
+
     /// The placed widgets at their rects, borrowed.
     fn widgets(&self) -> impl Iterator<Item = (Rect, &dyn crate::primitive::DynWidget)> {
         self.placed.iter().map(|leaf| {
@@ -168,6 +180,11 @@ impl<V: View> AppLogic for Run<V> {
         let mut frame = self.frame.borrow_mut();
         frame.focused = backend.focus_tree().focused_id().copied();
         self.rebuild(&mut frame, metrics);
+        // The stacks lower onto chrome-less containers, which paint
+        // nothing of their own, so the frame paints as its leaves in
+        // order, each through the full per-widget paint contract (state
+        // settling, popups, frame zones) at the rect the container
+        // layout gave it.
         for (rect, widget) in frame.widgets() {
             crate::frame::draw_widget(backend, rect, widget);
         }
@@ -176,9 +193,18 @@ impl<V: View> AppLogic for Run<V> {
 
     fn frame_tree(&self, _: ()) -> FrameTree {
         let frame = self.current();
-        let mut tree = frame.screen_layout().into_frame_tree();
-        for container in &frame.containers {
-            tree.push_container(container.id, container.rect);
+        let mut tree = FrameTree::new();
+        if let Some((rect, root)) = frame.root() {
+            if let Some(&id) = root.id() {
+                tree.push(id, rect, root);
+            }
+        }
+        if !matches!(frame.tree, Lowered::Leaf(_)) {
+            for leaf in &frame.placed {
+                if let Some(&id) = leaf.widget.id() {
+                    tree.push_descendant(id, leaf.rect, leaf.widget.clone_dyn());
+                }
+            }
         }
         tree
     }
