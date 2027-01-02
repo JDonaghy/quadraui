@@ -7,6 +7,7 @@
 use std::cell::Cell;
 
 use quadraui::prelude::*;
+use quadraui::primitives::container::Container;
 use quadraui::tui::testing::TuiDriver;
 
 #[derive(Default)]
@@ -734,4 +735,73 @@ fn a_right_click_reports_a_container_click_on_click_leaves_alone() {
     assert!(driver.app().clicks.is_empty());
     driver.click(x, y);
     assert_eq!(driver.app().clicks, ["inner"]);
+}
+
+#[derive(Default)]
+struct ThreeDeep {
+    messages: Vec<&'static str>,
+}
+
+impl View for ThreeDeep {
+    type Msg = &'static str;
+    fn view(&self) -> Node<&'static str> {
+        column([
+            text("top").content(),
+            row([
+                column([
+                    text("label").content(),
+                    button("go").id("go").on_click("go").content(),
+                ])
+                .id("inner")
+                .on_click("inner")
+                .padding(16.0)
+                .content(),
+                text("side").content(),
+            ])
+            .content(),
+        ])
+        .id("outer")
+        .on_click("outer")
+    }
+    fn update(&mut self, msg: &'static str) -> Command {
+        self.messages.push(msg);
+        Command::None
+    }
+}
+
+#[test]
+fn a_three_deep_view_tree_routes_through_one_container_tree() {
+    let mut driver = TuiDriver::new(Run::new(ThreeDeep::default()), 30, 10);
+    let tree = driver.app().frame_tree(());
+    // The whole view is one root node: the outer column as a `Container`,
+    // holding the row and the inner column as nested `Container`s.
+    assert_eq!(tree.nodes().len(), 1, "one root node");
+    let root = &tree.nodes()[0];
+    assert_eq!(root.id, WidgetId::new("outer"));
+    assert!(
+        root.widget.as_any().is::<Container>(),
+        "the root is a Container"
+    );
+    assert!(tree.containers().is_empty(), "no flat clickable containers");
+    // A leaf three containers down is still found by id at its placed rect.
+    let go = tree.find(&WidgetId::new("go")).expect("nested leaf found");
+    let (x, y) = driver.find("go").expect("button on screen");
+    assert!(go.rect.contains(Point::new(x, y)));
+
+    // The nested button answers a click, and the press bubbled through no
+    // container: its own message only.
+    click(&mut driver, "go");
+    assert_eq!(driver.app().messages, ["go"]);
+    // Passive text inside the inner column reports the inner column.
+    click(&mut driver, "label");
+    assert_eq!(driver.app().messages, ["go", "inner"]);
+    // Text in the (unclickable) middle row bubbles past it to the outer
+    // column.
+    click(&mut driver, "side");
+    assert_eq!(driver.app().messages, ["go", "inner", "outer"]);
+
+    // Keyboard focus reaches the nested button and Enter activates it.
+    driver.press_named(NamedKey::Tab);
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(driver.app().messages, ["go", "inner", "outer", "go"]);
 }

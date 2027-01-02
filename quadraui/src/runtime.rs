@@ -907,8 +907,7 @@ where
 {
     let popups = crate::popup::resolve_open_popups(
         backend,
-        tree.nodes()
-            .iter()
+        tree.nodes_and_descendants()
             .map(|node| (node.id, node.rect, node.widget.as_ref())),
     );
     for popup in popups {

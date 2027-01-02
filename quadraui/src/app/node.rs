@@ -4,9 +4,11 @@
 //! [`widget`]).
 //!
 //! A node is plain data. Building one paints nothing and routes nothing;
-//! [`super::Run`] lays the tree out once per frame through the core stack
-//! solver ([`crate::layout::stack::stack_rects`]) and keeps the result for
-//! paint and routing.
+//! once per frame [`super::Run`] lowers the tree onto a
+//! [`crate::Container`] tree (every [`column`]/[`row`] becomes a
+//! `Container` of its children), lays that out, and hands it to the
+//! runtime to route; each leaf paints at the rect that layout gives it.
+//! A view tree and a hand-built `Container` tree are one kind of tree.
 //!
 //! Every leaf wraps one real widget descriptor. Its event handlers
 //! (`on_click`, `on_select`, …) turn the semantic [`UiEvent`]s that widget
@@ -32,13 +34,10 @@
 use std::any::Any;
 
 use crate::event::{Key, Rect, UiEvent};
-use crate::layout::stack::{
-    quantise_spacing_horizontal, quantise_spacing_vertical, stack_rects, Align, EdgeInsets,
-    Justify, Spacing, StackChild, StackStyle,
-};
-use crate::layout::NaturalSize;
-use crate::primitive::{DynWidget, LayoutCtx, Size};
+use crate::layout::stack::{Align, EdgeInsets, Justify, Spacing, StackChild, StackStyle};
+use crate::primitive::{DynWidget, LayoutCtx, PrimitiveLayout};
 use crate::primitives::button::Button;
+use crate::primitives::container::{Child, Container, Flow};
 use crate::primitives::form::{FieldKind, Form, FormEvent, FormField};
 use crate::primitives::list::{ListItem, ListView, ListViewEvent};
 use crate::primitives::multi_section_view::SectionSize;
@@ -628,27 +627,127 @@ pub(crate) struct PlacedContainer<M> {
     pub handlers: Vec<Handler<M>>,
 }
 
-/// What a layout pass places: the leaves in paint order, and the
-/// clickable containers outer before inner.
+/// What a layout pass places: the leaves in paint order, the clickable
+/// containers outer before inner, and the [`Container`] tree the stacks
+/// lower onto.
 pub(crate) struct Placement<M> {
     pub leaves: Vec<Placed<M>>,
     pub containers: Vec<PlacedContainer<M>>,
+    pub tree: Lowered,
+}
+
+/// A view tree with its handlers taken out: the shape [`Lowered::build`]
+/// turns into the [`Container`] tree the runtime paints and routes.
+pub(crate) enum Lowered {
+    /// The leaf at this index of [`Placement::leaves`].
+    Leaf(usize),
+    /// A [`column`]/[`row`], lowered onto a [`Container`].
+    Stack {
+        id: WidgetId,
+        horizontal: bool,
+        style: StackStyle,
+        spacing: Spacing,
+        /// Its index in [`Placement::containers`] when it is clickable.
+        clickable: Option<usize>,
+        children: Vec<(StackChild, Lowered)>,
+    },
+}
+
+impl Lowered {
+    /// The widget this tree paints and routes as: a leaf's own widget, or
+    /// a [`Container`] of its children, with `leaves`' current widgets.
+    pub(crate) fn build<M>(&self, leaves: &[Placed<M>]) -> Box<dyn DynWidget> {
+        match self {
+            Lowered::Leaf(i) => leaves[*i].widget.clone_dyn(),
+            Lowered::Stack {
+                id,
+                horizontal,
+                style,
+                spacing,
+                clickable,
+                children,
+            } => {
+                let flow = if *horizontal { Flow::Row } else { Flow::Column };
+                let children = children.iter().map(|(size, child)| {
+                    let mut child = Child::boxed(child.build(leaves));
+                    child.size = *size;
+                    child
+                });
+                Box::new(
+                    Container::new(*id, flow)
+                        .with_style(*style)
+                        .with_spacing(*spacing)
+                        .with_clickable(clickable.is_some())
+                        .with_children(children),
+                )
+            }
+        }
+    }
+
+    /// Reads each leaf's and clickable container's rect off `widget`'s
+    /// resolved `layout`, `widget` being this tree built and laid out at
+    /// `rect`.
+    fn read_rects<M>(
+        &self,
+        rect: Rect,
+        widget: &dyn DynWidget,
+        layout: &dyn PrimitiveLayout,
+        m: &Metrics,
+        out: &mut Placement<M>,
+    ) {
+        match self {
+            Lowered::Leaf(i) => out.leaves[*i].rect = rect,
+            Lowered::Stack {
+                spacing,
+                clickable,
+                children,
+                ..
+            } => {
+                if let Some(c) = clickable {
+                    let border_box = Spacing {
+                        padding: EdgeInsets::default(),
+                        ..*spacing
+                    };
+                    out.containers[*c].rect = border_box.inset(rect, m.char_width, m.line_height);
+                }
+                for ((_, child), placed) in children.iter().zip(widget.children(layout)) {
+                    child.read_rects(placed.rect, placed.widget, placed.layout, m, out);
+                }
+            }
+        }
+    }
 }
 
 impl<M> Node<M> {
-    /// Lays this tree out in `metrics.area` and returns its leaves in
-    /// paint order plus its clickable containers. An unnamed node is
-    /// named by its child-index path from the root (`"view.0.1"`).
+    /// Lowers this tree onto a [`Container`] tree, lays that out in
+    /// `metrics.area`, and returns its leaves in paint order plus its
+    /// clickable containers, each at the rect the container layout gave
+    /// it. An unnamed node is named by its child-index path from the root
+    /// (`"view.0.1"`).
     pub(crate) fn place(self, metrics: &Metrics) -> Placement<M> {
         let mut out = Placement {
             leaves: Vec::new(),
             containers: Vec::new(),
+            tree: Lowered::Leaf(0),
         };
-        self.place_in(metrics.area, metrics, &mut String::from("view"), &mut out);
+        out.tree = self.lower(&mut String::from("view"), &mut out);
+        let root = out.tree.build(&out.leaves);
+        let layout = root.layout(&metrics.ctx(), metrics.area);
+        let tree = std::mem::replace(&mut out.tree, Lowered::Leaf(0));
+        tree.read_rects(
+            metrics.area,
+            root.as_ref(),
+            layout.as_ref(),
+            metrics,
+            &mut out,
+        );
+        out.tree = tree;
         out
     }
 
-    fn place_in(self, area: Rect, m: &Metrics, path: &mut String, out: &mut Placement<M>) {
+    /// Moves this node's leaves and clickable containers into `out`, in
+    /// paint order and outer before inner, and returns its shape.
+    fn lower(self, path: &mut String, out: &mut Placement<M>) -> Lowered {
         match self.kind {
             Kind::Leaf {
                 mut widget,
@@ -659,10 +758,11 @@ impl<M> Node<M> {
                     widget.set_id_dyn(WidgetId::new(path.as_str()));
                 }
                 out.leaves.push(Placed {
-                    rect: area,
+                    rect: Rect::new(0.0, 0.0, 0.0, 0.0),
                     widget,
                     handlers,
                 });
+                Lowered::Leaf(out.leaves.len() - 1)
             }
             Kind::Stack {
                 horizontal,
@@ -672,66 +772,39 @@ impl<M> Node<M> {
                 id,
                 handlers,
             } => {
-                if id.is_some() || !handlers.is_empty() {
-                    let border_box = Spacing {
-                        padding: EdgeInsets::default(),
-                        ..spacing
-                    };
+                let clickable = (id.is_some() || !handlers.is_empty()).then(|| {
                     out.containers.push(PlacedContainer {
                         id: id.unwrap_or_else(|| WidgetId::new(path.as_str())),
-                        rect: border_box.inset(area, m.char_width, m.line_height),
+                        rect: Rect::new(0.0, 0.0, 0.0, 0.0),
                         handlers,
                     });
-                }
-                let area = spacing.inset(area, m.char_width, m.line_height);
-                let sizing: Vec<StackChild> = children.iter().map(|c| c.sizing).collect();
-                let ctx = m.ctx();
-                let avail = Size::new(area.width, area.height);
-                let rects = stack_rects(
-                    area,
-                    &sizing,
-                    style,
-                    horizontal,
-                    m.char_width,
-                    m.line_height,
-                    &mut |i| children[i].natural(&ctx, m, avail),
-                );
-                for (i, (child, rect)) in children.into_iter().zip(rects).enumerate() {
-                    let len = path.len();
-                    path.push('.');
-                    path.push_str(&i.to_string());
-                    child.place_in(rect, m, path, out);
-                    path.truncate(len);
-                }
-            }
-        }
-    }
-
-    /// This node's natural size within `avail` (its parent container's
-    /// area): a leaf's own measurement, or a container's children end to
-    /// end along its axis (plus the gaps between them) and its largest
-    /// child across it, plus the container's padding and margin.
-    fn natural(&self, ctx: &LayoutCtx<'_>, m: &Metrics, avail: Size) -> NaturalSize {
-        match &self.kind {
-            Kind::Leaf { widget, .. } => widget.measure(ctx, avail),
-            Kind::Stack {
-                horizontal,
-                children,
-                style,
-                spacing,
-                ..
-            } => {
-                let gap = if *horizontal {
-                    quantise_spacing_horizontal(style.gap, m.char_width)
-                } else {
-                    quantise_spacing_vertical(style.gap, m.line_height)
+                    out.containers.len() - 1
+                });
+                let id = match clickable {
+                    Some(c) => out.containers[c].id,
+                    None => WidgetId::new(path.as_str()),
                 };
-                let content = NaturalSize::stacked(
-                    children.iter().map(|child| child.natural(ctx, m, avail)),
-                    *horizontal,
-                    gap,
-                );
-                spacing.outset(content, m.char_width, m.line_height)
+                let children = children
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, child)| {
+                        let len = path.len();
+                        path.push('.');
+                        path.push_str(&i.to_string());
+                        let size = child.sizing;
+                        let lowered = child.lower(path, out);
+                        path.truncate(len);
+                        (size, lowered)
+                    })
+                    .collect();
+                Lowered::Stack {
+                    id,
+                    horizontal,
+                    style,
+                    spacing,
+                    clickable,
+                    children,
+                }
             }
         }
     }
