@@ -316,7 +316,7 @@
 //! exists here when it does not. `Unsupported` is the honest answer for
 //! all four.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1524,6 +1524,41 @@ mod open_url_tests {
             Err(BackendError::PlatformFailure { .. })
         ));
     }
+
+    /// No-op [`TerminalSuspend`]: stands in for [`super::super::run::LiveTerminalSuspend`]
+    /// so `run_in_terminal` can be exercised without a real terminal.
+    struct FakeTerminalSuspend;
+    impl TerminalSuspend for FakeTerminalSuspend {
+        fn suspend(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn resume(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A successful `run_in_terminal` round trip leaves
+    /// [`TuiPlatformServices::take_pending_full_repaint`] set — the child
+    /// process had the real screen, so the next frame must force a full
+    /// repaint (and re-send every Sixel image) instead of diffing against
+    /// ratatui's now-stale buffer. Regression test for the screen going
+    /// blank after shelling out to `$EDITOR`/`$PAGER`.
+    #[test]
+    fn run_in_terminal_marks_a_pending_full_repaint_on_success() {
+        // `"true"` is resolved through `$PATH`, which
+        // `open_path_reports_err_when_the_opener_is_missing` (this module)
+        // temporarily clears — take the same lock so the two never race.
+        let _guard = crate::desktop::PATH_OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let services = TuiPlatformServices::new();
+        services.set_terminal_suspend(Box::new(FakeTerminalSuspend));
+        assert!(!services.take_pending_full_repaint());
+        assert_eq!(services.run_in_terminal(&["true".to_string()]), Ok(()));
+        assert!(services.take_pending_full_repaint());
+        // Consumed, not just read.
+        assert!(!services.take_pending_full_repaint());
+    }
 }
 
 // ── Notification OSC tests ───────────────────────────────────────────────────────
@@ -1755,6 +1790,11 @@ pub struct TuiPlatformServices {
     /// [`Self::run_in_terminal`]. `None` (unit tests, `TuiDriver`) makes
     /// `run_in_terminal` report `Unsupported`, like [`Self::dialog_surface`].
     terminal_suspend: RefCell<Option<Box<dyn TerminalSuspend>>>,
+    /// Set when [`Self::run_in_terminal`]'s resume or
+    /// [`Self::run_nested_dialog_loop`] paints over the whole physical
+    /// screen outside ratatui's own buffer diff — see
+    /// [`Self::take_pending_full_repaint`].
+    pending_full_repaint: Cell<bool>,
 }
 
 impl TuiPlatformServices {
@@ -1765,7 +1805,23 @@ impl TuiPlatformServices {
             dialog_surface: RefCell::new(None),
             scripted_dialog_events: RefCell::new(None),
             terminal_suspend: RefCell::new(None),
+            pending_full_repaint: Cell::new(false),
         }
+    }
+
+    /// Consume (reset to `false`) whether the physical screen changed
+    /// outside ratatui's diff since the last check — `run_in_terminal`
+    /// handing the terminal to `$EDITOR`/`$PAGER` and resuming, or a
+    /// nested dialog loop (file picker, message box) drawing its own
+    /// frames through the shared `Terminal` — so ratatui's old buffer no
+    /// longer matches what's on screen. [`super::run::TuiRunner::run_one`]
+    /// ORs this into the same `full_repaint` flag
+    /// [`crate::Backend::request_full_repaint`] sets, which clears the
+    /// buffer and [`super::backend::TuiBackend::invalidate_sixel_images`]
+    /// on the next frame instead of diffing (and Sixel-skipping) against
+    /// stale content.
+    pub(crate) fn take_pending_full_repaint(&self) -> bool {
+        self.pending_full_repaint.replace(false)
     }
 
     /// Wire the shared paint target the nested dialog loop draws
@@ -1945,6 +2001,10 @@ impl TuiPlatformServices {
                 scratch.enter_frame_scope(frame, |b| draw(b, viewport));
             });
             scratch.end_frame();
+            // Drawn through the shared `Terminal`, not the live runner's
+            // own backend — its buffer and Sixel placement cache don't
+            // know the dialog's chrome just covered their cells.
+            self.pending_full_repaint.set(true);
 
             for event in self.next_dialog_events() {
                 match handle_event(&event, &scratch, viewport) {
@@ -2190,6 +2250,10 @@ impl PlatformServices for TuiPlatformServices {
         // exited nonzero, must not leave the terminal stuck outside its
         // negotiated modes.
         let resume_result = suspend.resume();
+        // The child had the real screen; whether or not resume itself
+        // reported an error, ratatui's buffer and the Sixel placement
+        // cache no longer match what's physically there.
+        self.pending_full_repaint.set(true);
         // A nonzero exit is the child's own business (`vim :cq`, a
         // `$PAGER` closed with `q`) — only a spawn failure is reported.
         spawn_result.map_err(|err| BackendError::PlatformFailure {
@@ -2765,6 +2829,28 @@ mod dialog_tests {
             ..Default::default()
         };
         assert_eq!(services.show_file_open_dialog(opts), None);
+    }
+
+    /// A nested dialog loop draws through the shared `Terminal`, covering
+    /// whatever the live runner's own backend last painted there — so it
+    /// must leave [`TuiPlatformServices::take_pending_full_repaint`] set
+    /// regardless of how the dialog was dismissed. Regression test for a
+    /// Sixel image staying blank (or showing the file picker's leftovers)
+    /// after a nested dialog closes.
+    #[test]
+    fn a_dismissed_dialog_marks_a_pending_full_repaint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let services = wired_services(60, 20);
+        services.queue_dialog_events(vec![key_named(NamedKey::Escape)]);
+        let opts = FileDialogOptions {
+            initial_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(!services.take_pending_full_repaint());
+        assert_eq!(services.show_file_open_dialog(opts), None);
+        assert!(services.take_pending_full_repaint());
+        // Consumed, not just read.
+        assert!(!services.take_pending_full_repaint());
     }
 
     /// `Tab` marks two rows without closing the picker; `Enter` then

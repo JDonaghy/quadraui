@@ -701,8 +701,12 @@ impl<A: AppLogic> TuiRunner<A> {
 
         // A pending `Backend::request_full_repaint` forces a
         // redraw even if nothing else asked for one this iteration — see
-        // `Backend::request_full_repaint`'s doc.
-        let full_repaint = self.backend.take_full_repaint_requested();
+        // `Backend::request_full_repaint`'s doc. A pending
+        // `TuiPlatformServices::take_pending_full_repaint` does the same
+        // after `run_in_terminal`'s resume or a nested dialog loop drew
+        // over the physical screen outside ratatui's own diff.
+        let full_repaint = self.backend.take_full_repaint_requested()
+            | self.backend.tui_services().take_pending_full_repaint();
         self.needs_redraw |= full_repaint;
         if self.needs_redraw {
             self.redraw_now(full_repaint)?;
