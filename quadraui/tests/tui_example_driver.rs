@@ -17026,6 +17026,52 @@ fn editor_widget_vscode_ctrl_shift_bracket_folds_the_block_and_down_keeps_it_fol
     assert!(!driver.screen_contains("println!"), "{}", driver.screen());
 }
 
+/// On a US keyboard layout, a GTK host derives [`Key::Char`] from the
+/// shifted keyval, so `Ctrl+Shift+[`/`Ctrl+Shift+]` arrive as `{`/`}`
+/// rather than `[`/`]`. The VS Code fold/unfold chord accepts both forms.
+#[test]
+fn editor_widget_vscode_ctrl_shift_brace_folds_and_unfolds_the_block() {
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::with_startup_keymap("vscode")),
+        60,
+        12,
+    );
+    focus_editor(&mut driver);
+    driver.press_named(NamedKey::Down);
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Char('{'),
+        modifiers: Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    });
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+    assert!(driver.screen_contains("fn main"), "{}", driver.screen());
+
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Char('}'),
+        modifiers: Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    });
+    assert!(
+        driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+}
+
 /// `zM` closes every fold on the view, even one `zo` left open; `zR`
 /// opens every one of them back up — Vim's own "close/open the lot"
 /// regardless of which `z` command defined or opened each one.
