@@ -1006,8 +1006,12 @@ where
 /// [`UiEvent::ContainerClicked`] through this one path
 /// (`docs/decisions/DECISIONS.md` D-041). Whichever ancestor first claims
 /// it stops the walk; none claiming it folds every side effect along the
-/// way into the flat container's own handling, or into the final
-/// `Bubble` when nothing — node, ancestor or flat container — claims it.
+/// way into the flat container's own handling, or, when no container
+/// claims it either, into a final result that stays `Claimed` if the node
+/// or any ancestor already answered `Handled::Consumed`/`Handled::Event`
+/// without `claims_press` (a non-focusable widget like a button-less
+/// `Dialog` intercepting a click), and is `Bubble` only when every step —
+/// node, ancestor and flat container — truly ignored the press.
 fn route_press<B, A>(
     position: Point,
     kind: PointerKind,
@@ -1030,7 +1034,7 @@ where
             position,
             button,
             double_click,
-            Reaction::Continue,
+            WidgetRouteOutcome::Bubble(Reaction::Continue),
             backend,
             app,
             tree,
@@ -1073,9 +1077,27 @@ where
     // own for this walk (`focusable = false` below) — only the deepest
     // node's own `focus()` answer, already handled above, ever moves
     // focus on a press.
-    let mut reaction = outcome.reaction();
+    //
+    // A step that is `Claimed` but whose `NodeAnswer` still didn't
+    // `claims_press` (a non-focusable, non-capturing widget that answered
+    // `Handled::Consumed` — e.g. a modal `Dialog` with no buttons
+    // intercepting a click on its box) keeps bubbling to find a more
+    // specific claimant, but it already consumed the press: `accumulated`
+    // tracks the claimed/bubbled kind across the whole walk, merging in
+    // every step's `Reaction` along the way, so the final fallback doesn't
+    // hand the same press to `app.handle` as if nothing had touched it.
+    let mut accumulated = outcome;
     let mut current = id;
+    // `visited` guards against `parent_of`'s index ever pointing the walk
+    // back on itself (a reused `WidgetId` across two branches, or an
+    // ancestor sharing an id with its own descendant) — a cycle there
+    // would otherwise hang event routing. One entry per node actually
+    // visited keeps this O(depth) on the ordinary, acyclic tree.
+    let mut visited = vec![current];
     while let Some(parent_id) = tree.parent_of(&current) {
+        if visited.contains(&parent_id) {
+            break;
+        }
         let Some((parent_rect, parent_widget, _)) = crate::frame_tree::resolve_in_node(
             tree,
             node.id,
@@ -1097,11 +1119,27 @@ where
         if parent_answer.claims_press(false) {
             return parent_outcome;
         }
-        reaction = reaction.merge(parent_outcome.reaction());
+        accumulated = match (accumulated, parent_outcome) {
+            (WidgetRouteOutcome::Bubble(a), WidgetRouteOutcome::Bubble(b)) => {
+                WidgetRouteOutcome::Bubble(a.merge(b))
+            }
+            (WidgetRouteOutcome::Claimed(a), other) | (other, WidgetRouteOutcome::Claimed(a)) => {
+                WidgetRouteOutcome::Claimed(a.merge(other.reaction()))
+            }
+        };
+        visited.push(parent_id);
         current = parent_id;
     }
 
-    bubble_to_flat_container(position, button, double_click, reaction, backend, app, tree)
+    bubble_to_flat_container(
+        position,
+        button,
+        double_click,
+        accumulated,
+        backend,
+        app,
+        tree,
+    )
 }
 
 /// [`route_press`]'s last fallback: the innermost flat clickable
@@ -1109,16 +1147,21 @@ where
 /// flat form of the same bubbling mechanism the nested ancestor walk
 /// above runs, for a container pushed via [`FrameTree::push_container`]
 /// rather than held as a [`crate::primitives::container::Container`]
-/// node in the tree. `reaction` carries every side effect the node and
-/// its ancestors already produced while declining the press, folded in
-/// either way: into the container's own [`UiEvent::ContainerClicked`]
-/// handling when one claims it, or into the final `Bubble` when nothing
-/// did.
+/// node in the tree. `accumulated` carries the claimed/bubbled kind and
+/// every side effect the node and its ancestors already produced while
+/// declining the press (`Claimed` if any of them already answered
+/// `Handled::Consumed`/`Handled::Event` without `claims_press` — e.g. a
+/// non-focusable widget like a button-less `Dialog` intercepting a
+/// click — `Bubble` only when every one of them truly ignored it). A
+/// container that claims it folds `accumulated`'s `Reaction` into its own
+/// [`UiEvent::ContainerClicked`] handling; when none does, `accumulated`
+/// is returned as-is, so a press already `Claimed` upstream never leaks
+/// through to `app.handle` as a raw, unrouted event.
 fn bubble_to_flat_container<B, A>(
     position: Point,
     button: MouseButton,
     double_click: bool,
-    reaction: Reaction,
+    accumulated: WidgetRouteOutcome,
     backend: &mut B,
     app: &mut A,
     tree: &FrameTree,
@@ -1128,14 +1171,14 @@ where
     A: AppLogic,
 {
     let Some(container) = tree.container_at(position) else {
-        return WidgetRouteOutcome::Bubble(reaction);
+        return accumulated;
     };
     let clicked = UiEvent::ContainerClicked {
         container: container.id,
         button,
         double_click,
     };
-    WidgetRouteOutcome::Claimed(reaction.merge(app.handle(clicked, backend)))
+    WidgetRouteOutcome::Claimed(accumulated.reaction().merge(app.handle(clicked, backend)))
 }
 
 /// `DoubleClick` arm of [`route_widget_event`]: hit-test, then deliver

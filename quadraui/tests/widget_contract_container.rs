@@ -162,6 +162,106 @@ mod tui {
         );
     }
 
+    /// A non-focusable widget that always answers [`quadraui::Handled::Consumed`]
+    /// — the shape of a modal `Dialog` with no buttons, or a `StatusBar`,
+    /// intercepting a click on its own box rather than ignoring it.
+    struct PassiveConsumer;
+
+    impl quadraui::A11yPrimitive for PassiveConsumer {
+        fn a11y_info(&self) -> quadraui::A11yInfo {
+            quadraui::A11yInfo::default()
+        }
+    }
+
+    impl quadraui::Primitive for PassiveConsumer {
+        type Layout = Rect;
+        type Event = ();
+
+        fn layout(&self, _ctx: &quadraui::LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(
+            &self,
+            _layout: &Rect,
+            _surface: &mut dyn quadraui::PaintSurface,
+            _env: &quadraui::PaintEnv,
+        ) {
+        }
+    }
+
+    impl quadraui::Interactive for PassiveConsumer {
+        type State = ();
+        type Action = quadraui::Never;
+
+        fn handle(
+            &self,
+            _state: &mut (),
+            event: &quadraui::RoutedEvent,
+            _layout: &Rect,
+            _cx: &mut quadraui::EventCx,
+        ) -> quadraui::Handled<quadraui::Never> {
+            match event {
+                quadraui::RoutedEvent::Pointer { .. } => quadraui::Handled::Consumed,
+                _ => quadraui::Handled::Ignored,
+            }
+        }
+    }
+
+    struct PassiveConsumerApp {
+        rect: Rect,
+        events: Vec<UiEvent>,
+    }
+
+    impl AppLogic for PassiveConsumerApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            backend.draw_dyn(self.rect, &PassiveConsumer, &());
+        }
+
+        fn frame_tree(&self, _area: ()) -> quadraui::FrameTree {
+            let mut tree = quadraui::FrameTree::new();
+            tree.push(
+                WidgetId::new("passive"),
+                self.rect,
+                Box::new(PassiveConsumer),
+            );
+            tree
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            self.events.push(event);
+            Reaction::Continue
+        }
+    }
+
+    /// The blocking regression: a flat tree (`tree.push`'s root has no
+    /// parent and no `FrameTreeContainer` under it) whose only widget is
+    /// non-focusable and answers every press with `Handled::Consumed`.
+    /// `route_press` must keep that `Claimed` rather than letting the
+    /// press bubble past the ancestor walk and the flat-container
+    /// fallback into a raw `UiEvent::MouseDown` the app never asked for.
+    #[test]
+    fn tui_a_passive_widget_that_consumes_a_press_keeps_it_claimed() {
+        let mut driver = TuiDriver::new(
+            PassiveConsumerApp {
+                rect: Rect::new(0.0, 0.0, 20.0, 6.0),
+                events: Vec::new(),
+            },
+            20,
+            6,
+        );
+
+        driver.click(1.0, 1.0);
+
+        assert!(
+            driver.app().events.is_empty(),
+            "a press a non-focusable widget consumed must not reach app.handle as a raw event: {:?}",
+            driver.app().events
+        );
+    }
+
     /// `Chrome::Group`'s caption lands in the top border and the child
     /// still paints inside the content rect the border/padding carve
     /// out of it — the acceptance bar's "chrome paints before children
