@@ -840,6 +840,97 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
   return sized({ kind: "tabs", id, callbacks, children, build }, options);
 }
 
+export interface WorkspaceDocSpec {
+  id: string;
+  label: string;
+  closable?: boolean;
+  dirty?: boolean;
+}
+
+/**
+ * One {@link Workspace} entry: an opaque, host-defined `id` (a path, a
+ * URI, a database key -- whatever the app wants) plus the `label` its tab
+ * paints. `closable: false` hides that tab's close button (defaults to
+ * `true`); `dirty: true` paints the unsaved-changes marker (`●`) instead
+ * of the close glyph.
+ */
+export function WorkspaceDoc(spec: WorkspaceDocSpec): WorkspaceDocSpec {
+  return spec;
+}
+
+export interface WorkspaceOptions extends LayoutOptions {
+  id?: string;
+  /**
+   * Pins which document is active from app state -- the wire's
+   * `Workspace.active`. Omit it to leave the choice framework-owned;
+   * update it from {@link WorkspaceOptions.onActivate}/`onOpen` so a click
+   * and this pinned value never fight.
+   */
+  activeIndex?: number;
+  /**
+   * Opaque id of the single preview document, if any -- see
+   * `quadraui::compose::workspace`'s own doc for the preview-tab policy.
+   * A document re-opened, selected, edited, saved or pinned while it is
+   * the preview promotes it, reported as `onPromote(id)`.
+   */
+  preview?: string;
+  activeAccent?: Color;
+  /** Fires when a document is appended and made active (`WorkspaceEvent::Opened`). */
+  onOpen?: (id: string, index: number) => void;
+  /** Fires when a different document becomes active (`WorkspaceEvent::Activated`). */
+  onActivate?: (id: string, index: number) => void;
+  /**
+   * Fires when a document is removed (`WorkspaceEvent::Closed`), reported
+   * **before** any `onActivate` its closing the active document
+   * triggers -- closing the active document activates its right-hand
+   * neighbour, or its left-hand one when it was last. This node never
+   * applies the close to `docs` itself -- the caller still owns it.
+   */
+  onClose?: (id: string, index: number) => void;
+  /** Fires once a tab drag completes (`WorkspaceEvent::Reordered`). */
+  onReorder?: (id: string, fromIndex: number, toIndex: number) => void;
+  /** Fires when the preview document becomes permanent (`WorkspaceEvent::Promoted`). */
+  onPromote?: (id: string) => void;
+}
+
+/**
+ * An open-N-view-one document strip, built on `quadraui::Workspace`: an
+ * ordered set of opaque document ids with exactly one active, painted as
+ * a tab strip. Unlike {@link Tabs}/`TabBar`, a `Workspace` owns no
+ * per-tab content of its own -- the host paints the active document's
+ * body wherever it likes (a `Scroll` below this node in a `Column`, a
+ * panel elsewhere in the tree); `docs` is just the bookkeeping model
+ * (`WorkspaceDoc({ id, label })` entries), not a slot that takes
+ * children.
+ */
+export function Workspace(docs: WorkspaceDocSpec[], options: WorkspaceOptions = {}): Node {
+  const { id = null, activeIndex, preview, activeAccent, onOpen, onActivate, onClose, onReorder, onPromote } =
+    options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const wiredDocs = docs.map((doc) => {
+      const entry: Record<string, unknown> = { id: doc.id, label: doc.label };
+      if (doc.closable !== undefined) entry.closable = doc.closable;
+      if (doc.dirty !== undefined) entry.dirty = doc.dirty;
+      return entry;
+    });
+    const payload: Record<string, unknown> = { id: nodeId, docs: wiredDocs };
+    if (activeIndex !== undefined) payload.active = activeIndex;
+    if (preview !== undefined) payload.preview = preview;
+    if (activeAccent !== undefined) payload.active_accent = activeAccent;
+    return { workspace: payload };
+  }
+
+  const callbacks = callbacksFrom({
+    on_open: onOpen as AnyCallback | undefined,
+    on_activate: onActivate as AnyCallback | undefined,
+    on_close: onClose as AnyCallback | undefined,
+    on_reorder: onReorder as AnyCallback | undefined,
+    on_promote: onPromote as AnyCallback | undefined,
+  });
+  return sized({ kind: "workspace", id, callbacks, children: {}, build }, options);
+}
+
 // --- leaves -----------------------------------------------------------------
 
 /** `TreeView.style` is a required field on the wire -- used whenever {@link Tree} doesn't pass its own `style`. */

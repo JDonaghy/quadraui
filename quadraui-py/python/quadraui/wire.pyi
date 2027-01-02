@@ -1135,6 +1135,7 @@ LayoutLeafNode = TypedDict(
         "tree_table": NotRequired[TreeTable],
         "tree_table_controller": NotRequired[TreeTableControllerDescriptor],
         "wire_version": NotRequired[Optional[int]],
+        "workspace": NotRequired[Workspace],
     },
 )
 """A widget leaf: an `id` plus exactly one widget-kind key holding that kind's descriptor."""
@@ -1649,6 +1650,7 @@ class RenderFrameDict(TypedDict):
     tree_table: NotRequired[Optional[TreeTable]]
     tree_table_controller: NotRequired[Optional[TreeTableControllerDescriptor]]
     wire_version: NotRequired[int]
+    workspace: NotRequired[Optional[Workspace]]
 
 # What a render callback returns: a layout tree, or a flat frame with one optional descriptor per widget kind.
 RenderOutput = Union[LayoutNode, RenderFrameDict]
@@ -2430,7 +2432,7 @@ Weekday = Literal['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Frida
 WidgetId = str
 
 # Every leaf widget kind key a layout-tree leaf node may carry.
-WidgetKind = Literal['activity_bar', 'board', 'breadcrumbs', 'button', 'canvas', 'cell_grid', 'chart', 'chat', 'checkbox', 'combo_box', 'command_center', 'command_line', 'context_menu', 'data_table', 'date_picker', 'diff_view', 'editor', 'find_replace', 'form', 'icon_grid', 'image', 'list', 'markdown', 'menu_bar', 'message_list', 'minimap', 'multi_section_view', 'number_input', 'palette', 'password', 'pipeline_view', 'progress', 'radio_group', 'row_action_tree', 'scripted_widget', 'scroll_view', 'scrollbar', 'select', 'slider', 'spinner', 'status_bar', 'switch', 'tab_bar', 'terminal', 'text_display', 'text_field', 'text_input', 'textarea', 'toolbar', 'tree', 'tree_table', 'tree_table_controller']
+WidgetKind = Literal['activity_bar', 'board', 'breadcrumbs', 'button', 'canvas', 'cell_grid', 'chart', 'chat', 'checkbox', 'combo_box', 'command_center', 'command_line', 'context_menu', 'data_table', 'date_picker', 'diff_view', 'editor', 'find_replace', 'form', 'icon_grid', 'image', 'list', 'markdown', 'menu_bar', 'message_list', 'minimap', 'multi_section_view', 'number_input', 'palette', 'password', 'pipeline_view', 'progress', 'radio_group', 'row_action_tree', 'scripted_widget', 'scroll_view', 'scrollbar', 'select', 'slider', 'spinner', 'status_bar', 'switch', 'tab_bar', 'terminal', 'text_display', 'text_field', 'text_input', 'textarea', 'toolbar', 'tree', 'tree_table', 'tree_table_controller', 'workspace']
 
 class WidgetStateSnapshot(TypedDict):
     """What a binding's `widget_state(id)` reports for one id: the `quadraui::interactive::StateSummary` the widget painted under `id` keeps in its own state (selection, scroll, active tab, expansion), plus a `Split`'s divider ratio, which the host keeps."""
@@ -2440,6 +2442,21 @@ class WidgetStateSnapshot(TypedDict):
     scroll_offset: NotRequired[Optional[int]]  # The resolved scroll row (absolute when windowed).
     selected_idx: NotRequired[Optional[int]]  # A list's or table's resolved selected row (absolute when windowed).
     selected_path: NotRequired[Optional[List[int]]]  # A tree's resolved selected row.
+
+class Workspace(TypedDict):
+    """An open-N-view-one document strip as a widget-contract descriptor: the documents, which one is active and which one is the preview. The app owns all of it (controlled mode) and applies the `WorkspaceEvent`s `Interactive::handle` reports with `Self::apply`, or changes it directly through the model methods (`Self::open`, `Self::close`, …), each of which reports what it changed."""
+    active: NotRequired[Optional[int]]  # Index into `Self::docs` of the active document.
+    active_accent: NotRequired[Optional[Color]]  # The active tab's accent colour, painted by the `TabBar` child this workspace builds (`None` paints no accent) — TUI as an underline, GTK as a 2px top bar.
+    docs: NotRequired[List[WorkspaceDoc]]  # Every open document, in strip order.
+    id: WidgetId  # The strip's id — also its `TabBar` child's id.
+    preview: NotRequired[Optional[str]]  # Opaque id of the single preview document, if any — see the module doc's *Preview tabs* section.
+
+class WorkspaceDoc(TypedDict):
+    """One document in a `Workspace`."""
+    closable: NotRequired[bool]  # When `false` the tab paints no close button and neither a click on it nor a middle click closes it from the strip.
+    dirty: NotRequired[bool]  # Unsaved-changes marker — the tab paints `●` instead of `×`.
+    id: str  # Opaque, host-defined identity.
+    label: str  # Text painted on the tab.
 
 class WorkspaceEvent(TypedDict):
     """What the workspace just did. Returned from every mutating entry point so the host can react without diffing the workspace."""

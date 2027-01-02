@@ -378,6 +378,13 @@ _CONTAINER_EVENT_MAP: Dict[str, Dict[str, Tuple[str, Callable[[Dict[str, Any]], 
         "ContextMenuRequested": ("on_context_menu", lambda p: (p["index"], p["position"])),
         "TabMiddleClicked": ("on_middle_click", lambda p: (p["index"],)),
     },
+    "Workspace": {
+        "Opened": ("on_open", lambda p: (p["id"], p["index"])),
+        "Activated": ("on_activate", lambda p: (p["id"], p["index"])),
+        "Closed": ("on_close", lambda p: (p["id"], p["index"])),
+        "Reordered": ("on_reorder", lambda p: (p["id"], p["from"], p["to"])),
+        "Promoted": ("on_promote", lambda p: (p["id"],)),
+    },
     # `MenuRequested`/`OverflowRequested` aren't here: `rect` is a new
     # trailing argument on an existing callback shape, so `_dispatch`
     # special-cases both below (`_bindable_prefix_len`) rather than

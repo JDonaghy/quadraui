@@ -835,6 +835,100 @@ def TabBar(
     return _sized(Node("tab_bar", id, callbacks, {}, build), size, min, max)
 
 
+@dataclass
+class _WorkspaceDocSpec:
+    id: str
+    label: str
+    closable: Optional[bool] = None
+    dirty: Optional[bool] = None
+
+
+def WorkspaceDoc(
+    id: str,
+    label: str,
+    *,
+    closable: Optional[bool] = None,
+    dirty: Optional[bool] = None,
+) -> _WorkspaceDocSpec:
+    """One `Workspace(...)` entry: an opaque, host-defined `id` (a path, a
+    URI, a database key -- whatever the app wants) plus the `label` its tab
+    paints. `closable=False` hides that tab's close button (defaults to
+    `True`); `dirty=True` paints the unsaved-changes marker (`●`) instead
+    of the close glyph."""
+    return _WorkspaceDocSpec(id, label, closable, dirty)
+
+
+def Workspace(
+    docs: Sequence[_WorkspaceDocSpec],
+    *,
+    id: Optional[str] = None,
+    active_index: Optional[int] = None,
+    preview: Optional[str] = None,
+    active_accent: Optional["Color"] = None,
+    on_open: Optional[Callable[[str, int], None]] = None,
+    on_activate: Optional[Callable[[str, int], None]] = None,
+    on_close: Optional[Callable[[str, int], None]] = None,
+    on_reorder: Optional[Callable[[str, int, int], None]] = None,
+    on_promote: Optional[Callable[[str], None]] = None,
+    size: "SizeSpec" = None,
+    min: Optional[float] = None,
+    max: Optional[float] = None,
+) -> Node:
+    """An open-N-view-one document strip, built on `quadraui::Workspace`:
+    an ordered set of opaque document ids with exactly one active, painted
+    as a tab strip. Unlike `Tabs`/`TabBar`, a `Workspace` owns no per-tab
+    `content` of its own -- the host paints the active document's body
+    wherever it likes (a `Scroll` below this node in a `Column`, a
+    panel elsewhere in the tree); `docs` is just the bookkeeping model
+    (`WorkspaceDoc(id, label)` entries), not a slot that takes children.
+
+    `active_index` pins which document is active from app state (the
+    wire's `active`); omit it to leave the choice framework-owned, and
+    update it from `on_activate`/`on_open` so a click and the pinned value
+    never fight. `preview` names the single preview document's id (see
+    `quadraui::compose::workspace`'s own doc for the preview-tab policy);
+    a document re-opened, selected, edited, saved or pinned while it is
+    the preview promotes it, reported as `on_promote(id)`.
+
+    `on_open(id, index)` fires when a document is appended and made
+    active (`WorkspaceEvent::Opened`); `on_activate(id, index)` when a
+    different document becomes active (`Activated`); `on_close(id, index)`
+    when a document is removed, reported **before** any `on_activate` its
+    closing the active document triggers (`Closed`) -- closing the active
+    document activates its right-hand neighbour, or its left-hand one when
+    it was last; `on_reorder(id, from_index, to_index)` once a tab drag
+    completes (`Reordered`). This node never applies any of these to
+    `docs`/`active_index` itself -- the caller still owns both and updates
+    them from its own state to keep the next render in sync."""
+
+    def build(node_id: str, _children: Dict[str, Any]) -> Dict[str, Any]:
+        wired_docs = []
+        for spec in docs:
+            entry: Dict[str, Any] = {"id": spec.id, "label": spec.label}
+            if spec.closable is not None:
+                entry["closable"] = spec.closable
+            if spec.dirty is not None:
+                entry["dirty"] = spec.dirty
+            wired_docs.append(entry)
+        payload: Dict[str, Any] = {"id": node_id, "docs": wired_docs}
+        if active_index is not None:
+            payload["active"] = active_index
+        if preview is not None:
+            payload["preview"] = preview
+        if active_accent is not None:
+            payload["active_accent"] = active_accent
+        return {"workspace": payload}
+
+    callbacks = _callbacks(
+        on_open=on_open,
+        on_activate=on_activate,
+        on_close=on_close,
+        on_reorder=on_reorder,
+        on_promote=on_promote,
+    )
+    return _sized(Node("workspace", id, callbacks, {}, build), size, min, max)
+
+
 def Form(
     fields: Sequence[Renderable],
     *,

@@ -1111,6 +1111,7 @@ export interface LayoutLeafNode {
   tree_table?: TreeTable;
   tree_table_controller?: TreeTableControllerDescriptor;
   wire_version?: number | null;
+  workspace?: Workspace;
 }
 
 /** One layout-tree node: a container or a widget leaf. */
@@ -1619,6 +1620,7 @@ export interface RenderFrameDict {
   tree_table?: TreeTable | null;
   tree_table_controller?: TreeTableControllerDescriptor | null;
   wire_version?: number;
+  workspace?: Workspace | null;
 }
 
 /** What a render callback returns: a layout tree, or a flat frame with one optional descriptor per widget kind. */
@@ -2342,7 +2344,7 @@ export type Weekday = "Sunday" | "Monday" | "Tuesday" | "Wednesday" | "Thursday"
 export type WidgetId = string;
 
 /** Every leaf widget kind key a layout-tree leaf node may carry. */
-export type WidgetKind = "activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "row_action_tree" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller";
+export type WidgetKind = "activity_bar" | "board" | "breadcrumbs" | "button" | "canvas" | "cell_grid" | "chart" | "chat" | "checkbox" | "combo_box" | "command_center" | "command_line" | "context_menu" | "data_table" | "date_picker" | "diff_view" | "editor" | "find_replace" | "form" | "icon_grid" | "image" | "list" | "markdown" | "menu_bar" | "message_list" | "minimap" | "multi_section_view" | "number_input" | "palette" | "password" | "pipeline_view" | "progress" | "radio_group" | "row_action_tree" | "scripted_widget" | "scroll_view" | "scrollbar" | "select" | "slider" | "spinner" | "status_bar" | "switch" | "tab_bar" | "terminal" | "text_display" | "text_field" | "text_input" | "textarea" | "toolbar" | "tree" | "tree_table" | "tree_table_controller" | "workspace";
 
 /** What a binding's `widget_state(id)` reports for one id: the `quadraui::interactive::StateSummary` the widget painted under `id` keeps in its own state (selection, scroll, active tab, expansion), plus a `Split`'s divider ratio, which the host keeps. */
 export interface WidgetStateSnapshot {
@@ -2352,6 +2354,23 @@ export interface WidgetStateSnapshot {
   scroll_offset?: number | null; // The resolved scroll row (absolute when windowed).
   selected_idx?: number | null; // A list's or table's resolved selected row (absolute when windowed).
   selected_path?: number[] | null; // A tree's resolved selected row.
+}
+
+/** An open-N-view-one document strip as a widget-contract descriptor: the documents, which one is active and which one is the preview. The app owns all of it (controlled mode) and applies the `WorkspaceEvent`s `Interactive::handle` reports with `Self::apply`, or changes it directly through the model methods (`Self::open`, `Self::close`, …), each of which reports what it changed. */
+export interface Workspace {
+  active?: number | null; // Index into `Self::docs` of the active document.
+  active_accent?: Color | null; // The active tab's accent colour, painted by the `TabBar` child this workspace builds (`None` paints no accent) — TUI as an underline, GTK as a 2px top bar.
+  docs?: WorkspaceDoc[]; // Every open document, in strip order.
+  id: WidgetId; // The strip's id — also its `TabBar` child's id.
+  preview?: string | null; // Opaque id of the single preview document, if any — see the module doc's *Preview tabs* section.
+}
+
+/** One document in a `Workspace`. */
+export interface WorkspaceDoc {
+  closable?: boolean; // When `false` the tab paints no close button and neither a click on it nor a middle click closes it from the strip.
+  dirty?: boolean; // Unsaved-changes marker — the tab paints `●` instead of `×`.
+  id: string; // Opaque, host-defined identity.
+  label: string; // Text painted on the tab.
 }
 
 /** What the workspace just did. Returned from every mutating entry point so the host can react without diffing the workspace. */

@@ -14,13 +14,14 @@ use quadraui::primitive::DynWidget;
 /// and each is painted, hit-tested and routed through the widget's own
 /// `Primitive`/`Interactive` contract, its `Interactive::State` kept
 /// across frames by [`crate::engine::InteractionEngine`].
-pub const WIDGET_KINDS: [&str; 51] = [
+pub const WIDGET_KINDS: [&str; 52] = [
     "text_display",
     "list",
     "tree",
     "row_action_tree",
     "data_table",
     "tab_bar",
+    "workspace",
     "form",
     "menu_bar",
     "tree_table",
