@@ -219,9 +219,19 @@ impl FocusTree {
     /// [`Interactive::focus`] stop, however deeply nested, is a real tab
     /// stop too, in tree order, not only a root [`FrameTree::push`]
     /// node's. A node (root or descendant) whose
-    /// [`Interactive::focus_policy`] answers [`FocusPolicy::Skip`](crate::interactive::FocusPolicy::Skip)
+    /// [`Interactive::focus_policy`] answers
+    /// [`FocusPolicy::Skip`](crate::interactive::FocusPolicy::Skip)
     /// contributes its own stop as usual but is never descended into —
     /// its whole subtree is excluded.
+    ///
+    /// Ordering: root [`FrameTree::push`] nodes are reordered by reading
+    /// order (top-to-bottom, then left-to-right by rect — same as
+    /// [`Self::from_frame_tree`]), but each root's own subtree stays in
+    /// tree/DFS order underneath it and is never interleaved with a
+    /// sibling root's stops, even when their rects overlap in reading
+    /// order. `Row[Column[a, b], Column[c, d]]` therefore tab-orders
+    /// `a, b, c, d`, not `a, c, b, d` (which a flat sort by every stop's
+    /// own rect would produce, since `b` and `c` sit on the same row).
     ///
     /// Needs `backend` (unlike [`Self::from_frame_tree`]) to resolve each
     /// descendant's own layout via [`crate::backend::layout_like_paint`],
@@ -242,17 +252,24 @@ impl FocusTree {
         tree: &FrameTree,
         backend: &dyn crate::Backend,
     ) -> Self {
-        let mut stops: Vec<FocusTreeStop> = Vec::new();
+        // Each root contributes one ordered block (its own stop(s), then
+        // its descendants' in DFS/tree order) — see `sort_root_blocks`'s
+        // doc for why these blocks are sorted by rect as whole units
+        // rather than flattening first and sorting every stop together.
+        let mut blocks: Vec<(Rect, Vec<FocusTreeStop>)> = Vec::new();
         for node in tree.nodes() {
+            let mut block = Vec::new();
             push_recursive_stops(
                 backend,
                 node.id,
                 node.rect,
                 node.widget.as_ref(),
-                &mut stops,
+                &mut block,
             );
+            blocks.push((node.rect, block));
         }
-        sort_stops(&mut stops);
+        sort_root_blocks(&mut blocks);
+        let stops: Vec<FocusTreeStop> = blocks.into_iter().flat_map(|(_, block)| block).collect();
         Self {
             stops,
             focused: None,
@@ -483,26 +500,43 @@ impl FocusTree {
     }
 }
 
-/// [`FocusTree::from_frame_tree`]'s own sort, shared with
-/// [`FocusTree::from_frame_tree_recursive`] so the two build identically
-/// ordered stops from whatever set either one collects — reading order,
-/// top-to-bottom then left-to-right by rect, ties broken by
-/// [`Vec::sort_by`]'s stable ordering (preserving declaration order for
-/// stops sharing one rect, e.g. every child of a `FocusSpec::Children`
-/// widget).
+/// Reading order for two rects: top-to-bottom then left-to-right,
+/// ties broken by [`Vec::sort_by`]'s stable ordering wherever this is
+/// used. Shared by [`sort_stops`] (flat, root-only stops) and
+/// [`sort_root_blocks`] (one key per whole subtree block).
+fn rect_reading_order(a: Rect, b: Rect) -> std::cmp::Ordering {
+    a.y.partial_cmp(&b.y)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// [`FocusTree::from_frame_tree`]'s own sort — reading order (see
+/// [`rect_reading_order`]) over a flat list of root-level stops, ties
+/// broken by [`Vec::sort_by`]'s stable ordering (preserving declaration
+/// order for stops sharing one rect, e.g. every child of a
+/// `FocusSpec::Children` widget).
 fn sort_stops(stops: &mut [FocusTreeStop]) {
-    stops.sort_by(|a, b| {
-        a.rect
-            .y
-            .partial_cmp(&b.rect.y)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(
-                a.rect
-                    .x
-                    .partial_cmp(&b.rect.x)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
-    });
+    stops.sort_by(|a, b| rect_reading_order(a.rect, b.rect));
+}
+
+/// [`FocusTree::from_frame_tree_recursive`]'s own sort: each root node's
+/// *whole* block of stops (its own, then every descendant's, already in
+/// tree/DFS order from [`push_recursive_stops`]) is reordered by its
+/// root's rect using [`rect_reading_order`], but never split apart or
+/// interleaved with another root's block. Sorting every stop together
+/// instead — root and descendant alike — would scatter a deeply nested
+/// subtree across the result by its individual rects (e.g.
+/// `Row[Column[a, b], Column[c, d]]` would read `a, c, b, d` instead of
+/// `a, b, c, d`, because `b` and `c` share a row), which is exactly the
+/// interleaving this function avoids.
+#[cfg(any(
+    feature = "tui",
+    feature = "gtk",
+    all(feature = "macos", target_os = "macos"),
+    feature = "win"
+))]
+fn sort_root_blocks(blocks: &mut [(Rect, Vec<FocusTreeStop>)]) {
+    blocks.sort_by(|a, b| rect_reading_order(a.0, b.0));
 }
 
 /// [`FocusTree::from_frame_tree_recursive`]'s own recursion step: push

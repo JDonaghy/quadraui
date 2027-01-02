@@ -1187,14 +1187,17 @@ pub struct OwnedFrame {
     /// already recursively nested for a `Container` of `Container`s,
     /// since `Container::a11y_children` calls each child's own
     /// `a11y_children` in turn. `from_layout`'s only writer; read back by
-    /// [`Self::opaque_children`] (`crate::a11y::tree`'s own `build_tree`
+    /// [`Self::opaque_children_of`] (`crate::a11y::tree`'s own `build_tree`
     /// call site) so the a11y tree shows a captured `Container`'s real
     /// nested roles/ids rather than the bare `OwnedContent::Opaque`
     /// fallback's empty children. Not a field on [`OwnedNode`]: that type
     /// is public with public fields and not `#[non_exhaustive]`, so a
     /// new field there would be a breaking change for every downstream
     /// struct literal; this sidecar map keeps `OwnedFrame`'s own private
-    /// field free to grow.
+    /// field free to grow. `#[serde(default)]` so a payload serialized by
+    /// a version before this field existed still deserializes, with an
+    /// empty map (no opaque-children info) rather than a hard error.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     opaque_children: HashMap<WidgetId, Vec<crate::a11y::A11yChild>>,
 }
 
@@ -2618,6 +2621,23 @@ mod tests {
                 id: Some(list.id)
             },
             "a captured Surface::Widget(ListView) must hit-test identically to the live layout"
+        );
+    }
+
+    /// A JSON payload with no `opaque_children` key at all — exactly what
+    /// a version of this crate before that field existed would have
+    /// written — must still deserialize into an [`OwnedFrame`], with that
+    /// field defaulting to empty, rather than fail with "missing field
+    /// `opaque_children`". Additive-only: an old payload must keep
+    /// reading under a new library version.
+    #[test]
+    fn owned_frame_without_opaque_children_key_still_deserializes() {
+        let restored: OwnedFrame =
+            serde_json::from_str(r#"{"nodes":[]}"#).expect("OwnedFrame deserializes");
+        assert!(restored.nodes().is_empty());
+        assert_eq!(
+            restored.opaque_children_of(&WidgetId::new("anything")),
+            &[] as &[crate::a11y::A11yChild]
         );
     }
 

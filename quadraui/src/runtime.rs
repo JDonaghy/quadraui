@@ -4370,6 +4370,43 @@ mod container_routing_tests {
         );
     }
 
+    /// `Row[Column[a, b], Column[c, d]]`: the recursive walk's tab order
+    /// is full tree/DFS order (`a, b, c, d`), not a flat sort of every
+    /// stop's own rect. Both columns' first leaf lands on the row's top
+    /// half and its second leaf on the bottom half, so `b` and `c` share
+    /// a row — a reading-order sort over every individual stop would
+    /// interleave the two columns into `a, c, b, d`.
+    #[test]
+    fn recursive_focus_stops_follow_tree_order_not_a_flat_reading_order_sort() {
+        let a = WidgetId::new("a");
+        let b = WidgetId::new("b");
+        let c = WidgetId::new("c");
+        let d = WidgetId::new("d");
+        let column_1 = Container::new(WidgetId::new("col1"), Flow::Column)
+            .with_children([Child::new(Leaf::new(a)), Child::new(Leaf::new(b))]);
+        let column_2 = Container::new(WidgetId::new("col2"), Flow::Column)
+            .with_children([Child::new(Leaf::new(c)), Child::new(Leaf::new(d))]);
+        let row = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_children([Child::new(column_1), Child::new(column_2)]);
+
+        let mut tree = FrameTree::new();
+        tree.push(
+            WidgetId::new("row"),
+            Rect::new(0.0, 0.0, 20.0, 10.0),
+            Box::new(row),
+        );
+
+        let backend = TuiBackend::new();
+        let stops = crate::focus::FocusTree::from_frame_tree_recursive(&tree, &backend);
+
+        assert_eq!(
+            stops.tab_order(),
+            vec![(a, None), (b, None), (c, None), (d, None)],
+            "tree order must not be broken up by a flat rect sort: {:?}",
+            stops.tab_order()
+        );
+    }
+
     /// [`crate::FocusPolicy::Skip`] on a nested `Container` excludes its
     /// whole subtree from the recursive focus-stop walk — the `Leaf`
     /// nested under a `Skip`-policy `Column` is unreachable by Tab, even
