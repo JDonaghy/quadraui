@@ -42,18 +42,21 @@ fn chevron_glyph_end(style: &TreeStyle, indent: u16, expanded: bool) -> (&str, u
 }
 
 /// Row-local column layout for a row's [`RowAction`]s, shared by the
-/// hit regions [`tui_row_action_regions`] reports and the truncation/paint
+/// hit regions [`tui_row_action_regions`] reports and the glyph-position
 /// logic in [`paint_tree_rows_with_scroll_px`] — a click always lands on
-/// exactly the cells that get painted.
+/// exactly the cells a painted action occupies.
 ///
 /// Actions sit immediately left of `badge` (each separated from its
-/// neighbour, and from the badge, by a 1-cell gap); their width is
-/// always reserved, whether or not [`RowAction::visibility`] currently
-/// paints the glyph — see [`row_action_visible`]. Returns `(text_limit,
-/// action_cols)`: `text_limit` is the row-local column the label must
-/// not extend past; `action_cols` has one `(start, end)` cell range per
-/// `actions` entry, in the same order, `(0, 0)` for a zero-width
-/// (empty-fallback) action.
+/// neighbour, and from the badge, by a 1-cell gap), at the same fixed
+/// column every frame regardless of [`RowAction::visibility`] — an
+/// action's own slot never moves between a frame it paints and one it
+/// doesn't, so a hit region always matches the glyph it names. Returns
+/// `(text_limit, action_cols)`: `text_limit` is the row-local column the
+/// label must not extend past if every action were visible;
+/// [`paint_tree_rows_with_scroll_px`] narrows that further for the
+/// actions that are, per [`row_action_visible`]. `action_cols` has one
+/// `(start, end)` cell range per `actions` entry, in the same order,
+/// `(0, 0)` for a zero-width (empty-fallback) action.
 fn tree_row_action_layout(
     row_w: usize,
     badge: Option<&Badge>,
@@ -298,18 +301,34 @@ pub(crate) fn paint_tree_rows_with_scroll_px(
                     start.saturating_sub(1).max(text_start)
                 });
 
-            // The row's action columns, reserved at its right edge
-            // immediately left of the badge — always reserved, whether or
-            // not any action's glyph actually paints this frame (see
-            // `row_action_visible`), so the label never reflows between a
-            // hovered and unhovered frame.
+            // The row's action columns sit at its right edge, immediately
+            // left of the badge, at fixed positions — every action is
+            // given a slot there, so a button's column never moves
+            // between a frame it paints and one it doesn't (matching the
+            // hit regions `tui_row_action_regions` reports for the same
+            // row). An `Always` action's slot always narrows the label's
+            // budget; an `OnHover` one narrows it only while
+            // `row_action_visible` says it is actually painted (hovered
+            // or selected) — hidden, the label lays out as if it weren't
+            // there and reclaims its column.
+            let row_hovered = hovered_row == Some(visible_row.row_idx);
             let actions = row_actions_for(row_actions, &row.path);
             let action_cols = if actions.is_empty() {
                 Vec::new()
             } else {
-                let (action_text_limit, cols) =
-                    tree_row_action_layout(row_w as usize, row.badge.as_ref(), actions);
-                max_text_col = max_text_col.min(action_text_limit.max(text_start));
+                let (_, cols) = tree_row_action_layout(row_w as usize, row.badge.as_ref(), actions);
+                if let Some(leftmost_visible) = actions
+                    .iter()
+                    .zip(cols.iter())
+                    .filter(|(action, &(start, end))| {
+                        end > start && row_action_visible(action, row_hovered, path_selected)
+                    })
+                    .map(|(_, &(start, _))| start)
+                    .min()
+                {
+                    max_text_col =
+                        max_text_col.min(leftmost_visible.saturating_sub(1).max(text_start));
+                }
                 cols
             };
             let right_edge_reserved = draw_badge || !action_cols.is_empty();
@@ -396,11 +415,9 @@ pub(crate) fn paint_tree_rows_with_scroll_px(
             }
 
             // Actions' reserved columns computed above paint a glyph only
-            // when `row_action_visible` says so — hidden ones leave the
-            // cell's already-painted row background untouched, so the
-            // label stays truncated the same whether or not the icon
-            // shows this frame.
-            let row_hovered = hovered_row == Some(visible_row.row_idx);
+            // when `row_action_visible` says so — a hidden one leaves the
+            // cell's already-painted row background untouched, and the
+            // label already reclaimed its column above.
             for (action, &(start, end)) in actions.iter().zip(action_cols.iter()) {
                 if end <= start || !row_action_visible(action, row_hovered, path_selected) {
                     continue;

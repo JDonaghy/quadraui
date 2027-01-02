@@ -13,9 +13,13 @@
 //!
 //! - **Paint.** The tree's own painter (TUI's cell grid, or the shared
 //!   pixel painter on GTK/macOS/Win) paints each row's actions in columns
-//!   reserved at its right edge, left of the badge, truncating the label
-//!   before them; an [`RowActionVisibility::OnHover`] action paints only
-//!   while its row is hovered or selected.
+//!   at its right edge, left of the badge, truncating the label before
+//!   them. An [`RowActionVisibility::OnHover`] action paints only while
+//!   its row is hovered or selected; on TUI its columns are reserved
+//!   (and the label truncated for them) only for the frames it actually
+//!   paints, so the label uses the full row width the rest of the time.
+//!   An [`RowActionVisibility::Always`] action keeps its columns
+//!   reserved every frame.
 //! - **Hit-testing.** [`RowActionTreeLayout::actions`] holds the cells each
 //!   painted action occupies, resolved from the same column layout the
 //!   painter uses. A left press inside one reports
