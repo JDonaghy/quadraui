@@ -91,7 +91,12 @@ use canvas_shapes_app::CanvasShapesApp;
 mod chat_demo;
 use chat_demo::ChatDemo;
 
+// `TreeRowActionsDemo::selected` is read only by `tui_example_driver.rs`'s
+// own `#[path]` include of this same source — `examples/common/mod.rs`'s
+// blanket `#![allow(dead_code)]` doesn't reach this file's `#[path]`
+// include, so opt out locally (same as `chart_app` above).
 #[path = "../examples/common/tree_row_actions_demo.rs"]
+#[allow(dead_code)]
 mod tree_row_actions_demo;
 use tree_row_actions_demo::TreeRowActionsDemo;
 

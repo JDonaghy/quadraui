@@ -19330,8 +19330,11 @@ fn tree_row_actions_demo_shows_a_row_s_action_only_once_hovered() {
 /// double-click window: the first arrives as `MouseDown`, the second as
 /// the synthesised `DoubleClick` — `TuiDriver::double_click` reproduces
 /// exactly that second-press delivery with no wall-clock dependence. Both
-/// must report `RowAction` (pin, then unpin), and neither selects,
-/// activates, or otherwise reaches the row itself.
+/// must report `RowAction` (pin, then unpin), and neither selects the row;
+/// `widget_contract_tree.rs`'s
+/// `double_clicking_an_action_is_not_a_row_double_click` covers the
+/// row-double-click/activation half, which this demo's own event log
+/// can't distinguish from "ignored".
 #[test]
 fn tree_row_actions_demo_double_click_on_action_reports_two_row_actions() {
     let mut driver = TuiDriver::new(TreeRowActionsDemo::new(), 40, 10);
