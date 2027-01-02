@@ -7,8 +7,12 @@
 use std::cell::Cell;
 
 use quadraui::prelude::*;
+use quadraui::primitive::Size;
 use quadraui::primitives::container::Container;
 use quadraui::tui::testing::TuiDriver;
+use quadraui::{
+    A11yInfo, A11yPrimitive, FontRole, LayoutCtx, NaturalSize, PaintEnv, PaintSurface, Primitive,
+};
 
 #[derive(Default)]
 struct Counter {
@@ -804,4 +808,88 @@ fn a_three_deep_view_tree_routes_through_one_container_tree() {
     driver.press_named(NamedKey::Tab);
     driver.press_named(NamedKey::Enter);
     assert_eq!(driver.app().messages, ["go", "inner", "outer", "go"]);
+}
+
+/// A leaf whose measured width always goes through
+/// [`quadraui::LayoutCtx::text_width`] — unlike every built-in widget,
+/// which measures a cell-grid `Units::Cells` width straight off
+/// [`quadraui::text_util::display_width`] and so never disagrees with
+/// [`LayoutCtx::text_width`]'s own no-measurer fallback
+/// (`char_width * chars().count()`) on pure ASCII. Stands in for a
+/// GTK/macOS/Win proportional-font widget: a wide (double-width) label
+/// makes the fallback and the measurer-resolved width diverge even on
+/// TUI, the only way this crate's own test suite can pin "the rect
+/// `Run::render` paints at is the rect routing hit-tests against" without
+/// a pixel backend.
+#[derive(Clone)]
+struct WideLabel {
+    id: WidgetId,
+    label: String,
+}
+
+impl A11yPrimitive for WideLabel {
+    fn a11y_info(&self) -> A11yInfo {
+        A11yInfo::default()
+    }
+}
+
+impl Primitive for WideLabel {
+    type Layout = Rect;
+    type Event = ();
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    fn measure(&self, ctx: &LayoutCtx, _avail: Size) -> NaturalSize {
+        NaturalSize::new(
+            Some(ctx.text_width(&self.label, FontRole::Chrome)),
+            Some(1.0),
+        )
+    }
+
+    fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+        rect
+    }
+
+    fn paint(&self, _layout: &Rect, _surface: &mut dyn PaintSurface, _env: &PaintEnv) {}
+}
+
+quadraui::non_interactive!(WideLabel);
+
+impl Leaf for WideLabel {
+    fn set_id(&mut self, id: WidgetId) {
+        self.id = id;
+    }
+}
+
+struct WideRow;
+
+impl View for WideRow {
+    type Msg = ();
+    fn view(&self) -> Node<()> {
+        row([
+            widget(WideLabel {
+                id: WidgetId::new("wide"),
+                label: "水水".to_string(),
+            })
+            .content(),
+            button("B").id("b").content(),
+        ])
+    }
+    fn update(&mut self, _: ()) -> Command {
+        Command::None
+    }
+}
+
+#[test]
+fn a_wide_glyph_leafs_content_width_paints_where_routing_hit_tests_it() {
+    let driver = TuiDriver::new(Run::new(WideRow), 20, 1);
+    let tree = driver.app().frame_tree(());
+    let b = tree.find(&WidgetId::new("b")).expect("button routed");
+    // "水水" is two `char`s but a four-cell display width: the
+    // no-measurer fallback this regressed to would place "b" at x=2.0,
+    // two cells short of where the backend's real (measurer-resolved,
+    // same as `display_width` on TUI) width puts it.
+    assert_eq!(b.rect.x, 4.0, "{}", driver.screen());
 }

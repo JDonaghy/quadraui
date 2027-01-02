@@ -224,6 +224,13 @@ impl FrameTree {
 
     /// Indexes an owned copy of a widget nested inside a root node, at
     /// the rect that node's layout places it, for [`Self::find`].
+    ///
+    /// A descendant `find` resolves this way never runs `resolve_in_node`
+    /// for it, so its parent chain is never recorded in [`Self::parents`]
+    /// — harmless today since nothing id-addressed (focus, capture) needs
+    /// to bubble to an ancestor of an `app`-layer leaf, but a future
+    /// caller that does would need `resolve_in_node` on the path to it
+    /// too, not just this index.
     pub(crate) fn push_descendant(&mut self, id: WidgetId, rect: Rect, widget: Box<dyn DynWidget>) {
         self.descendants.push(FrameTreeNode { id, rect, widget });
     }

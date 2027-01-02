@@ -607,7 +607,14 @@ pub(crate) struct Metrics {
 }
 
 impl Metrics {
-    fn ctx(&self) -> LayoutCtx<'static> {
+    /// A bare [`LayoutCtx`] off these scalars alone: no text measurer, no
+    /// style. Only for a caller with no [`crate::Backend`] in reach (a
+    /// unit test, or a stale re-layout between paints, before the next
+    /// repaint has a backend to ask); [`Node::place`]'s real caller lays
+    /// the tree out with [`crate::backend::layout_like_paint`] instead,
+    /// the same function routing resolves hit-test rects with, so a
+    /// leaf's painted rect and its hit-test rect agree.
+    pub(crate) fn ctx(&self) -> LayoutCtx<'static> {
         LayoutCtx::new(self.line_height, self.char_width, self.nerd_fonts)
     }
 }
@@ -720,11 +727,25 @@ impl Lowered {
 
 impl<M> Node<M> {
     /// Lowers this tree onto a [`Container`] tree, lays that out in
-    /// `metrics.area`, and returns its leaves in paint order plus its
-    /// clickable containers, each at the rect the container layout gave
-    /// it. An unnamed node is named by its child-index path from the root
-    /// (`"view.0.1"`).
-    pub(crate) fn place(self, metrics: &Metrics) -> Placement<M> {
+    /// `metrics.area` with `layout`, and returns its leaves in paint order
+    /// plus its clickable containers, each at the rect the container
+    /// layout gave it. An unnamed node is named by its child-index path
+    /// from the root (`"view.0.1"`).
+    ///
+    /// `layout` resolves the built root's [`PrimitiveLayout`] for a given
+    /// rect. The real caller ([`super::run::Run::rebuild`]) passes
+    /// [`crate::backend::layout_like_paint`], the same function routing
+    /// (`crate::runtime::route_press`/`dispatch_to_id`) resolves the
+    /// *same* tree's hit-test rects with, so a leaf's painted rect and its
+    /// hit-test rect always come from one layout pass rather than two
+    /// that can diverge (different text measurer, different line-height
+    /// floor) even though both start from the same [`Container`] tree and
+    /// area.
+    pub(crate) fn place(
+        self,
+        metrics: &Metrics,
+        layout: impl FnOnce(&dyn DynWidget, Rect) -> Box<dyn PrimitiveLayout>,
+    ) -> Placement<M> {
         let mut out = Placement {
             leaves: Vec::new(),
             containers: Vec::new(),
@@ -732,7 +753,7 @@ impl<M> Node<M> {
         };
         out.tree = self.lower(&mut String::from("view"), &mut out);
         let root = out.tree.build(&out.leaves);
-        let layout = root.layout(&metrics.ctx(), metrics.area);
+        let layout = layout(root.as_ref(), metrics.area);
         let tree = std::mem::replace(&mut out.tree, Lowered::Leaf(0));
         tree.read_rects(
             metrics.area,
@@ -846,6 +867,13 @@ mod tests {
         }
     }
 
+    /// Lays `tree` out with [`Metrics::ctx`]'s bare ctx: a unit test has
+    /// no [`crate::Backend`] to ask for a measurer or style, unlike
+    /// [`super::super::run::Run::rebuild`]'s real caller.
+    fn place_bare<M>(tree: Node<M>, metrics: &Metrics) -> Placement<M> {
+        tree.place(metrics, |root, area| root.layout(&metrics.ctx(), area))
+    }
+
     #[test]
     fn only_named_or_handled_containers_are_placed_as_clickable() {
         let tree: Node<u8> = column([
@@ -853,8 +881,7 @@ mod tests {
             row([text("b")]).on_click(1),
             row([text("c")]),
         ]);
-        let ids: Vec<_> = tree
-            .place(&metrics())
+        let ids: Vec<_> = place_bare(tree, &metrics())
             .containers
             .iter()
             .map(|c| c.id)
@@ -865,7 +892,7 @@ mod tests {
     #[test]
     fn a_container_is_placed_outer_first_over_its_padded_box() {
         let tree: Node<u8> = column([column([text("x")]).id("inner").padding(16.0)]).id("outer");
-        let placement = tree.place(&metrics());
+        let placement = place_bare(tree, &metrics());
         let rects: Vec<_> = placement
             .containers
             .iter()
