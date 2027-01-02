@@ -460,6 +460,37 @@ def test_document_undo_redo_cut_copy_paste_select_all_work_with_no_keys_to_synth
     assert doc.undo() is False
 
 
+def test_document_word_at_cursor_and_replace_range_complete_a_prefix_in_one_undo_step():
+    """A completion popup's "accept" shape end to end: `word_at_cursor`
+    finds the typed prefix, `replace_range` swaps it for the chosen
+    item's full text in one undo step, with the caret landing right
+    after it -- in place of synthesizing one Backspace key event per
+    prefix character and a separate `paste` (the `db_client_app`
+    examples' own completion code)."""
+    from quadraui.testing import harness
+
+    doc = Document("foo.ba", "vim", line_numbers=False)
+    app = _editor_app(doc)
+    ui = harness(app)
+    ui.click_at(6, 0)
+
+    prefix, start = doc.word_at_cursor()
+    assert (prefix, start) == ("ba", 4)
+
+    assert doc.replace_range(start, doc.get_cursor_offset(), "bar_method") is True
+    assert doc.get_text() == "foo.bar_method"
+    assert doc.get_cursor_offset() == 14, "the caret lands right after the inserted text"
+
+    assert doc.undo() is True
+    assert doc.get_text() == "foo.ba", "one undo restores the whole completion"
+
+
+def test_document_replace_range_clamps_out_of_range_offsets_instead_of_raising():
+    doc = Document("hi", "vim")
+    assert doc.replace_range(0, 9999, "bye") is True
+    assert doc.get_text() == "bye"
+
+
 def _edit_menu_app(doc, item_id, action):
     """The literal gap `quadraui/examples/db_client_app.py`'s own `&Edit` menu
     names (`"GAP: the Edit menu stays disabled"`): an `on_activate`

@@ -95,6 +95,12 @@ export interface DocBracketMatch {
   close: DocPos;
 }
 
+/** {@link Document.wordAtCursor}'s result: the identifier prefix right before the primary cursor, and its start offset. */
+export interface DocWordAtCursor {
+  prefix: string;
+  start: number;
+}
+
 type HandleEventResult = {
   consumed: boolean;
   version?: number;
@@ -526,6 +532,33 @@ export class Document {
    */
   paste(text: string): boolean {
     return this._handle.paste(text);
+  }
+
+  /**
+   * Replaces the half-open character range `start..end` -- the same
+   * offset convention as {@link Document.getCursorOffset} -- with
+   * `text`, as one undo step, leaving the cursor just after it. For a
+   * completion popup's "accept" action: replace the typed prefix
+   * {@link Document.wordAtCursor} found with the chosen item's full
+   * text, in place of synthesizing one Backspace key event per prefix
+   * character and a separate {@link Document.paste}. `start`/`end` are
+   * clamped to the document's length and swapped if `start > end`,
+   * rather than throwing. Returns whether the document's text actually
+   * changed.
+   */
+  replaceRange(start: number, end: number, text: string): boolean {
+    return this._handle.replaceRange(start, end, text);
+  }
+
+  /**
+   * The identifier run (alphanumeric or `_`) immediately before the
+   * primary cursor, and the character offset -- {@link Document.getCursorOffset}'s
+   * own convention, ready for {@link Document.replaceRange}'s own
+   * `start` -- where it begins. `{prefix: "", start: }` the cursor's own
+   * offset when the cursor has no such character right before it.
+   */
+  wordAtCursor(): DocWordAtCursor {
+    return this._handle.wordAtCursor() as DocWordAtCursor;
   }
 
   /**

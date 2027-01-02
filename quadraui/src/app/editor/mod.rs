@@ -2810,6 +2810,114 @@ impl EditorWidget {
         true
     }
 
+    /// Replaces the half-open character range `start..end` — the same
+    /// offset convention as [`Self::cursor_offset`] — with `text`, as one
+    /// undo step, independent of the active keymap and of the current
+    /// selection, and leaves the primary cursor just after the inserted
+    /// text. For a completion popup's "accept" action: replace the typed
+    /// prefix [`Self::word_at_cursor`] found with the chosen item's full
+    /// text, without synthesizing one Backspace key event per prefix
+    /// character and a separate [`Self::paste`].
+    ///
+    /// `start`/`end` are clamped to the document's length and swapped if
+    /// `start > end`, rather than rejected: a caller's own tracked offset
+    /// going stale by the time it calls this (the document changed
+    /// underneath it) is a normal race for a completion popup to lose,
+    /// not a host error worth a `Result`. `false` (a no-op) if the
+    /// document is read-only, or the clamped range is already empty and
+    /// `text` is too.
+    pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> bool {
+        if self.refuse_if_read_only() {
+            return false;
+        }
+        let Some(doc_id) = self.session_view().map(|v| v.document()) else {
+            return false;
+        };
+        let total = self.char_len();
+        let (start, end) = {
+            let start = start.min(total);
+            let end = end.min(total);
+            if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            }
+        };
+        if start == end && text.is_empty() {
+            return false;
+        }
+        let start_pos = self.pos_from_offset(start);
+        let end_pos = self.pos_from_offset(end);
+        let changed = self
+            .edit_doc(doc_id, |doc| {
+                doc.begin_undo_group();
+                let mut ok = start_pos == end_pos
+                    || doc
+                        .apply(Edit::delete(Range::new(start_pos, end_pos)))
+                        .is_ok();
+                ok = ok && (text.is_empty() || doc.apply(Edit::insert(start_pos, text)).is_ok());
+                doc.end_undo_group();
+                ok
+            })
+            .unwrap_or(false);
+        if !changed {
+            return false;
+        }
+        self.jump_to(insert_end_pos(start_pos, text));
+        self.scroll_to_cursor();
+        true
+    }
+
+    /// The identifier run (`char_class` `Word`: alphanumeric or `_`)
+    /// immediately before the primary cursor, and the character offset —
+    /// [`Self::cursor_offset`]'s own convention, suitable for
+    /// [`Self::replace_range`]'s `start` — where it begins. `("", ` the
+    /// cursor's own offset `)` when the cursor has no such character
+    /// right before it (the line starts, or the previous character is
+    /// whitespace/punctuation) — a completion popup's own cue that there
+    /// is no prefix to replace, only a position to insert at.
+    pub fn word_at_cursor(&self) -> (String, usize) {
+        let Some(head) = self.session_view().map(|v| v.selections().primary().head) else {
+            return (String::new(), 0);
+        };
+        let chars: Vec<char> = self.line_text(head.line).chars().collect();
+        let col = head.col.min(chars.len());
+        let mut start_col = col;
+        while start_col > 0 && char_class(chars[start_col - 1]) == CharClass::Word {
+            start_col -= 1;
+        }
+        let prefix: String = chars[start_col..col].iter().collect();
+        let start_offset = self.cursor_offset() - prefix.chars().count();
+        (prefix, start_offset)
+    }
+
+    /// The document's total character count, under [`Self::cursor_offset`]'s
+    /// own convention (each line's own trailing newline counted as one
+    /// character) — [`Self::replace_range`]'s own clamp bound.
+    fn char_len(&self) -> usize {
+        let last = self.line_count().saturating_sub(1);
+        (0..last).map(|l| self.line_len(l) + 1).sum::<usize>() + self.line_len(last)
+    }
+
+    /// The inverse of [`Self::cursor_offset`]: the buffer position
+    /// `offset` characters from the document's start, under that same
+    /// convention. Clamps onto the document's last position when `offset`
+    /// runs past [`Self::char_len`] — callers that already clamp against
+    /// [`Self::char_len`] themselves ([`Self::replace_range`]) never
+    /// exercise that clamp, but it keeps this total rather than partial.
+    fn pos_from_offset(&self, offset: usize) -> Pos {
+        let last = self.line_count().saturating_sub(1);
+        let mut remaining = offset;
+        for line in 0..=last {
+            let len = self.line_len(line);
+            if line == last || remaining <= len {
+                return Pos::new(line, remaining.min(len));
+            }
+            remaining -= len + 1;
+        }
+        Pos::new(0, 0)
+    }
+
     /// The primary selection's text, and whether it is vim's line-wise
     /// shape (for [`Self::copy`]/[`Self::cut`] to pass straight to
     /// [`Self::clipboard`]) — `None` if it's a bare
@@ -6079,6 +6187,70 @@ mod tests {
             4,
             "a,b,\\n,c -> offset 4 is the second c"
         );
+    }
+
+    #[test]
+    fn replace_range_is_one_undo_step_and_lands_the_cursor_after_the_text() {
+        let mut ed = EditorWidget::vscode("e", "foo bar baz");
+        // "bar" is offsets 4..7.
+        assert!(ed.replace_range(4, 7, "quux"));
+        assert_eq!(ed.text(), "foo quux baz");
+        assert_eq!(
+            ed.cursor_offset(),
+            8,
+            "the cursor lands just after the inserted text"
+        );
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "foo bar baz", "one undo restores the whole edit");
+        assert!(!ed.undo(), "the delete and insert committed as one step");
+    }
+
+    #[test]
+    fn replace_range_clamps_out_of_range_offsets_instead_of_erroring() {
+        let mut ed = EditorWidget::vscode("e", "hi");
+        assert!(ed.replace_range(1, 9999, "!"));
+        assert_eq!(
+            ed.text(),
+            "h!",
+            "end past the document clamps to its length"
+        );
+
+        let mut ed = EditorWidget::vscode("e", "hi");
+        assert!(ed.replace_range(9999, 9999, "!"));
+        assert_eq!(
+            ed.text(),
+            "hi!",
+            "a start past the document clamps to its length too"
+        );
+
+        let mut ed = EditorWidget::vscode("e", "hi");
+        assert!(
+            ed.replace_range(2, 0, "!"),
+            "start > end is swapped, not rejected"
+        );
+        assert_eq!(ed.text(), "!");
+    }
+
+    #[test]
+    fn replace_range_is_a_no_op_on_a_read_only_document() {
+        let mut ed = EditorWidget::vscode("e", "hi");
+        ed.set_read_only(true);
+        assert!(!ed.replace_range(0, 2, "bye"));
+        assert_eq!(ed.text(), "hi");
+    }
+
+    #[test]
+    fn word_at_cursor_finds_the_identifier_prefix_before_the_cursor() {
+        let mut ed = EditorWidget::vscode("e", "let foo_bar = 1");
+        ed.place_cursor(0, 11, false); // just after "foo_bar"
+        assert_eq!(ed.word_at_cursor(), ("foo_bar".to_string(), 4));
+    }
+
+    #[test]
+    fn word_at_cursor_is_empty_right_after_whitespace() {
+        let mut ed = EditorWidget::vscode("e", "let foo");
+        ed.place_cursor(0, 4, false); // right after "let ", before "foo"
+        assert_eq!(ed.word_at_cursor(), (String::new(), 4));
     }
 
     #[test]
