@@ -1797,6 +1797,11 @@ path = "examples/gtk_pipeline.rs"
 required-features = ["gtk"]
 
 [[example]]
+name = "gtk_tree_row_actions"
+path = "examples/gtk_tree_row_actions.rs"
+required-features = ["gtk"]
+
+[[example]]
 name = "tui_grid"
 path = "examples/tui_grid.rs"
 required-features = ["tui"]

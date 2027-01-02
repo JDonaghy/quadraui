@@ -691,6 +691,22 @@ impl Document {
         crate::view::folds::detect_indent_fold_range(self, line)
     }
 
+    /// Whether the attached parse tree has a foldable node starting on
+    /// `line` — the existence-only counterpart to [`Self::fold_range_at`]'s
+    /// `Syntax` branch that [`crate::view::View::fold_markers`] asks for
+    /// every visible row, a tree descent rather than a scan (see
+    /// [`quadraui_syntax::Syntax::fold_range_at`]'s own doc). Always
+    /// `false` with no tree attached (or the `syntax` feature off),
+    /// leaving the indent check as the only answer.
+    pub(crate) fn syntax_is_fold_header(&self, line: usize) -> bool {
+        #[cfg(feature = "syntax")]
+        if let Some(s) = self.syntax.as_ref() {
+            return s.fold_range_at(line).is_some();
+        }
+        let _ = line;
+        false
+    }
+
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             buffer: self.buffer.clone(),

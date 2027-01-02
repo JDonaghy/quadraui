@@ -11,16 +11,23 @@
 //! `Primitive`/`Interactive` impls and shares its
 //! [`crate::primitives::tree::TreeViewState`]. What it adds is:
 //!
-//! - **Paint.** The tree's cell painter paints each row's actions in
-//!   columns reserved left of the badge, truncating the label before them;
-//!   an [`RowActionVisibility::OnHover`] action paints only while its row
-//!   is hovered or selected.
+//! - **Paint.** The tree's own painter (TUI's cell grid, or the shared
+//!   pixel painter on GTK/macOS/Win) paints each row's actions in columns
+//!   reserved at its right edge, left of the badge, truncating the label
+//!   before them; an [`RowActionVisibility::OnHover`] action paints only
+//!   while its row is hovered or selected.
 //! - **Hit-testing.** [`RowActionTreeLayout::actions`] holds the cells each
 //!   painted action occupies, resolved from the same column layout the
 //!   painter uses. A left press inside one reports
 //!   [`TreeEvent::RowAction`] and nothing else — the row is not clicked,
-//!   selected, or expanded/collapsed — and a double-click there is
-//!   swallowed rather than reported as a row double-click.
+//!   selected, or expanded/collapsed. When the runtime folds a quick
+//!   second press into [`PointerKind::DoubleClick`](crate::interactive::PointerKind::DoubleClick)
+//!   instead of delivering it as a press, the button still reports
+//!   [`TreeEvent::RowAction`] for it — it is never reported as a row
+//!   double-click or activation.
+//! - **Tooltip.** [`RowAction::tooltip`] shows on hover, through
+//!   [`Interactive::sub_region_tooltip`], on whichever backend paints a
+//!   hover tooltip (TUI has none to show it in).
 //!
 //! Hover over a button is the row's own hover (the button sits inside the
 //! row's hit region), which is what keeps an `OnHover` action visible
@@ -28,10 +35,9 @@
 //!
 //! # Backends
 //!
-//! The TUI cell painter paints and hit-tests the actions. On a pixel
-//! surface the tree paints as a bare [`TreeView`] and
-//! [`RowActionTreeLayout::actions`] is empty, so a click there is a row
-//! click.
+//! Every backend paints and hit-tests the actions: TUI through its cell
+//! grid, GTK/macOS/Win through the shared pixel painter in
+//! [`crate::primitives::tree::native_surface_paint`].
 //!
 //! [`RowActionVisibility::OnHover`]: crate::RowActionVisibility::OnHover
 
@@ -103,8 +109,7 @@ pub struct RowActionHit {
 pub struct RowActionTreeLayout {
     /// [`RowActionTree::tree`]'s own layout.
     pub tree: TreeViewPrimitiveLayout,
-    /// Every action button on a visible row, in paint order. Empty on a
-    /// pixel surface (see the module docs' *Backends*).
+    /// Every action button on a visible row, in paint order.
     pub actions: Vec<RowActionHit>,
 }
 
@@ -147,9 +152,9 @@ impl Primitive for RowActionTree {
     }
 
     /// The tree's own layout, plus the cells each visible row's actions
-    /// occupy on a cell grid — resolved against the rows that layout
-    /// indexes (a windowed tree's band, or the tree resolved through its
-    /// state).
+    /// occupy — on a cell grid or a pixel surface alike — resolved against
+    /// the rows that layout indexes (a windowed tree's band, or the tree
+    /// resolved through its state).
     fn layout(&self, ctx: &LayoutCtx, rect: Rect) -> Self::Layout {
         let tree = Primitive::layout(&self.tree, ctx, rect);
         let actions = self.action_hits(ctx, &tree);
@@ -162,6 +167,18 @@ impl Primitive for RowActionTree {
         surface: &mut dyn crate::paint_surface::PaintSurface,
         env: &PaintEnv,
     ) {
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        self.tree
+            .paint_with_actions(&layout.tree, surface, env, &self.row_actions);
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
         Primitive::paint(&self.tree, &layout.tree, surface, env);
     }
 
@@ -178,11 +195,40 @@ impl Primitive for RowActionTree {
 }
 
 impl RowActionTree {
-    #[cfg(feature = "tui")]
+    /// Every painted action button's cell, across whichever backend
+    /// resolved `tree` — TUI's cell grid (`ctx.units() ==
+    /// `[`Units::Cells`](crate::primitive::Units::Cells)) or a pixel
+    /// surface otherwise.
     fn action_hits(&self, ctx: &LayoutCtx, tree: &TreeViewPrimitiveLayout) -> Vec<RowActionHit> {
-        if self.row_actions.is_empty() || ctx.units() != crate::primitive::Units::Cells {
+        if self.row_actions.is_empty() {
             return Vec::new();
         }
+        #[cfg(feature = "tui")]
+        if ctx.units() == crate::primitive::Units::Cells {
+            return self.tui_action_hits(tree);
+        }
+        #[cfg(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        return self.pixel_action_hits(ctx, tree);
+        #[cfg(not(any(
+            feature = "gtk",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        )))]
+        {
+            let _ = (ctx, tree);
+            Vec::new()
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    fn tui_action_hits(&self, tree: &TreeViewPrimitiveLayout) -> Vec<RowActionHit> {
+        // The rows `tree.layout` indexes — a windowed tree's band, or the
+        // tree resolved through its own state — same resolution
+        // `Self::pixel_action_hits` uses below.
         let live = self.tree.stored_live();
         let rows = match &tree.window {
             Some(window) => &window.live.rows,
@@ -207,9 +253,128 @@ impl RowActionTree {
         .collect()
     }
 
-    #[cfg(not(feature = "tui"))]
-    fn action_hits(&self, _ctx: &LayoutCtx, _tree: &TreeViewPrimitiveLayout) -> Vec<RowActionHit> {
-        Vec::new()
+    #[cfg(any(
+        feature = "gtk",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    fn pixel_action_hits(
+        &self,
+        ctx: &LayoutCtx,
+        tree: &TreeViewPrimitiveLayout,
+    ) -> Vec<RowActionHit> {
+        let live = self.tree.stored_live();
+        let rows = match &tree.window {
+            Some(window) => &window.live.rows,
+            None => &live.as_ref().unwrap_or(&self.tree).rows,
+        };
+        let measure = crate::primitives::layout_metrics::LayoutCtxMeasure {
+            ctx,
+            role: crate::FontRole::Chrome,
+        };
+        crate::primitives::tree::pixel_row_action_regions(
+            rows,
+            &tree.layout,
+            &self.row_actions,
+            tree.nerd_fonts_enabled,
+            &measure,
+        )
+        .into_iter()
+        .map(|(rect, path, action_id)| RowActionHit {
+            rect: Rect::new(
+                rect.x + tree.area.x,
+                rect.y + tree.area.y,
+                rect.width,
+                rect.height,
+            ),
+            path,
+            action_id,
+        })
+        .collect()
+    }
+
+    /// [`crate::interactive::Interactive::sub_regions`]' extra entries,
+    /// one per `actions` — see
+    /// [`TreeViewSubPart::Action`](crate::primitives::tree::TreeViewSubPart::Action)
+    /// for the `(row, action_index)` it packs into each button's
+    /// [`SubTarget`](crate::interactive::SubTarget).
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    fn action_sub_regions(
+        &self,
+        tree: &TreeViewPrimitiveLayout,
+        actions: &[RowActionHit],
+    ) -> Vec<(Rect, SubTarget)> {
+        use crate::primitives::tree::TreeViewSubPart;
+
+        if actions.is_empty() {
+            return Vec::new();
+        }
+        let live = self.tree.stored_live();
+        let rows = match &tree.window {
+            Some(window) => &window.live.rows,
+            None => &live.as_ref().unwrap_or(&self.tree).rows,
+        };
+        actions
+            .iter()
+            .enumerate()
+            .filter_map(|(action_index, hit)| {
+                let row = rows.iter().position(|r| r.path == hit.path)?;
+                // `hit.rect` is absolute (offset by `tree.area` in
+                // `action_hits`); `sub_regions` is a widget-local contract
+                // (`Interactive::sub_regions` doc), so subtract it back off
+                // here — the caller adds the widget's own rect on top.
+                let rect = Rect::new(
+                    hit.rect.x - tree.area.x,
+                    hit.rect.y - tree.area.y,
+                    hit.rect.width,
+                    hit.rect.height,
+                );
+                Some((
+                    rect,
+                    TreeViewSubPart::Action { row, action_index }.sub_target(),
+                ))
+            })
+            .collect()
+    }
+
+    /// The [`RowActionHit`] `sub` names — `None` for a target this
+    /// widget never produces (the tree's own, or another widget's).
+    #[cfg(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    ))]
+    fn action_hit_for_sub<'a>(
+        &self,
+        layout: &'a RowActionTreeLayout,
+        sub: SubTarget,
+    ) -> Option<&'a RowActionHit> {
+        use crate::primitives::tree::TreeViewSubPart;
+
+        match TreeViewSubPart::from_sub_target(sub)? {
+            TreeViewSubPart::Action { action_index, .. } => layout.actions.get(action_index),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(any(
+        feature = "gtk",
+        feature = "tui",
+        feature = "win",
+        all(feature = "macos", target_os = "macos")
+    )))]
+    fn action_hit_for_sub<'a>(
+        &self,
+        _layout: &'a RowActionTreeLayout,
+        _sub: SubTarget,
+    ) -> Option<&'a RowActionHit> {
+        None
     }
 }
 
@@ -227,13 +392,63 @@ impl Interactive for RowActionTree {
         Interactive::focus_ring(&self.tree, &layout.tree)
     }
 
+    /// One sub-part per laid-out action button
+    /// ([`crate::primitives::tree::TreeViewSubPart::Action`]), before the
+    /// tree's own sub-parts — so a host can show [`RowAction::tooltip`] on
+    /// hover of a button, anchored to the same rect
+    /// [`RowActionTreeLayout::actions`] hit-tests against. `sub_regions`'
+    /// contract (`Interactive::sub_regions`) is most-specific first, and a
+    /// button sits inside the tree's `Row` rect, so its entry must come
+    /// first or the row's wider rect always wins the hit-test. Each
+    /// button's target still decodes to its own row through
+    /// [`crate::primitives::tree::TreeViewSubPart::row`], the same as a
+    /// plain row hover — see that variant's own doc for why.
     fn sub_regions(&self, layout: &Self::Layout) -> Vec<(Rect, SubTarget)> {
-        Interactive::sub_regions(&self.tree, &layout.tree)
+        let mut out = Vec::new();
+        #[cfg(any(
+            feature = "gtk",
+            feature = "tui",
+            feature = "win",
+            all(feature = "macos", target_os = "macos")
+        ))]
+        out.extend(self.action_sub_regions(&layout.tree, &layout.actions));
+        out.extend(Interactive::sub_regions(&self.tree, &layout.tree));
+        out
     }
 
-    /// A left press on an action button reports [`TreeEvent::RowAction`]
-    /// and a double-click there is swallowed; every other event is the
-    /// tree's own.
+    /// A synthetic id (`"<tree id>:<action id>"`) for an action button —
+    /// [`RowAction`] carries no [`WidgetId`] of its own, but
+    /// [`Interactive::sub_region_tooltip`]'s contract is only ever asked
+    /// for a sub-part this method names `Some` for.
+    fn sub_region_id(&self, layout: &Self::Layout, sub: SubTarget) -> Option<WidgetId> {
+        if let Some(hit) = self.action_hit_for_sub(layout, sub) {
+            return Some(WidgetId::new(format!(
+                "{}:{}",
+                self.tree.id.as_str(),
+                hit.action_id
+            )));
+        }
+        Interactive::sub_region_id(&self.tree, &layout.tree, sub)
+    }
+
+    /// [`RowAction::tooltip`] of the button `sub` names, `None` when it
+    /// set none.
+    fn sub_region_tooltip(&self, layout: &Self::Layout, sub: SubTarget) -> Option<String> {
+        if let Some(hit) = self.action_hit_for_sub(layout, sub) {
+            return self
+                .actions_for(&hit.path)
+                .iter()
+                .find(|action| action.id == hit.action_id)
+                .and_then(|action| action.tooltip.clone());
+        }
+        Interactive::sub_region_tooltip(&self.tree, &layout.tree, sub)
+    }
+
+    /// A left press on an action button reports [`TreeEvent::RowAction`];
+    /// when the runtime folds that press into a double-click instead (the
+    /// second press of a quick pair), it reports the same event rather than
+    /// losing the press, and neither case reaches the tree as a row click,
+    /// double-click, or activation. Every other event is the tree's own.
     fn handle(
         &self,
         state: &mut TreeViewState,
@@ -248,14 +463,14 @@ impl Interactive for RowActionTree {
             let at = (local.x + layout.tree.area.x, local.y + layout.tree.area.y);
             if let Some(hit) = layout.action_at(at.0, at.1) {
                 match kind {
-                    PointerKind::Down(MouseButton::Left) => {
+                    PointerKind::Down(MouseButton::Left)
+                    | PointerKind::DoubleClick(MouseButton::Left) => {
                         cx.request_focus(None);
                         return Handled::Event(TreeEvent::RowAction {
                             path: hit.path.clone(),
                             action_id: hit.action_id.clone(),
                         });
                     }
-                    PointerKind::DoubleClick(MouseButton::Left) => return Handled::Consumed,
                     _ => {}
                 }
             }
@@ -292,5 +507,102 @@ impl Interactive for RowActionTree {
 
     fn a11y_actions(&self, state: &TreeViewState) -> Vec<crate::a11y::A11yAction> {
         Interactive::a11y_actions(&self.tree, state)
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(
+    feature = "gtk",
+    feature = "win",
+    all(feature = "macos", target_os = "macos")
+))]
+mod tests {
+    use super::*;
+    use crate::primitive::LayoutCtx;
+    use crate::primitives::tree::TreeViewSubPart;
+    use crate::types::{Decoration, Icon, SelectionMode, StyledText, TreeStyle};
+    use crate::{RowActionVisibility, TreeRow};
+
+    fn tree_with_one_action(area: Rect) -> (RowActionTree, RowActionTreeLayout) {
+        let rat = RowActionTree {
+            tree: TreeView {
+                id: WidgetId::new("rat"),
+                rows: vec![TreeRow {
+                    path: vec![0],
+                    indent: 0,
+                    icon: None,
+                    text: StyledText::plain("root"),
+                    badge: None,
+                    is_expanded: None,
+                    decoration: Decoration::Normal,
+                    edit: None,
+                }],
+                selection_mode: SelectionMode::Single,
+                selected_path: None,
+                scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
+                style: TreeStyle::default(),
+                has_focus: true,
+            },
+            row_actions: vec![TreeRowActions {
+                path: vec![0],
+                actions: vec![RowAction {
+                    id: "pin".to_string(),
+                    icon: Icon::new("\u{f08d}", "PIN"),
+                    tooltip: Some("Pin".to_string()),
+                    visibility: RowActionVisibility::Always,
+                }],
+            }],
+        };
+        let ctx = LayoutCtx::new(24.0, 8.0, false);
+        let layout = Primitive::layout(&rat, &ctx, area);
+        (rat, layout)
+    }
+
+    /// A button's sub-region sits before the tree's own `Row` region, so
+    /// hovering/hitting its point resolves to
+    /// [`TreeViewSubPart::Action`] rather than the wider row rect
+    /// beneath it, and its [`RowAction::tooltip`] is reachable through
+    /// that sub-part — the path a host's hover tooltip and a driver's
+    /// hit-test both use.
+    #[test]
+    fn action_sub_region_wins_the_hit_test_over_its_row() {
+        // A non-zero tree origin: a bug that leaves the action's
+        // sub-region rect in absolute coordinates (rather than
+        // widget-local, as `Interactive::sub_regions`' contract
+        // requires) would fail this at any origin but (0, 0).
+        let area = Rect::new(37.0, 53.0, 200.0, 60.0);
+        let (rat, layout) = tree_with_one_action(area);
+        let button = layout.actions.first().expect("one action button laid out");
+
+        // `button.rect` is absolute (offset by `layout.tree.area`); a
+        // sub-region rect is widget-local, so the point to hit-test
+        // against it is the button's centre with that same offset
+        // subtracted back off.
+        let local = Point::new(
+            button.rect.x + button.rect.width / 2.0 - layout.tree.area.x,
+            button.rect.y + button.rect.height / 2.0 - layout.tree.area.y,
+        );
+
+        let regions = Interactive::sub_regions(&rat, &layout);
+        let (_, sub) = regions
+            .iter()
+            .find(|(rect, _)| rect.contains(local))
+            .copied()
+            .expect("the button's point hits some sub-region");
+        assert_eq!(
+            TreeViewSubPart::from_sub_target(sub),
+            Some(TreeViewSubPart::Action {
+                row: 0,
+                action_index: 0
+            }),
+            "the button's sub-region must win over the row's wider rect beneath it"
+        );
+        assert_eq!(
+            Interactive::sub_region_tooltip(&rat, &layout, sub),
+            Some("Pin".to_string()),
+            "the action's tooltip is reachable through the sub-part the hit-test resolved"
+        );
     }
 }

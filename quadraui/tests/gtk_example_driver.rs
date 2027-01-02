@@ -91,6 +91,15 @@ use canvas_shapes_app::CanvasShapesApp;
 mod chat_demo;
 use chat_demo::ChatDemo;
 
+// `TreeRowActionsDemo::selected` is read only by `tui_example_driver.rs`'s
+// own `#[path]` include of this same source — `examples/common/mod.rs`'s
+// blanket `#![allow(dead_code)]` doesn't reach this file's `#[path]`
+// include, so opt out locally (same as `chart_app` above).
+#[path = "../examples/common/tree_row_actions_demo.rs"]
+#[allow(dead_code)]
+mod tree_row_actions_demo;
+use tree_row_actions_demo::TreeRowActionsDemo;
+
 // Pixel canvas — big enough for five stage boxes + arrow connectors + the
 // bottom status bar at GTK's native (pixel, not cell) scale.
 const W: i32 = 800;
@@ -2497,5 +2506,313 @@ fn text_display_with_widened_font_size_row_stays_visible_when_centered() {
         driver.screen_contains("Heading"),
         "measure's widened row pitch should keep the centred line on screen, got {:?}",
         driver.painted_texts(),
+    );
+}
+
+// ── `RowActionTree` per-row buttons, painted on a pixel surface ─────────────
+//
+// `tree_row_actions_demo` is shared with `tui_example_driver.rs`'s
+// `tree_row_actions_demo_shows_a_row_s_action_only_once_hovered` /
+// `_v_shows_every_row_s_action` — these mirror the same two scenarios here,
+// through GTK's shared pixel painter instead of the TUI cell grid.
+
+/// On startup (default `OnHover` visibility, no hover or selection yet) no
+/// row's pin action paints. Hovering a row reveals its own pin button and
+/// no other row's; clicking it fires `RowAction`, flips that row's pinned
+/// state and leaves every other row untouched.
+#[test]
+fn gtk_row_action_tree_shows_a_row_s_action_only_once_hovered() {
+    // `TreeRowActionsDemo`'s pin icon glyph is the same literal ("📌") in
+    // both pinned states (only its ASCII `fallback` differs) — `GtkBackend`
+    // defaults `nerd_fonts_enabled` to `true`, so this is the string its
+    // icon actually paints, not the "PIN"/"UNPIN" fallback the TUI twin of
+    // this test (which defaults nerd fonts off) matches on.
+    const PIN_GLYPH: &str = "📌";
+
+    let mut driver = GtkDriver::new(TreeRowActionsDemo::new(), 400, 200);
+    assert!(
+        !driver.screen_contains(PIN_GLYPH),
+        "no row is hovered or selected yet, so no pin button paints: {:?}",
+        driver.painted_texts(),
+    );
+
+    let (_, main_y) = driver.find("main.rs").expect("main.rs visible");
+    driver.mouse_move(5.0, main_y);
+    assert!(
+        driver.screen_contains(PIN_GLYPH),
+        "hovering main.rs reveals its pin button: {:?}",
+        driver.painted_texts(),
+    );
+
+    let (_, lib_y) = driver.find("lib.rs").expect("lib.rs visible");
+    assert!(
+        (lib_y - main_y).abs() > 1.0,
+        "main.rs and lib.rs must paint on different rows for this check to mean anything"
+    );
+
+    let (pin_x, pin_y) = driver
+        .find(PIN_GLYPH)
+        .expect("main.rs's pin button painted");
+    assert!(
+        (pin_y - main_y).abs() < 1.0,
+        "the pin button paints on main.rs's own row, not lib.rs's"
+    );
+    driver.click(pin_x, pin_y);
+
+    assert!(
+        driver.app().is_pinned(0),
+        "clicking the pin button pins main.rs"
+    );
+    assert!(!driver.app().is_pinned(1), "no other row was touched");
+}
+
+/// `v` switches every row's action to `Always`-shown, painting every row's
+/// pin button with no hover or selection needed.
+#[test]
+fn gtk_row_action_tree_v_shows_every_row_s_action() {
+    const PIN_GLYPH: &str = "📌";
+
+    let mut driver = GtkDriver::new(TreeRowActionsDemo::new(), 400, 200);
+    driver.press(Key::Char('v'));
+    assert!(driver.app().always_shown());
+
+    let count = driver
+        .painted_texts()
+        .iter()
+        .filter(|t| **t == PIN_GLYPH)
+        .count();
+    assert_eq!(
+        count,
+        5,
+        "every one of the demo's 5 rows shows its pin button with Always visibility: {:?}",
+        driver.painted_texts(),
+    );
+}
+
+/// A focused `RowActionTree` with one `Always` action on one row and one
+/// `OnHover` action on another — the exact shape #4166 asks for: the
+/// `Always` icon paints with no hover at all, the `OnHover` one paints only
+/// once its own row is hovered, and a press on either reports
+/// `TreeEvent::RowAction` with that row's path and that button's id,
+/// never a row click or selection change.
+mod row_action_contract {
+    use quadraui::{
+        AppLogic, Backend, Decoration, DrawsPrimitives, FrameTree, Icon, Reaction, Rect, RowAction,
+        RowActionTree, RowActionVisibility, SelectionMode, StyledText, TreeEvent, TreeRow,
+        TreeRowActions, TreeStyle, TreeView, UiEvent, WidgetId,
+    };
+    use std::cell::{Cell, RefCell};
+
+    pub const ALWAYS_ROW: [u16; 1] = [0];
+    pub const HOVER_ROW: [u16; 1] = [1];
+    pub const ALWAYS_ACTION: &str = "always-act";
+    pub const HOVER_ACTION: &str = "hover-act";
+    pub const ALWAYS_GLYPH: &str = "★";
+    pub const HOVER_GLYPH: &str = "●";
+
+    pub struct RowActionContractApp {
+        id: WidgetId,
+        tree_rect: Cell<Option<Rect>>,
+        last_row_action: RefCell<Option<TreeEvent>>,
+        row_clicked: Cell<bool>,
+    }
+
+    impl RowActionContractApp {
+        pub fn new() -> Self {
+            Self {
+                id: WidgetId::new("row-action-contract:tree"),
+                tree_rect: Cell::new(None),
+                last_row_action: RefCell::new(None),
+                row_clicked: Cell::new(false),
+            }
+        }
+
+        pub fn last_row_action(&self) -> Option<TreeEvent> {
+            self.last_row_action.borrow().clone()
+        }
+
+        pub fn row_clicked(&self) -> bool {
+            self.row_clicked.get()
+        }
+
+        fn rows(&self) -> Vec<TreeRow> {
+            vec![
+                TreeRow {
+                    path: ALWAYS_ROW.to_vec(),
+                    indent: 0,
+                    icon: None,
+                    text: StyledText::plain("always-row"),
+                    badge: None,
+                    is_expanded: None,
+                    decoration: Decoration::Normal,
+                    edit: None,
+                },
+                TreeRow {
+                    path: HOVER_ROW.to_vec(),
+                    indent: 0,
+                    icon: None,
+                    text: StyledText::plain("hover-row"),
+                    badge: None,
+                    is_expanded: None,
+                    decoration: Decoration::Normal,
+                    edit: None,
+                },
+            ]
+        }
+
+        fn tree(&self) -> RowActionTree {
+            RowActionTree {
+                tree: TreeView {
+                    id: self.id,
+                    rows: self.rows(),
+                    selection_mode: SelectionMode::Single,
+                    selected_path: None,
+                    scroll_offset: 0,
+                    items_window: None,
+                    scroll_px: None,
+                    style: TreeStyle::default(),
+                    has_focus: true,
+                },
+                row_actions: vec![
+                    TreeRowActions {
+                        path: ALWAYS_ROW.to_vec(),
+                        actions: vec![RowAction {
+                            id: ALWAYS_ACTION.to_string(),
+                            icon: Icon::new(ALWAYS_GLYPH, "ALWAYS"),
+                            tooltip: Some("Always shown".to_string()),
+                            visibility: RowActionVisibility::Always,
+                        }],
+                    },
+                    TreeRowActions {
+                        path: HOVER_ROW.to_vec(),
+                        actions: vec![RowAction {
+                            id: HOVER_ACTION.to_string(),
+                            icon: Icon::new(HOVER_GLYPH, "HOVER"),
+                            tooltip: Some("Shown on hover".to_string()),
+                            visibility: RowActionVisibility::OnHover,
+                        }],
+                    },
+                ],
+            }
+        }
+    }
+
+    impl Default for RowActionContractApp {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl AppLogic for RowActionContractApp {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let vp = backend.viewport();
+            let rect = Rect::new(0.0, 0.0, vp.width, vp.height);
+            self.tree_rect.set(Some(rect));
+            let _ = backend.draw_dyn(rect, &self.tree(), &());
+        }
+
+        fn frame_tree(&self, _area: ()) -> FrameTree {
+            let mut tree = FrameTree::new();
+            if let Some(rect) = self.tree_rect.get() {
+                tree.push(self.id, rect, Box::new(self.tree()));
+            }
+            tree
+        }
+
+        fn handle(&mut self, event: UiEvent, _backend: &mut dyn Backend) -> Reaction {
+            match event {
+                UiEvent::Tree(id, tree_event) if id == self.id => match tree_event {
+                    TreeEvent::RowAction { .. } => {
+                        *self.last_row_action.borrow_mut() = Some(tree_event);
+                        Reaction::Redraw
+                    }
+                    TreeEvent::RowClicked { .. } | TreeEvent::SelectionChanged { .. } => {
+                        self.row_clicked.set(true);
+                        Reaction::Redraw
+                    }
+                    _ => Reaction::Continue,
+                },
+                UiEvent::WindowResized { .. } => Reaction::Redraw,
+                _ => Reaction::Continue,
+            }
+        }
+    }
+}
+
+use row_action_contract::{
+    RowActionContractApp, ALWAYS_ACTION, ALWAYS_GLYPH, ALWAYS_ROW, HOVER_ACTION, HOVER_GLYPH,
+    HOVER_ROW,
+};
+
+#[test]
+fn gtk_row_action_tree_always_action_paints_with_no_hover() {
+    let driver = GtkDriver::new(RowActionContractApp::new(), 300, 120);
+    assert!(
+        driver.screen_contains(ALWAYS_GLYPH),
+        "the Always action paints with no hover or selection: {:?}",
+        driver.painted_texts(),
+    );
+    assert!(
+        !driver.screen_contains(HOVER_GLYPH),
+        "the OnHover action stays hidden with no hover: {:?}",
+        driver.painted_texts(),
+    );
+}
+
+#[test]
+fn gtk_row_action_tree_on_hover_action_paints_only_once_hovered() {
+    let mut driver = GtkDriver::new(RowActionContractApp::new(), 300, 120);
+    let (_, hover_y) = driver.find("hover-row").expect("hover-row painted");
+    driver.mouse_move(5.0, hover_y);
+    assert!(
+        driver.screen_contains(HOVER_GLYPH),
+        "hovering hover-row reveals its OnHover action: {:?}",
+        driver.painted_texts(),
+    );
+}
+
+#[test]
+fn gtk_row_action_tree_press_on_always_action_reports_row_action_and_no_row_click() {
+    let mut driver = GtkDriver::new(RowActionContractApp::new(), 300, 120);
+    let (x, y) = driver
+        .find(ALWAYS_GLYPH)
+        .expect("Always action painted with no hover needed");
+    driver.click(x, y);
+
+    assert_eq!(
+        driver.app().last_row_action(),
+        Some(quadraui::TreeEvent::RowAction {
+            path: ALWAYS_ROW.to_vec(),
+            action_id: ALWAYS_ACTION.to_string(),
+        }),
+    );
+    assert!(
+        !driver.app().row_clicked(),
+        "pressing the action button must not also click/select its row"
+    );
+}
+
+#[test]
+fn gtk_row_action_tree_press_on_hover_action_reports_row_action_and_no_row_click() {
+    let mut driver = GtkDriver::new(RowActionContractApp::new(), 300, 120);
+    let (_, hover_y) = driver.find("hover-row").expect("hover-row painted");
+    driver.mouse_move(5.0, hover_y);
+    let (x, y) = driver
+        .find(HOVER_GLYPH)
+        .expect("OnHover action painted once its row is hovered");
+    driver.click(x, y);
+
+    assert_eq!(
+        driver.app().last_row_action(),
+        Some(quadraui::TreeEvent::RowAction {
+            path: HOVER_ROW.to_vec(),
+            action_id: HOVER_ACTION.to_string(),
+        }),
+    );
+    assert!(
+        !driver.app().row_clicked(),
+        "pressing the action button must not also click/select its row"
     );
 }

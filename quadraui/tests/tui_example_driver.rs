@@ -14833,7 +14833,9 @@ fn editor_widget_paints_the_document_with_line_numbers_and_status() {
     let screen = driver.screen();
     assert!(driver.screen_contains("fn main() {"), "{screen}");
     assert!(driver.screen_contains("let greeting"), "{screen}");
-    assert!(driver.screen_contains("1 fn main"), "gutter:\n{screen}");
+    // `fn main() { … }` is itself an indent-derived fold, open, so its
+    // gutter's spare column carries that marker instead of a blank.
+    assert!(driver.screen_contains("1-fn main"), "gutter:\n{screen}");
     assert!(driver.screen_contains("[vim]"), "status:\n{screen}");
     // The keyword highlighter styled `fn` bold, unlike plain `main`.
     let fn_cell = driver.find_bounds("fn main").expect("first line");
@@ -17247,6 +17249,66 @@ fn editor_syntax_stays_correct_after_typing_and_undo() {
     );
 }
 
+/// The Rust sample's `fn main() { … }` body is one indent-derived fold:
+/// its header row's gutter shows a trailing `-` (open but foldable), one
+/// cell left of where the line's own text starts. A click there closes
+/// it — the header stays, its body leaves the screen, and the marker
+/// flips to `+` — the same state `za` on the header would leave; a
+/// second click on the same cell reopens it.
+#[cfg(feature = "syntax")]
+#[test]
+fn gutter_fold_marker_click_closes_and_reopens_the_rust_sample_body() {
+    let mut driver = syntax_driver();
+    // Two clicks on the same cell in this test's own back-to-back calls
+    // would otherwise fold into one `DoubleClick` under
+    // `TuiBackend`'s real 400ms detector — this test means two separate
+    // presses, not a double-click.
+    driver.set_double_click_folding(false);
+    assert!(
+        driver.screen_contains("let greeting"),
+        "the body starts visible:\n{}",
+        driver.screen()
+    );
+    let (header_x, header_y) = driver.find("fn main").expect("rust header painted");
+    let marker_x = header_x - 1.0;
+    // The header's own line number is `1`, right before the marker.
+    assert!(
+        driver.find_bounds("1-").is_some(),
+        "line 1's gutter shows an open fold marker:\n{}",
+        driver.screen()
+    );
+
+    // `click` only delivers `MouseDown`, and a left press on the gutter
+    // also starts a text drag (any non-`Empty` hit does) — a matching
+    // `mouse_up` is needed before the *next* press lands as a fresh one
+    // rather than a continuation of the still-captured one from this click.
+    driver.mouse_down(marker_x, header_y);
+    driver.mouse_up(marker_x, header_y);
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "closing the fold hides its body:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.find_bounds("1+").is_some(),
+        "the marker flips to closed:\n{}",
+        driver.screen()
+    );
+
+    driver.mouse_down(marker_x, header_y);
+    driver.mouse_up(marker_x, header_y);
+    assert!(
+        driver.screen_contains("let greeting"),
+        "a second click on the same cell reopens it:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.find_bounds("1-").is_some(),
+        "and the marker flips back to open:\n{}",
+        driver.screen()
+    );
+}
+
 // ─── EditorWidget::continue_pending_syntax driven from AppLogic::tick ──────
 
 /// A plain-`AppLogic` host with one `EditorWidget` and no `View`/
@@ -19262,6 +19324,38 @@ fn tree_row_actions_demo_shows_a_row_s_action_only_once_hovered() {
         "clicking the pin button pins main.rs"
     );
     assert!(!driver.app().is_pinned(1), "no other row was touched");
+}
+
+/// Two left presses on the same row's pin button inside the runtime's
+/// double-click window: the first arrives as `MouseDown`, the second as
+/// the synthesised `DoubleClick` — `TuiDriver::double_click` reproduces
+/// exactly that second-press delivery with no wall-clock dependence. Both
+/// must report `RowAction` (pin, then unpin), and neither selects the row;
+/// `widget_contract_tree.rs`'s
+/// `double_clicking_an_action_is_not_a_row_double_click` covers the
+/// row-double-click/activation half, which this demo's own event log
+/// can't distinguish from "ignored".
+#[test]
+fn tree_row_actions_demo_double_click_on_action_reports_two_row_actions() {
+    let mut driver = TuiDriver::new(TreeRowActionsDemo::new(), 40, 10);
+    let (_, main_y) = driver.find("main.rs").expect("main.rs visible");
+    driver.mouse_move(5.0, main_y);
+    let (pin_x, pin_y) = driver.find("PIN").expect("main.rs's pin button painted");
+
+    driver.click(pin_x, pin_y);
+    assert!(driver.app().is_pinned(0), "the first press pins main.rs");
+
+    driver.double_click(pin_x, pin_y);
+    assert!(
+        !driver.app().is_pinned(0),
+        "the folded second press still reports RowAction and unpins main.rs, \
+         rather than being swallowed as a row double-click"
+    );
+    assert_eq!(
+        driver.app().selected(),
+        None,
+        "neither press on the action button selected or activated the row"
+    );
 }
 
 /// `v` switches every row's action to `Always`-shown, painting every

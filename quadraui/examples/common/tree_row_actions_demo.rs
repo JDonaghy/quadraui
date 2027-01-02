@@ -11,9 +11,9 @@
 //! `OnHover` (shown only on the hovered or keyboard-selected row — the
 //! default) and `Always` (shown on every row, whether hovered or not).
 //!
-//! TUI-only (see `CLAUDE.md`'s "One backend per issue"); the seam itself
-//! (`RowActionTree`, its hit regions, the event) is backend-neutral, but
-//! GTK/macOS/Win painting is explicitly out of scope here.
+//! Backend-neutral `AppLogic`, run by both [`tui_tree_row_actions`] and
+//! `gtk_tree_row_actions` — `RowActionTree` paints and hit-tests the pin
+//! button identically on TUI's cell grid and GTK's pixel surface.
 //!
 //! Controls:
 //! - click a row to select it; arrow keys navigate
@@ -68,6 +68,12 @@ impl TreeRowActionsDemo {
     /// Whether row `idx` is currently pinned, for test assertions.
     pub fn is_pinned(&self, idx: usize) -> bool {
         self.pinned.contains(&idx)
+    }
+
+    /// The row selected by a row click (not a pin button press), for test
+    /// assertions.
+    pub fn selected(&self) -> Option<&TreePath> {
+        self.selected.as_ref()
     }
 
     fn visibility(&self) -> RowActionVisibility {
