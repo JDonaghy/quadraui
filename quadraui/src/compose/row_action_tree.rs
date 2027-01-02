@@ -20,8 +20,11 @@
 //!   painted action occupies, resolved from the same column layout the
 //!   painter uses. A left press inside one reports
 //!   [`TreeEvent::RowAction`] and nothing else — the row is not clicked,
-//!   selected, or expanded/collapsed — and a double-click there is
-//!   swallowed rather than reported as a row double-click.
+//!   selected, or expanded/collapsed. When the runtime folds a quick
+//!   second press into [`PointerKind::DoubleClick`](crate::interactive::PointerKind::DoubleClick)
+//!   instead of delivering it as a press, the button still reports
+//!   [`TreeEvent::RowAction`] for it — it is never reported as a row
+//!   double-click or activation.
 //! - **Tooltip.** [`RowAction::tooltip`] shows on hover, through
 //!   [`Interactive::sub_region_tooltip`], on whichever backend paints a
 //!   hover tooltip (TUI has none to show it in).
@@ -441,9 +444,11 @@ impl Interactive for RowActionTree {
         Interactive::sub_region_tooltip(&self.tree, &layout.tree, sub)
     }
 
-    /// A left press on an action button reports [`TreeEvent::RowAction`]
-    /// and a double-click there is swallowed; every other event is the
-    /// tree's own.
+    /// A left press on an action button reports [`TreeEvent::RowAction`];
+    /// when the runtime folds that press into a double-click instead (the
+    /// second press of a quick pair), it reports the same event rather than
+    /// losing the press, and neither case reaches the tree as a row click,
+    /// double-click, or activation. Every other event is the tree's own.
     fn handle(
         &self,
         state: &mut TreeViewState,
@@ -458,14 +463,14 @@ impl Interactive for RowActionTree {
             let at = (local.x + layout.tree.area.x, local.y + layout.tree.area.y);
             if let Some(hit) = layout.action_at(at.0, at.1) {
                 match kind {
-                    PointerKind::Down(MouseButton::Left) => {
+                    PointerKind::Down(MouseButton::Left)
+                    | PointerKind::DoubleClick(MouseButton::Left) => {
                         cx.request_focus(None);
                         return Handled::Event(TreeEvent::RowAction {
                             path: hit.path.clone(),
                             action_id: hit.action_id.clone(),
                         });
                     }
-                    PointerKind::DoubleClick(MouseButton::Left) => return Handled::Consumed,
                     _ => {}
                 }
             }
