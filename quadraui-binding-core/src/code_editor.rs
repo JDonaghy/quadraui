@@ -784,6 +784,34 @@ impl CodeEditorHandle {
         !self.widget.read_only() && self.revision() != revision_before
     }
 
+    /// Replaces the half-open character range `start..end` — the same
+    /// offset convention as [`Self::cursor_offset`] — with `text`, as one
+    /// undo step, leaving the cursor just after it. For a completion
+    /// popup's "accept" action: replace the typed prefix
+    /// [`Self::word_at_cursor`] found with the chosen item's full text,
+    /// in place of synthesizing one Backspace key event per prefix
+    /// character and a separate [`Self::paste`]. `start`/`end` are
+    /// clamped to the document's length and swapped if `start > end`,
+    /// rather than rejected — see `EditorWidget::replace_range`'s own doc
+    /// for why. Returns whether the document's text actually changed.
+    pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> bool {
+        let changed = self.widget.replace_range(start, end, text);
+        self.discard_last_edits();
+        changed
+    }
+
+    /// `{"prefix", "start"}`: the identifier run (alphanumeric or `_`)
+    /// immediately before the primary cursor, and the character offset
+    /// — [`Self::cursor_offset`]'s own convention, ready for
+    /// [`Self::replace_range`]'s own `start` — where it begins.
+    /// `{"prefix": "", "start": }` the cursor's own offset when the
+    /// cursor has no such character right before it. See
+    /// `EditorWidget::word_at_cursor`.
+    pub fn word_at_cursor(&self) -> serde_json::Value {
+        let (prefix, start) = self.widget.word_at_cursor();
+        serde_json::json!({ "prefix": prefix, "start": start })
+    }
+
     /// Drops the edits a direct (non-key) mutation left in the session's
     /// last-edits buffer, so the next [`Self::handle_event`] reports only
     /// the edits its own key made (and, if that mutation itself produced
@@ -1336,6 +1364,55 @@ mod tests {
             EditWire::Insert { text, .. } => assert_eq!(text, "!"),
             other => panic!("expected the typed insert, got {other:?}"),
         }
+    }
+
+    /// A completion popup's "accept" shape end to end: find the typed
+    /// prefix with `word_at_cursor`, replace it with the chosen item
+    /// through `replace_range`, and see the caret land right after it —
+    /// in one undo step, and with no stale edits left for the next
+    /// `handle_event` (the same story `set_text_leaves_no_stale_edits_
+    /// for_the_next_handle_event` checks for `set_text`).
+    #[test]
+    fn replace_range_completes_a_prefix_in_one_undo_step() {
+        let mut handle =
+            CodeEditorHandle::new("foo.ba", Some("vscode"), None, None, true).expect("valid");
+        handle.widget.update(EditorInput::place(0, 6, false));
+
+        let word = handle.word_at_cursor();
+        assert_eq!(word["prefix"], "ba");
+        assert_eq!(word["start"], 4);
+
+        let start = word["start"].as_u64().unwrap() as usize;
+        assert!(handle.replace_range(start, handle.cursor_offset(), "bar_method"));
+        assert_eq!(handle.text(), "foo.bar_method");
+        assert_eq!(
+            handle.cursor_offset(),
+            14,
+            "caret lands right after the inserted text"
+        );
+
+        assert!(handle.undo());
+        assert_eq!(
+            handle.text(),
+            "foo.ba",
+            "one undo restores the whole completion"
+        );
+
+        let typed = handle.handle_event(&char_event('!'), false);
+        assert!(
+            typed.edits.len() == 1,
+            "no leftover edits from replace_range/undo ahead of this key's own"
+        );
+    }
+
+    /// Out-of-range offsets clamp onto the document rather than raising —
+    /// see `EditorWidget::replace_range`'s own doc for why.
+    #[test]
+    fn replace_range_clamps_out_of_range_offsets() {
+        let mut handle = CodeEditorHandle::new("hi", Some("vscode"), None, None, true)
+            .expect("valid keymap, no language");
+        assert!(handle.replace_range(0, 9999, "bye"));
+        assert_eq!(handle.text(), "bye");
     }
 
     /// `quadraui_editor::Editor::last_edits`'s own cap (`MAX_LAST_EDITS`,

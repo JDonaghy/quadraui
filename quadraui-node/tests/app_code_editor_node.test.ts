@@ -239,6 +239,44 @@ test("Document undo/redo/cut/copy/paste/selectAll work with no keys to synthesiz
   assert.equal(doc.undo(), false);
 });
 
+// A completion popup's "accept" shape end to end: `wordAtCursor` finds the
+// typed prefix, `replaceRange` swaps it for the chosen item's full text in
+// one undo step, with the caret landing right after it -- in place of
+// synthesizing one Backspace key event per prefix character and a separate
+// `paste` (the `db_client_app` examples' own completion code).
+test("Document wordAtCursor and replaceRange complete a prefix in one undo step", () => {
+  const doc = new Document("foo.ba", "vscode");
+  doc.handleKey({
+    Editor: [
+      "ed",
+      {
+        Pointer: {
+          hit: { BufferPos: { line: 0, col: 6 } },
+          col: 6,
+          kind: { Down: "Left" },
+          mods: {},
+        },
+      },
+    ],
+  });
+
+  const word = doc.wordAtCursor();
+  assert.deepEqual(word, { prefix: "ba", start: 4 });
+
+  assert.equal(doc.replaceRange(word.start, doc.getCursorOffset(), "bar_method"), true);
+  assert.equal(doc.getText(), "foo.bar_method");
+  assert.equal(doc.getCursorOffset(), 14, "the caret lands right after the inserted text");
+
+  assert.equal(doc.undo(), true);
+  assert.equal(doc.getText(), "foo.ba", "one undo restores the whole completion");
+});
+
+test("Document replaceRange clamps out-of-range offsets instead of throwing", () => {
+  const doc = new Document("hi", "vim");
+  assert.equal(doc.replaceRange(0, 9999, "bye"), true);
+  assert.equal(doc.getText(), "bye");
+});
+
 // The literal gap `examples/db_client_app.ts`'s own `&Edit` menu names
 // (its disabled menu's own comment): an `onActivate` handler for a real
 // `MenuBar` click can now call straight through to

@@ -492,6 +492,32 @@ impl CodeEditorHandle {
         self.inner.paste(text)
     }
 
+    /// Replaces the half-open character range `start..end` — the same
+    /// offset convention as `cursorOffset` — with `text`, as one undo
+    /// step, leaving the cursor just after it. For a completion popup's
+    /// "accept" action: replace the typed prefix `wordAtCursor` found
+    /// with the chosen item's full text, in place of synthesizing one
+    /// Backspace key event per prefix character and a separate `paste`.
+    /// `start`/`end` are clamped to the document's length and swapped if
+    /// `start > end`, rather than throwing — see
+    /// `EditorWidget::replace_range`'s own doc for why. Returns whether
+    /// the document's text actually changed.
+    #[napi(js_name = "replaceRange")]
+    pub fn replace_range(&mut self, start: u32, end: u32, text: String) -> bool {
+        self.inner
+            .replace_range(start as usize, end as usize, &text)
+    }
+
+    /// `{prefix, start}`: the identifier run (alphanumeric or `_`)
+    /// immediately before the primary cursor, and the character offset —
+    /// `cursorOffset`'s own convention, ready for `replaceRange`'s own
+    /// `start` — where it begins. `{prefix: "", start: }` the cursor's
+    /// own offset when the cursor has no such character right before it.
+    #[napi(js_name = "wordAtCursor")]
+    pub fn word_at_cursor(&self) -> serde_json::Value {
+        self.inner.word_at_cursor()
+    }
+
     /// The `quadraui::primitives::editor::Editor` descriptor for the
     /// session's current state. The caller (`codeEditor.ts`) overwrites
     /// `id` with the real wire node id before handing it to the
