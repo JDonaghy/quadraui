@@ -116,6 +116,29 @@ pub enum FocusSpec {
     Children(Vec<FocusStop>),
 }
 
+/// Whether a widget's own descendants (via [`crate::primitive::DynWidget::children`])
+/// are visited by the host's recursive focus-stop walk — see
+/// [`Interactive::focus_policy`].
+///
+/// `#[non_exhaustive]`: later phases of the container epic add `Roving`
+/// (the widget owns a single stop and cycles its own children itself,
+/// like a `DataTable`'s [`FocusSpec::Children`] but for real nested
+/// widgets) and `Scope` (a trapped sub-order, the nested equivalent of
+/// [`crate::ModalStack`]) without breaking this match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FocusPolicy {
+    /// Descend into this widget's own children for further focus stops,
+    /// in tree order — correct for a plain layout container and the
+    /// default for every widget.
+    Flow,
+    /// This widget's own subtree contributes no focus stops at all: the
+    /// host's recursive walk never descends into its children. The
+    /// widget's own [`Interactive::focus`] stop (if any) is unaffected —
+    /// this only governs descendants.
+    Skip,
+}
+
 impl FocusSpec {
     /// Whether `sub`, the focused child of a widget with these stops, is
     /// its last stop (`forward`) or its first: where Tab (or Shift+Tab)
@@ -469,6 +492,16 @@ pub trait Interactive: Primitive {
     /// at all.
     fn focus(&self) -> FocusSpec {
         FocusSpec::None
+    }
+
+    /// Whether the host's recursive focus-stop walk descends into this
+    /// widget's own [`crate::primitive::DynWidget::children`] — see
+    /// [`FocusPolicy`]. Default: [`FocusPolicy::Flow`], correct for every
+    /// leaf widget (no children to skip) and for a container that wants
+    /// its descendants reachable by Tab, which is every container until
+    /// it opts out.
+    fn focus_policy(&self) -> FocusPolicy {
+        FocusPolicy::Flow
     }
 
     /// Handle one [`RoutedEvent`] against `layout` (as produced by

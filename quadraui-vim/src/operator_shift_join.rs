@@ -105,8 +105,11 @@ pub(crate) fn leading_indent<B: TextBuffer + ?Sized>(
 }
 
 /// [`leading_indent`], for a line that isn't in a buffer yet — the text a
-/// put is about to insert (`crate::operator::put_indent_adjusted`).
-pub(crate) fn leading_indent_of(line: &str, ts: usize) -> (usize, usize) {
+/// put is about to insert (`crate::operator::put_indent_adjusted`), or a
+/// host measuring a line's current indent before replacing it (e.g. an
+/// editor-layer reindenter building the new leading whitespace a `=`
+/// re-indent settles on).
+pub fn leading_indent_of(line: &str, ts: usize) -> (usize, usize) {
     let mut cols = 0usize;
     let mut chars = 0usize;
     for c in line.chars() {
@@ -125,7 +128,12 @@ pub(crate) fn leading_indent_of(line: &str, ts: usize) -> (usize, usize) {
     (cols, chars)
 }
 
-pub(crate) fn build_indent(cols: usize, ts: usize, expand: bool) -> String {
+/// The text `'shiftwidth'`-indenting code (and the editor-layer
+/// reindenter below it) builds to replace a line's current leading
+/// whitespace with: `cols` display columns of indent, as spaces when
+/// `expand` (`'expandtab'`) is set, otherwise as many whole tabs as fit in
+/// `cols` at `ts` (`'tabstop'`) columns each, plus the spaces left over.
+pub fn build_indent(cols: usize, ts: usize, expand: bool) -> String {
     if expand {
         " ".repeat(cols)
     } else {

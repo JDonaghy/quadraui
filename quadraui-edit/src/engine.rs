@@ -1100,13 +1100,16 @@ impl EditEngine {
             // cursor. `[` closes the fold *defined* there (open or
             // closed already — closing one that's already closed is a
             // harmless no-op for the host carrying it out); `]` opens
-            // the closed fold there, if any.
-            Key::Char('[') if shift_ctrl => {
+            // the closed fold there, if any. A host that derives its
+            // [`Key::Char`] from the shifted keyval (as GTK's
+            // `gdk_key_to_quadraui_key` does) sends `{`/`}` rather than
+            // `[`/`]` for this chord, so both forms match.
+            Key::Char('[' | '{') if shift_ctrl => {
                 if let Some(range) = ctx.resolve_fold_def_query(sel.primary().head) {
                     return vec![Effect::Fold(FoldAction::Close { range })];
                 }
             }
-            Key::Char(']') if shift_ctrl => {
+            Key::Char(']' | '}') if shift_ctrl => {
                 if let Some(range) = ctx.resolve_fold_query(sel.primary().head) {
                     return vec![Effect::Fold(FoldAction::Open {
                         range,
@@ -5204,6 +5207,42 @@ mod tests {
         let mut sel = Selections::cursor(Pos::new(0, 0));
 
         let effects = engine.handle_key(Key::Char(']'), ctrl_shift(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            effects,
+            vec![Effect::Fold(FoldAction::Open {
+                range: Range::new(Pos::new(0, 0), Pos::new(1, 0)),
+                recursive: false,
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_brace_closes_the_fold_defined_at_the_cursor() {
+        // A host that derives `Key::Char` from the shifted keyval (GTK's
+        // `gdk_key_to_quadraui_key`) sends `{`, not `[`, for this chord.
+        let mut buf = VecBuffer::from_text("one\ntwo\nthree");
+        let ctx = ctx_with_fold(Range::new(Pos::new(0, 0), Pos::new(1, 0)));
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        let effects = engine.handle_key(Key::Char('{'), ctrl_shift(), &mut buf, &mut sel, &ctx);
+        assert_eq!(
+            effects,
+            vec![Effect::Fold(FoldAction::Close {
+                range: Range::new(Pos::new(0, 0), Pos::new(1, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_brace_opens_the_closed_fold_at_the_cursor() {
+        // Same shifted-keyval case as above, for the unfold side (`}`).
+        let mut buf = VecBuffer::from_text("one\ntwo\nthree");
+        let ctx = ctx_with_fold(Range::new(Pos::new(0, 0), Pos::new(1, 0)));
+        let mut engine = EditEngine::new();
+        let mut sel = Selections::cursor(Pos::new(0, 0));
+
+        let effects = engine.handle_key(Key::Char('}'), ctrl_shift(), &mut buf, &mut sel, &ctx);
         assert_eq!(
             effects,
             vec![Effect::Fold(FoldAction::Open {

@@ -967,8 +967,8 @@ pub use primitive::{LayoutCtx, PaintEnv, Placed, Primitive, WithFontRole};
 // doc. `non_interactive!` itself is exported at the crate root by
 // `#[macro_export]`, not re-exported here.
 pub use interactive::{
-    EventCx, EventHost, FocusIndicator, FocusSpec, FocusStop, Interactive, KeyEvent, Never,
-    PointerKind, RoutedEvent, WidgetAction,
+    EventCx, EventHost, FocusIndicator, FocusPolicy, FocusSpec, FocusStop, Interactive, KeyEvent,
+    Never, PointerKind, RoutedEvent, WidgetAction,
 };
 // The widget-contract routing engine's two public types — see
 // `frame_tree`/`widget_state`'s own module docs.
