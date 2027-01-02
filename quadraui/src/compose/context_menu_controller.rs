@@ -212,7 +212,7 @@ pub(crate) fn menu_viewport(backend: &dyn Backend, menu: &ContextMenu) -> Rect {
 /// that only need the inset.
 ///
 /// [`Primitive::layout`]: crate::primitive::Primitive::layout
-#[cfg(test)]
+#[cfg(all(test, feature = "tui"))]
 pub(crate) fn menu_border_inset(backend: &dyn Backend, menu: &ContextMenu) -> f32 {
     menu_viewport_and_inset(backend, menu).1
 }
