@@ -402,8 +402,9 @@ impl CellSurface for BufferCellSurface<'_> {
         }
     }
 
-    /// Kitty graphics when the channel has a measured cell pixel size,
-    /// else the half-block mosaic — both truecolor only.
+    /// Kitty graphics, else Sixel, when the channel has a measured cell
+    /// pixel size for one of them; else the half-block mosaic — all
+    /// truecolor only.
     #[cfg(feature = "tui-images")]
     fn emit_graphics(&mut self, rect: crate::Rect, image: &Image) -> bool {
         let Some(graphics) = self.graphics else {
@@ -415,9 +416,19 @@ impl CellSurface for BufferCellSurface<'_> {
         let area = super::backend::q_rect_to_ratatui(rect);
         // SAFETY: see `GraphicsChannel::state`'s own doc.
         let state = unsafe { &mut *graphics.state };
-        let painted = match graphics.kitty_cell_px {
-            Some(cell_px) => draw_image_kitty(self.buf(), area, image, cell_px, &mut state.kitty),
-            None => draw_image_halfblock(
+        let painted = match (graphics.kitty_cell_px, graphics.sixel_cell_px) {
+            (Some(cell_px), _) => {
+                draw_image_kitty(self.buf(), area, image, cell_px, &mut state.kitty)
+            }
+            (None, Some(cell_px)) => draw_image_sixel(
+                self.buf(),
+                area,
+                image,
+                cell_px,
+                graphics.background,
+                &mut state.sixel,
+            ),
+            (None, None) => draw_image_halfblock(
                 self.buf(),
                 area,
                 image,
@@ -462,11 +473,12 @@ impl CellSurface for BufferCellSurface<'_> {
 }
 
 /// Every image-graphics cache a backend keeps across frames: the Kitty
-/// tier's and the half-block tier's. One instance per backend, reached by
+/// tier's, the Sixel tier's and the half-block tier's. One instance per backend, reached by
 /// each frame's surface through a [`GraphicsChannel`].
 #[cfg(feature = "tui-images")]
 pub(crate) struct ImageGraphicsState {
     pub(crate) kitty: KittyImageState,
+    pub(crate) sixel: SixelImageState,
     pub(crate) halfblock: HalfBlockImageState,
     /// Images painted with real pixels this frame whose zone the backend
     /// has not registered yet. The backend registers each one's zone as an
@@ -479,6 +491,7 @@ impl ImageGraphicsState {
     pub(crate) fn new() -> Self {
         Self {
             kitty: KittyImageState::new(),
+            sixel: SixelImageState::new(),
             halfblock: HalfBlockImageState::new(),
             painted: Vec::new(),
         }
@@ -505,8 +518,11 @@ pub(crate) struct GraphicsChannel {
     /// The terminal cell's pixel size when Kitty graphics are confirmed,
     /// else `None` (the half-block tier).
     pub(crate) kitty_cell_px: Option<(u16, u16)>,
+    /// The terminal cell's pixel size when Sixel is this session's
+    /// transport, else `None`. Read only when `kitty_cell_px` is `None`.
+    pub(crate) sixel_cell_px: Option<(u16, u16)>,
     /// The colour a translucent pixel is blended onto for the half-block
-    /// tier, whose cells carry no alpha of their own.
+    /// and Sixel tiers, whose output carries no alpha of its own.
     pub(crate) background: Color,
 }
 
@@ -671,6 +687,236 @@ pub(crate) fn draw_image_kitty(
         }
     }
     true
+}
+
+/// The symbol [`draw_image_sixel`] fills an image's cells with while a
+/// frame paints. [`finish_sixel_frame`] treats a cell still holding it as
+/// the image's and any other as covered by later paint (an overlay). A
+/// private-use code point no widget paints.
+#[cfg(feature = "tui-images")]
+const SIXEL_CELL_MARK: &str = "\u{10FFFD}";
+
+/// One Sixel image placed this frame, in cells.
+#[cfg(feature = "tui-images")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SixelPlacement {
+    pub(crate) x0: u16,
+    pub(crate) y0: u16,
+    pub(crate) cols: u32,
+    pub(crate) rows: u32,
+    pub(crate) key: crate::tui::kitty_graphics::ImageKey,
+}
+
+/// A placement as last written to the terminal, with the cells an overlay
+/// covered (row-major, `cols * rows`). Equal on the next frame means the
+/// pixels on screen are still right and nothing is re-sent.
+#[cfg(feature = "tui-images")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EmittedSixel {
+    placement: SixelPlacement,
+    covered: Vec<bool>,
+}
+
+/// Per-session state [`draw_image_sixel`] and [`finish_sixel_frame`]
+/// thread across frames — one instance per backend, inside
+/// [`ImageGraphicsState`].
+///
+/// A Sixel image is drawn over its cells rather than through them, so the
+/// paint path keeps the terminal and ratatui's diff in step: once the image
+/// is on screen its cells are marked
+/// [`ratatui::buffer::CellDiffOption::Skip`], so ratatui never writes text
+/// over the pixels, and the image is re-sent only when its placement or its
+/// covered cells change. Neither skip cells nor the blanks written the
+/// frame an image arrives ([`ratatui::buffer::CellDiffOption::AlwaysUpdate`])
+/// equal an ordinary cell, so when an image moves or goes away ratatui
+/// rewrites its old cells, and the text written there erases the old
+/// pixels.
+#[cfg(feature = "tui-images")]
+pub(crate) struct SixelImageState {
+    /// Decoded pixels, keyed by source + target pixel size.
+    pub(crate) cache: crate::image_cache::ImageCache<crate::tui::image_decode::DecodedImage>,
+    /// Quantised images at their placement size, by placement key. Pruned
+    /// to the keys placed in the latest frame.
+    indexed: std::collections::HashMap<
+        crate::tui::kitty_graphics::ImageKey,
+        crate::tui::sixel::IndexedImage,
+    >,
+    /// Placements painted this frame, resolved by [`finish_sixel_frame`].
+    pub(crate) frame: Vec<SixelPlacement>,
+    /// What the terminal shows, as of the last finished frame.
+    emitted: Vec<EmittedSixel>,
+    /// The buffer area the last frame was finished against. A change means
+    /// ratatui resized (and cleared) the screen.
+    last_area: Option<RRect>,
+    /// The cell pixel size the indexed images were built for.
+    cell_px: (u16, u16),
+    /// Sixel DCS bytes queued this frame, drained with the Kitty bytes by
+    /// [`crate::tui::run::flush_kitty_graphics_writes`].
+    pub(crate) pending_writes: Vec<u8>,
+}
+
+#[cfg(feature = "tui-images")]
+impl SixelImageState {
+    pub(crate) fn new() -> Self {
+        Self {
+            cache: crate::image_cache::ImageCache::for_target_size_decode(),
+            indexed: std::collections::HashMap::new(),
+            frame: Vec::new(),
+            emitted: Vec::new(),
+            last_area: None,
+            cell_px: (0, 0),
+            pending_writes: Vec::new(),
+        }
+    }
+
+    /// Forget what the terminal shows, so the next frame re-sends every
+    /// image. Called when the screen is cleared outside ratatui's diff.
+    pub(crate) fn invalidate(&mut self) {
+        self.emitted.clear();
+    }
+}
+
+/// Paint `image` through Sixel: resolve the placement via
+/// [`resolve_cell_placement`] inside `area` less the buffer's last row (a
+/// Sixel image that reaches the bottom row can scroll the screen), quantise
+/// the decoded pixels to the placement's exact pixel size, mark the placed
+/// cells with [`SIXEL_CELL_MARK`], and record the placement for
+/// [`finish_sixel_frame`], which decides what to send once the frame's
+/// overlays have painted. Returns `false`, touching no cell, when there is
+/// nothing to place or the decode fails.
+#[cfg(feature = "tui-images")]
+pub(crate) fn draw_image_sixel(
+    buf: &mut Buffer,
+    area: RRect,
+    image: &Image,
+    cell_px: (u16, u16),
+    background: Color,
+    state: &mut SixelImageState,
+) -> bool {
+    let last_row = buf.area.y + buf.area.height.saturating_sub(1);
+    let mut area = area;
+    if area.y + area.height > last_row {
+        area.height = last_row.saturating_sub(area.y);
+    }
+    let Some((x0, y0, cols, rows)) = resolve_cell_placement(buf, area, image, cell_px) else {
+        return false;
+    };
+    if state.cell_px != cell_px {
+        state.indexed.clear();
+        state.emitted.clear();
+        state.cell_px = cell_px;
+    }
+    let key = crate::tui::kitty_graphics::ImageKey::new(&image.source, cols, rows);
+    if !state.indexed.contains_key(&key) {
+        let target_w = cols * cell_px.0 as u32;
+        let target_h = crate::tui::sixel::band_height(rows * cell_px.1 as u32);
+        let decoded = match crate::tui::image_decode::decode_and_downscale_cached(
+            &image.source,
+            (target_w, target_h),
+            1.0,
+            &mut state.cache,
+        ) {
+            Ok(decoded) => decoded,
+            Err(_) => return false,
+        };
+        let indexed = crate::tui::sixel::quantize(
+            decoded.width,
+            decoded.height,
+            &decoded.rgba,
+            target_w,
+            target_h,
+            background,
+        );
+        state.indexed.insert(key.clone(), indexed);
+    }
+    for y in y0..y0 + rows as u16 {
+        for x in x0..x0 + cols as u16 {
+            buf[(x, y)].reset();
+            buf[(x, y)].set_symbol(SIXEL_CELL_MARK);
+        }
+    }
+    state.frame.push(SixelPlacement {
+        x0,
+        y0,
+        cols,
+        rows,
+        key,
+    });
+    true
+}
+
+/// Resolve this frame's Sixel placements against the finished buffer, after
+/// every overlay has painted: a placed cell still holding
+/// [`SIXEL_CELL_MARK`] becomes blank, and any other is covered. A blank
+/// cell the terminal already shows this image's pixels in is a skip cell;
+/// one it does not yet (a new placement, or a cell an overlay just
+/// uncovered) is written as a blank first, clearing any text there before
+/// the image is drawn over it.
+/// Each placement whose position, image or covered cells differ from what
+/// the terminal already shows is queued as a DCS sequence at its top-left
+/// cell, with its covered cells left transparent so the overlay stays on
+/// top. A fully covered image sends nothing.
+#[cfg(feature = "tui-images")]
+pub(crate) fn finish_sixel_frame(buf: &mut Buffer, state: &mut SixelImageState) {
+    if state.last_area != Some(buf.area) {
+        state.emitted.clear();
+        state.last_area = Some(buf.area);
+    }
+    let (cw, ch) = (state.cell_px.0 as u32, state.cell_px.1 as u32);
+    let placements = std::mem::take(&mut state.frame);
+    let placed_keys: std::collections::HashSet<_> =
+        placements.iter().map(|p| p.key.clone()).collect();
+    let mut emitted = Vec::with_capacity(placements.len());
+    for placement in placements {
+        let shown = state
+            .emitted
+            .iter()
+            .find(|e| e.placement == placement)
+            .map(|e| e.covered.clone());
+        let mut covered = Vec::with_capacity((placement.cols * placement.rows) as usize);
+        for row in 0..placement.rows as u16 {
+            for col in 0..placement.cols as u16 {
+                let cell = &mut buf[(placement.x0 + col, placement.y0 + row)];
+                if cell.symbol() == SIXEL_CELL_MARK {
+                    let i = covered.len();
+                    let on_screen = shown.as_ref().is_some_and(|c| !c[i]);
+                    cell.reset();
+                    cell.set_diff_option(if on_screen {
+                        ratatui::buffer::CellDiffOption::Skip
+                    } else {
+                        ratatui::buffer::CellDiffOption::AlwaysUpdate
+                    });
+                    covered.push(false);
+                } else {
+                    covered.push(true);
+                }
+            }
+        }
+        if covered.iter().all(|&c| c) {
+            continue;
+        }
+        let entry = EmittedSixel { placement, covered };
+        if !state.emitted.contains(&entry) {
+            if let Some(image) = state.indexed.get(&entry.placement.key) {
+                let cols = entry.placement.cols;
+                let covered = &entry.covered;
+                let seq = crate::tui::sixel::encode(image, |x, y| {
+                    covered[((y / ch) * cols + x / cw) as usize]
+                });
+                let at = format!(
+                    "\x1b7\x1b[{};{}H",
+                    entry.placement.y0 as u32 + 1,
+                    entry.placement.x0 as u32 + 1
+                );
+                state.pending_writes.extend(at.into_bytes());
+                state.pending_writes.extend(seq.into_bytes());
+                state.pending_writes.extend(b"\x1b8");
+            }
+        }
+        emitted.push(entry);
+    }
+    state.indexed.retain(|key, _| placed_keys.contains(key));
+    state.emitted = emitted;
 }
 
 /// Per-session state [`draw_image_halfblock`] threads across frames —
@@ -1552,5 +1798,206 @@ mod halfblock_tests {
         let result = draw_image_halfblock(&mut buf, area, &img, theme.background, &mut state);
 
         assert!(!result);
+    }
+}
+
+#[cfg(all(test, feature = "tui-images"))]
+mod sixel_tests {
+    use super::*;
+    use crate::primitives::image::{ImageFit, ImageSource};
+    use crate::types::WidgetId;
+    use ratatui::buffer::CellDiffOption;
+    use ratatui::layout::Rect;
+
+    fn tiny_png_bytes() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("encode tiny test PNG");
+        out
+    }
+
+    fn image() -> Image {
+        Image {
+            id: WidgetId::new("photo"),
+            source: ImageSource::Bytes(tiny_png_bytes()),
+            intrinsic_size: Some((4, 4)),
+            fit: ImageFit::Fill,
+            fallback_text: "[PHOTO]".into(),
+        }
+    }
+
+    const CELL_PX: (u16, u16) = (4, 6);
+    const BG: Color = Color::rgb(0, 0, 0);
+
+    /// Paint `image()` into `area` and finish the frame, running `overlay`
+    /// on the buffer in between (the paint that lands after the image).
+    fn frame(
+        buf: &mut Buffer,
+        area: Rect,
+        state: &mut SixelImageState,
+        overlay: impl FnOnce(&mut Buffer),
+    ) -> (bool, String) {
+        let painted = draw_image_sixel(buf, area, &image(), CELL_PX, BG, state);
+        overlay(buf);
+        finish_sixel_frame(buf, state);
+        let bytes = std::mem::take(&mut state.pending_writes);
+        (
+            painted,
+            String::from_utf8(bytes).expect("sixel bytes are ASCII"),
+        )
+    }
+
+    #[test]
+    fn first_frame_sends_the_image_at_its_top_left_cell_and_skips_its_cells() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 6));
+        let mut state = SixelImageState::new();
+        let (painted, out) = frame(&mut buf, Rect::new(2, 1, 3, 2), &mut state, |_| {});
+        assert!(painted);
+        assert!(
+            out.starts_with("\x1b7\x1b[2;3H\x1bP0;1;0q\"1;1;12;12"),
+            "{out:?}"
+        );
+        assert!(out.ends_with("\x1b\\\x1b8"), "{out:?}");
+        // Written as blanks this frame, ahead of the image drawn over them.
+        for y in 1..3 {
+            for x in 2..5 {
+                assert_eq!(
+                    buf[(x, y)].diff_option,
+                    CellDiffOption::AlwaysUpdate,
+                    "({x},{y})"
+                );
+                assert_eq!(buf[(x, y)].symbol(), " ");
+            }
+        }
+        assert_eq!(buf[(5, 1)].diff_option, CellDiffOption::None);
+    }
+
+    #[test]
+    fn cells_already_showing_the_image_are_skipped() {
+        let mut state = SixelImageState::new();
+        let area = Rect::new(2, 1, 3, 2);
+        frame(
+            &mut Buffer::empty(Rect::new(0, 0, 10, 6)),
+            area,
+            &mut state,
+            |_| {},
+        );
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 6));
+        frame(&mut buf, area, &mut state, |_| {});
+        for y in 1..3 {
+            for x in 2..5 {
+                assert_eq!(buf[(x, y)].diff_option, CellDiffOption::Skip, "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unchanged_placement_is_not_resent() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 6));
+        let mut state = SixelImageState::new();
+        let area = Rect::new(2, 1, 3, 2);
+        frame(&mut buf, area, &mut state, |_| {});
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 6));
+        let (painted, out) = frame(&mut buf, area, &mut state, |_| {});
+        assert!(painted);
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_moved_placement_is_resent_at_its_new_cell() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 6));
+        let mut state = SixelImageState::new();
+        frame(&mut buf, Rect::new(2, 1, 3, 2), &mut state, |_| {});
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 6));
+        let (_, out) = frame(&mut buf, Rect::new(2, 2, 3, 2), &mut state, |_| {});
+        assert!(out.starts_with("\x1b7\x1b[3;3H"), "{out:?}");
+    }
+
+    /// An overlay cell over the image keeps its own content, is not a skip
+    /// cell, and is left transparent in the re-sent image; when the overlay
+    /// goes away the image is sent again to repaint that cell.
+    #[test]
+    fn an_overlay_is_left_transparent_and_its_removal_resends_the_image() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 6));
+        let mut state = SixelImageState::new();
+        let area = Rect::new(0, 0, 2, 1);
+        let (_, full) = frame(&mut buf, area, &mut state, |_| {});
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 6));
+        let (_, covered) = frame(&mut buf, area, &mut state, |b| {
+            b[(1, 0)].set_symbol("M");
+        });
+        assert_eq!(buf[(1, 0)].symbol(), "M");
+        assert_eq!(buf[(1, 0)].diff_option, CellDiffOption::None);
+        // The still-visible cell already shows the image.
+        assert_eq!(buf[(0, 0)].diff_option, CellDiffOption::Skip);
+        // Only the left cell's four pixel columns are drawn.
+        assert!(covered.contains("#180!4~\x1b\\"), "{covered:?}");
+        assert!(full.contains("#180!8~\x1b\\"), "{full:?}");
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 6));
+        let (_, uncovered) = frame(&mut buf, area, &mut state, |_| {});
+        assert_eq!(uncovered, full);
+        // The uncovered cell is blanked, clearing the overlay's text, before
+        // the image is drawn over it again.
+        assert_eq!(buf[(1, 0)].diff_option, CellDiffOption::AlwaysUpdate);
+        assert_eq!(buf[(0, 0)].diff_option, CellDiffOption::Skip);
+    }
+
+    #[test]
+    fn a_fully_covered_image_sends_nothing() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 6));
+        let mut state = SixelImageState::new();
+        let (_, out) = frame(&mut buf, Rect::new(0, 0, 2, 1), &mut state, |b| {
+            b[(0, 0)].set_symbol("M");
+            b[(1, 0)].set_symbol("M");
+        });
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    /// The image never reaches the screen's last row, where sending it
+    /// could scroll the terminal.
+    #[test]
+    fn the_last_screen_row_is_never_placed() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 4));
+        let mut state = SixelImageState::new();
+        let (painted, _) = frame(&mut buf, Rect::new(0, 2, 3, 2), &mut state, |_| {});
+        assert!(painted);
+        assert_eq!(buf[(0, 2)].diff_option, CellDiffOption::AlwaysUpdate);
+        assert_eq!(buf[(0, 3)].diff_option, CellDiffOption::None);
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 4));
+        let (painted, _) = frame(&mut buf, Rect::new(0, 3, 3, 1), &mut state, |_| {});
+        assert!(!painted, "a placement only on the last row falls back");
+    }
+
+    #[test]
+    fn a_resized_screen_or_an_invalidate_resends_the_image() {
+        let mut state = SixelImageState::new();
+        let area = Rect::new(0, 0, 2, 1);
+        frame(
+            &mut Buffer::empty(Rect::new(0, 0, 10, 6)),
+            area,
+            &mut state,
+            |_| {},
+        );
+        let (_, out) = frame(
+            &mut Buffer::empty(Rect::new(0, 0, 12, 6)),
+            area,
+            &mut state,
+            |_| {},
+        );
+        assert!(!out.is_empty(), "a new buffer area re-sends");
+
+        state.invalidate();
+        let (_, out) = frame(
+            &mut Buffer::empty(Rect::new(0, 0, 12, 6)),
+            area,
+            &mut state,
+            |_| {},
+        );
+        assert!(!out.is_empty(), "an invalidate re-sends");
     }
 }

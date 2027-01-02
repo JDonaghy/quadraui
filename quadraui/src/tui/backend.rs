@@ -99,6 +99,17 @@ pub struct KittyGraphics {
     pub cell_px: (u16, u16),
 }
 
+/// Sixel image capability, returned by [`TuiBackend::sixel_graphics`]:
+/// the terminal accepts Sixel images and its cell pixel size is known, so
+/// an image can be scaled to whole cells. See `super::caps`'s module doc
+/// ("Sixel graphics") for the detection story.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SixelGraphics {
+    /// The pixel `(width, height)` of one terminal cell.
+    pub cell_px: (u16, u16),
+}
+
 /// TUI backend implementing [`crate::Backend`].
 ///
 /// Owns the persistent UI state the trait requires plus a transient
@@ -268,16 +279,21 @@ pub struct TuiBackend {
     /// [`super::caps::detect_kitty_graphics`]'s cheap environment
     /// heuristic at construction time, then overwritten by
     /// [`super::run::run`] via [`Self::set_kitty_graphics_supported`]
-    /// once it has [`super::caps::probe_kitty_graphics`]'s live answer
-    /// (or the `QUADRAUI_TUI_GRAPHICS` override) — same two-stage shape
+    /// once it has [`super::caps::choose_graphics_transport`]'s answer
+    /// — same two-stage shape
     /// as [`Self::kitty_keyboard`]. Deliberately **not** folded into
     /// [`crate::backend::BackendCaps`]: native backends always rasterise
     /// regardless, so there is nothing there for this TUI-only,
     /// runtime-detected fact to add — see `super::caps`'s module doc.
     kitty_graphics_supported: bool,
-    /// This session's measured terminal-cell pixel size for Kitty
-    /// graphics placement, independent of the `kitty_graphics_supported`
-    /// flag above — `None` until [`super::run::run`] resolves a real
+    /// Whether this session paints images through Sixel — the boolean
+    /// half of [`Self::sixel_graphics`]'s state. `false` at construction;
+    /// [`super::run::run`] sets it via [`Self::set_sixel_graphics_supported`]
+    /// when [`super::caps::choose_graphics_transport`] picks Sixel.
+    sixel_graphics_supported: bool,
+    /// This session's measured terminal-cell pixel size for image
+    /// placement (Kitty or Sixel), independent of the support flags
+    /// above — `None` until [`super::run::run`] resolves a real
     /// reading (`TIOCGWINSZ`, falling back to a live `CSI 16 t` query)
     /// via [`Self::set_kitty_graphics_cell_px`], and again on every raw
     /// `WindowResized` event, before debouncing (a font-size change
@@ -443,6 +459,7 @@ impl TuiBackend {
             underline_color_supported: super::caps::detect_underline_color_support(),
             fill_theme_background: true,
             kitty_graphics_supported: super::caps::detect_kitty_graphics(),
+            sixel_graphics_supported: false,
             kitty_graphics_cell_px: None,
             #[cfg(feature = "tui-images")]
             image_graphics: super::cell_surface::ImageGraphicsState::new(),
@@ -670,22 +687,43 @@ impl TuiBackend {
 
     /// Override the Kitty-graphics-support flag — see
     /// [`Self::kitty_graphics`]. [`super::run::run`] calls this once at
-    /// startup with [`super::caps::probe_kitty_graphics`]'s live answer
-    /// (or the `QUADRAUI_TUI_GRAPHICS` override), overwriting the
+    /// startup with [`super::caps::choose_graphics_transport`]'s answer,
+    /// overwriting the
     /// environment-only guess [`Self::new`] seeded it with. Also the hook
     /// a test uses to pin the value without a real terminal.
     pub fn set_kitty_graphics_supported(&mut self, supported: bool) {
         self.kitty_graphics_supported = supported;
     }
 
-    /// Override the measured Kitty-graphics cell pixel size — see
-    /// [`Self::kitty_graphics`]. [`super::run::run`] calls this once at
+    /// Override the measured cell pixel size both image transports place
+    /// through — see [`Self::kitty_graphics`] and [`Self::sixel_graphics`]. [`super::run::run`] calls this once at
     /// startup and again on every raw `WindowResized` event, before
     /// debouncing, mirroring [`Self::set_cell_pixel_size`]'s own resize
     /// handling. Also the hook a test uses to exercise the capability
     /// without a real terminal.
     pub fn set_kitty_graphics_cell_px(&mut self, cell_px: Option<(u16, u16)>) {
         self.kitty_graphics_cell_px = cell_px;
+    }
+
+    /// The Sixel image capability this session's terminal has — `Some`
+    /// only when [`Self::set_sixel_graphics_supported`] turned it on, a
+    /// cell pixel size is known ([`Self::set_kitty_graphics_cell_px`]),
+    /// and [`Self::kitty_graphics`] is `None`: Kitty wins when both are
+    /// available. See `super::caps`'s module doc ("Sixel graphics").
+    pub fn sixel_graphics(&self) -> Option<SixelGraphics> {
+        if !self.sixel_graphics_supported || self.kitty_graphics().is_some() {
+            return None;
+        }
+        self.kitty_graphics_cell_px
+            .map(|cell_px| SixelGraphics { cell_px })
+    }
+
+    /// Override the Sixel-support flag — see [`Self::sixel_graphics`].
+    /// [`super::run::run`] calls this once at startup with
+    /// [`super::caps::choose_graphics_transport`]'s answer; also the hook a
+    /// test uses to exercise the Sixel paint path without a real terminal.
+    pub fn set_sixel_graphics_supported(&mut self, supported: bool) {
+        self.sixel_graphics_supported = supported;
     }
 
     /// Whether this session's terminal correctly renders SGR 58
@@ -989,8 +1027,28 @@ impl TuiBackend {
         self.opaque_rect_index_at(buf, col, row).is_some()
     }
 
+    /// Resolve this frame's Sixel placements against the finished buffer
+    /// and queue the images the terminal needs re-sent — see
+    /// [`super::cell_surface::finish_sixel_frame`]. Called by
+    /// [`super::run::paint_frame`] once every overlay has painted, before
+    /// ratatui diffs the buffer. A no-op without the `tui-images` feature.
+    pub(crate) fn finish_sixel_frame(&mut self, buf: &mut ratatui::buffer::Buffer) {
+        #[cfg(feature = "tui-images")]
+        super::cell_surface::finish_sixel_frame(buf, &mut self.image_graphics.sixel);
+        #[cfg(not(feature = "tui-images"))]
+        let _ = buf;
+    }
+
+    /// Forget which Sixel images the terminal shows, so the next frame
+    /// re-sends them all. Called when the screen is cleared outside
+    /// ratatui's diff (a full repaint).
+    pub(crate) fn invalidate_sixel_images(&mut self) {
+        #[cfg(feature = "tui-images")]
+        self.image_graphics.sixel.invalidate();
+    }
+
     /// Drain this frame's queued Kitty-graphics transmit/placement/
-    /// delete escape bytes (see [`super::cell_surface::KittyImageState::pending_writes`]).
+    /// delete escape bytes, and any Sixel images (see [`super::cell_surface::KittyImageState::pending_writes`]).
     /// Called by [`super::run::flush_kitty_graphics_writes`] right after
     /// `terminal.draw` returns — raw APC bytes can't go through
     /// `ratatui::buffer::Buffer`'s cell grid, so they're queued here
@@ -999,7 +1057,9 @@ impl TuiBackend {
     pub(crate) fn take_pending_kitty_graphics_writes(&mut self) -> Vec<u8> {
         #[cfg(feature = "tui-images")]
         {
-            std::mem::take(&mut self.image_graphics.kitty.pending_writes)
+            let mut bytes = std::mem::take(&mut self.image_graphics.kitty.pending_writes);
+            bytes.append(&mut self.image_graphics.sixel.pending_writes);
+            bytes
         }
         #[cfg(not(feature = "tui-images"))]
         {
@@ -2778,6 +2838,7 @@ impl Backend for TuiBackend {
         let graphics = super::cell_surface::GraphicsChannel {
             state: &mut self.image_graphics,
             kitty_cell_px: self.kitty_graphics().map(|kg| kg.cell_px),
+            sixel_cell_px: self.sixel_graphics().map(|sg| sg.cell_px),
             background: self.current_theme.background,
         };
         let buf = self.current_frame_mut()?.buffer_mut();

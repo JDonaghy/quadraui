@@ -52,6 +52,10 @@ mod kitty_graphics;
 mod run;
 pub mod services;
 pub mod shell_runner;
+// Sixel byte encoding, the image transport for terminals without the
+// Kitty graphics protocol. Only the image paint path calls it.
+#[cfg(feature = "tui-images")]
+mod sixel;
 pub mod testing;
 pub mod text;
 // vt100/ANSI-byte-stream conformance observer — needs

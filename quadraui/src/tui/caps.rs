@@ -148,18 +148,18 @@
 //!    `GHOSTTY_RESOURCES_DIR`) for the two terminal families this crate
 //!    can name with high confidence: kitty itself and Ghostty. Unlike
 //!    [`detect_kitty_keyboard`] (a fallback for an *inconclusive* probe),
-//!    a positive answer here *skips* [`probe_kitty_graphics`]'s live round
+//!    a positive answer here *skips* [`probe_graphics`]'s live round
 //!    trip entirely — these terminals are already known-good, so paying
 //!    the up-to-2s wait on top of the kitty-keyboard and SGR-Pixels
 //!    probes' own buys nothing.
-//! 2. [`kitty_graphics_override_from`] — the `QUADRAUI_TUI_GRAPHICS`
-//!    environment override (`off` / `kitty`), checked by
+//! 2. [`graphics_override_from`] — the `QUADRAUI_TUI_GRAPHICS`
+//!    environment override (`off` / `kitty` / `sixel`), checked by
 //!    `super::run::setup_terminal` ahead of both the heuristic and the
 //!    probe and forcing the answer in either direction without touching
 //!    the terminal at all. Exists for a terminal this crate misdetects
 //!    either way, and for CI/test environments that want a deterministic
 //!    answer.
-//! 3. [`probe_kitty_graphics`] — the live, authoritative answer for every
+//! 3. [`probe_graphics`] — the live, authoritative answer for every
 //!    terminal the heuristic doesn't already recognise: writes a Kitty
 //!    graphics query action (`a=q`, which the protocol defines to never
 //!    display or allocate anything) immediately followed by a DA1
@@ -188,6 +188,20 @@
 //! dimension. No resolved pixel size collapses the capability to
 //! unsupported, regardless of what the heuristic/override/probe said —
 //! see [`crate::tui::backend::TuiBackend::kitty_graphics`]'s doc.
+//!
+//! ### Sixel graphics
+//!
+//! [`crate::tui::backend::TuiBackend::sixel_graphics`] reports the second
+//! image transport, for terminals with Sixel but no Kitty graphics
+//! (Windows Terminal 1.22+, foot, mlterm). Same two-stage shape:
+//! [`detect_sixel_graphics`] is the environment fast path, and the live
+//! answer comes from the *same* [`probe_graphics`] round trip — its DA1
+//! sentinel's reply lists attribute `4` when the terminal has Sixel
+//! ([`parse_da1_sixel_reply`]), so no second query is sent. The cell pixel
+//! size is resolved exactly as for Kitty, and the same multiplexer rule
+//! applies. [`choose_graphics_transport`] is the one place the transport is
+//! picked: the override, then Kitty, then Sixel, then the cell-grid
+//! fallback.
 
 use crate::backend::{ColorDepth, SystemTheme};
 
@@ -541,7 +555,7 @@ pub(crate) fn detect_underline_color_support_from(
 
 /// Environment-only Kitty-graphics-protocol heuristic — see the module
 /// doc's "Kitty graphics protocol" section for why a positive answer here
-/// skips [`probe_kitty_graphics`]'s live round trip entirely, rather than
+/// skips [`probe_graphics`]'s live round trip entirely, rather than
 /// merely backstopping it the way [`detect_kitty_keyboard`] backstops
 /// [`probe_kitty_keyboard`].
 pub fn detect_kitty_graphics() -> bool {
@@ -575,7 +589,7 @@ pub fn detect_kitty_graphics() -> bool {
 /// 3. `TERM_PROGRAM` exactly `ghostty`, or `GHOSTTY_RESOURCES_DIR` set ⇒
 ///    `true` — Ghostty sets both unconditionally.
 /// 4. Otherwise ⇒ `false`, the conservative fallback
-///    [`probe_kitty_graphics`]'s live round trip exists to answer for
+///    [`probe_graphics`]'s live round trip exists to answer for
 ///    instead.
 pub(crate) fn detect_kitty_graphics_from(getenv: impl Fn(&str) -> Option<String>) -> bool {
     if sgr_pixel_mouse_blocked_by_multiplexer_from(&getenv) {
@@ -598,47 +612,174 @@ pub(crate) fn detect_kitty_graphics_from(getenv: impl Fn(&str) -> Option<String>
     false
 }
 
-/// The `QUADRAUI_TUI_GRAPHICS` override real callers consult — see
-/// [`kitty_graphics_override_from`].
-pub(crate) fn kitty_graphics_override() -> Option<bool> {
-    kitty_graphics_override_from(|key| std::env::var(key).ok())
+/// A `QUADRAUI_TUI_GRAPHICS` value that forces the image transport —
+/// see [`graphics_override_from`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphicsOverride {
+    /// No graphics transport: every image takes the cell-grid fallback.
+    Off,
+    /// The Kitty graphics protocol.
+    Kitty,
+    /// Sixel.
+    Sixel,
 }
 
-/// Parse the `QUADRAUI_TUI_GRAPHICS` override: `off` forces
-/// [`crate::tui::backend::TuiBackend::kitty_graphics`] to `None`, `kitty`
-/// forces it supported (still subject to a usable cell pixel size — see
-/// the module doc). Any other value, or the variable being unset, is
-/// `None` here — "no opinion", not "off" — so
-/// `super::run::setup_terminal` falls through to the heuristic and live
-/// probe.
-pub(crate) fn kitty_graphics_override_from(
+/// The `QUADRAUI_TUI_GRAPHICS` override real callers consult — see
+/// [`graphics_override_from`].
+pub(crate) fn graphics_override() -> Option<GraphicsOverride> {
+    graphics_override_from(|key| std::env::var(key).ok())
+}
+
+/// Parse the `QUADRAUI_TUI_GRAPHICS` override: `off`, `kitty` or `sixel`
+/// forces [`choose_graphics_transport`]'s answer (a forced transport is
+/// still subject to a usable cell pixel size — see the module doc). Any
+/// other value, or the variable being unset, is `None` here — "no
+/// opinion", not "off" — so the choice falls through to the heuristics
+/// and the live probe.
+pub(crate) fn graphics_override_from(
     getenv: impl Fn(&str) -> Option<String>,
-) -> Option<bool> {
+) -> Option<GraphicsOverride> {
     match getenv("QUADRAUI_TUI_GRAPHICS").as_deref() {
-        Some("off") => Some(false),
-        Some("kitty") => Some(true),
+        Some("off") => Some(GraphicsOverride::Off),
+        Some("kitty") => Some(GraphicsOverride::Kitty),
+        Some("sixel") => Some(GraphicsOverride::Sixel),
         _ => None,
     }
 }
 
-/// The live, authoritative Kitty-graphics-protocol answer — see the
-/// module doc's "Kitty graphics protocol" section. Real terminal I/O
-/// (writes the graphics query + DA1 sentinel, blocks up to 2s for a
-/// reply): call this once at startup, not from a hot path or a test that
-/// doesn't want that latency.
+/// The image transport a TUI session paints real pixels through —
+/// [`choose_graphics_transport`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphicsTransport {
+    /// Kitty graphics protocol with Unicode placeholders.
+    Kitty,
+    /// Sixel images painted over their cells.
+    Sixel,
+}
+
+/// What one live graphics probe ([`probe_graphics`]) learned: whether the
+/// Kitty query was answered `OK`, and whether the DA1 reply advertised
+/// Sixel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct GraphicsProbe {
+    pub(crate) kitty: bool,
+    pub(crate) sixel: bool,
+}
+
+/// Choose this session's image transport, in one place: the override
+/// first, then the environment fast paths (Kitty before Sixel), then —
+/// unless a multiplexer that forwards neither protocol sits in between —
+/// the live `probe`, which runs at most once. Kitty wins over Sixel
+/// whenever both are available; `None` leaves images on the cell-grid
+/// fallback (half-block mosaic, or the image's `fallback_text`).
 ///
-/// Checks [`super::backend::stdin_hung_up`] first, on unix, for the
-/// identical reason [`probe_kitty_keyboard`]'s doc gives — except this
-/// probe resolves straight to `false` rather than falling back to
-/// [`detect_kitty_graphics`], matching [`probe_sgr_pixel_mouse`]'s
-/// asymmetry, not [`probe_kitty_keyboard`]'s.
-pub(crate) fn probe_kitty_graphics() -> bool {
-    if super::backend::stdin_hung_up() {
+/// Pure over its inputs so the ordering is testable without a terminal;
+/// `super::run::setup_terminal` passes the real heuristics and
+/// [`probe_graphics`].
+pub(crate) fn choose_graphics_transport(
+    forced: Option<GraphicsOverride>,
+    kitty_env: bool,
+    sixel_env: bool,
+    multiplexed: bool,
+    probe: impl FnOnce() -> GraphicsProbe,
+) -> Option<GraphicsTransport> {
+    match forced {
+        Some(GraphicsOverride::Off) => return None,
+        Some(GraphicsOverride::Kitty) => return Some(GraphicsTransport::Kitty),
+        Some(GraphicsOverride::Sixel) => return Some(GraphicsTransport::Sixel),
+        None => {}
+    }
+    if kitty_env {
+        return Some(GraphicsTransport::Kitty);
+    }
+    if sixel_env {
+        return Some(GraphicsTransport::Sixel);
+    }
+    if multiplexed {
+        return None;
+    }
+    let probed = probe();
+    if probed.kitty {
+        Some(GraphicsTransport::Kitty)
+    } else if probed.sixel {
+        Some(GraphicsTransport::Sixel)
+    } else {
+        None
+    }
+}
+
+/// Environment-only Sixel heuristic — see [`detect_sixel_graphics_from`].
+pub(crate) fn detect_sixel_graphics() -> bool {
+    detect_sixel_graphics_from(cfg!(windows), |key| std::env::var(key).ok())
+}
+
+/// The pure decision behind [`detect_sixel_graphics`]. A multiplexer
+/// ([`sgr_pixel_mouse_blocked_by_multiplexer_from`]) short-circuits to
+/// `false`, for the reason [`detect_kitty_graphics_from`] gives. Otherwise
+/// only terminals that support Sixel and not the Kitty graphics protocol:
+///
+/// 1. `TERM` starting with `foot` or `mlterm` ⇒ `true`.
+/// 2. On a Windows build, `WT_SESSION` set (Windows Terminal) ⇒ `true`:
+///    no raw-stdin probe exists off unix, so this is the only way a native
+///    Windows build finds Sixel. A unix build under Windows Terminal (WSL)
+///    leaves it to [`probe_graphics`], whose DA1 reply tells a Sixel-capable
+///    Windows Terminal (1.22+) from an older one.
+/// 3. Otherwise ⇒ `false`, for the live probe to answer.
+pub(crate) fn detect_sixel_graphics_from(
+    is_windows: bool,
+    getenv: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if sgr_pixel_mouse_blocked_by_multiplexer_from(&getenv) {
         return false;
     }
+    if let Some(term) = getenv("TERM") {
+        let term = term.to_ascii_lowercase();
+        if term.starts_with("foot") || term.starts_with("mlterm") {
+            return true;
+        }
+    }
+    is_windows && getenv("WT_SESSION").is_some_and(|v| !v.is_empty())
+}
+
+/// Classify the DA1 reply (`CSI ? <class> ; <attr> ; … c`) in a probe
+/// buffer: `true` when attribute `4` (Sixel graphics) is listed. The first
+/// parameter is the terminal's service class, not an attribute, so it is
+/// skipped (a VT132 answers `CSI ? 4 ; 6 c` and has no Sixel). A buffer
+/// with no complete, well-formed DA1 reply is `false`.
+pub(crate) fn parse_da1_sixel_reply(buf: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(buf);
+    let Some(start) = text.rfind("\x1b[?") else {
+        return false;
+    };
+    let after = &text[start + "\x1b[?".len()..];
+    let Some(end) = after.find('c') else {
+        return false;
+    };
+    let params = &after[..end];
+    if params.is_empty() || !params.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+        return false;
+    }
+    params.split(';').skip(1).any(|p| p == "4")
+}
+
+/// The live graphics probe: one round trip ([`query_kitty_graphics_probe`]:
+/// a Kitty graphics query followed by a DA1 sentinel) answers both
+/// protocols — the Kitty `OK` reply for Kitty, the DA1 reply's attribute
+/// list for Sixel. Real terminal I/O (blocks up to 2s for a reply): call
+/// it once at startup. Checks [`super::backend::stdin_hung_up`] first, on
+/// unix, for the reason [`probe_kitty_keyboard`]'s doc gives, and resolves
+/// to "neither" then or when the terminal never answers — never a
+/// heuristic guess, matching [`probe_sgr_pixel_mouse`]'s asymmetry.
+pub(crate) fn probe_graphics() -> GraphicsProbe {
+    if super::backend::stdin_hung_up() {
+        return GraphicsProbe::default();
+    }
     query_kitty_graphics_probe()
-        .map(|buf| parse_kitty_graphics_probe_reply(&buf))
-        .unwrap_or(false)
+        .map(|buf| GraphicsProbe {
+            kitty: parse_kitty_graphics_probe_reply(&buf),
+            sixel: parse_da1_sixel_reply(&buf),
+        })
+        .unwrap_or_default()
 }
 
 /// Write the Kitty graphics query (`a=q`, an action the protocol defines
@@ -1308,31 +1449,163 @@ mod tests {
         ])));
     }
 
-    // ── Kitty graphics override ──────────────────────────────────────────
+    // ── Graphics override ────────────────────────────────────────────────
 
     #[test]
-    fn graphics_override_off_forces_false() {
-        assert_eq!(
-            kitty_graphics_override_from(env(&[("QUADRAUI_TUI_GRAPHICS", "off")])),
-            Some(false)
-        );
-    }
-
-    #[test]
-    fn graphics_override_kitty_forces_true() {
-        assert_eq!(
-            kitty_graphics_override_from(env(&[("QUADRAUI_TUI_GRAPHICS", "kitty")])),
-            Some(true)
-        );
+    fn graphics_override_parses_each_forced_transport() {
+        let forced = |v| graphics_override_from(env(&[("QUADRAUI_TUI_GRAPHICS", v)]));
+        assert_eq!(forced("off"), Some(GraphicsOverride::Off));
+        assert_eq!(forced("kitty"), Some(GraphicsOverride::Kitty));
+        assert_eq!(forced("sixel"), Some(GraphicsOverride::Sixel));
     }
 
     #[test]
     fn graphics_override_unset_or_unrecognised_is_no_opinion() {
-        assert_eq!(kitty_graphics_override_from(env(&[])), None);
+        assert_eq!(graphics_override_from(env(&[])), None);
         assert_eq!(
-            kitty_graphics_override_from(env(&[("QUADRAUI_TUI_GRAPHICS", "nonsense")])),
+            graphics_override_from(env(&[("QUADRAUI_TUI_GRAPHICS", "nonsense")])),
             None
         );
+    }
+
+    // ── Sixel environment heuristic ──────────────────────────────────────
+
+    #[test]
+    fn foot_and_mlterm_are_detected_for_sixel() {
+        assert!(detect_sixel_graphics_from(false, env(&[("TERM", "foot")])));
+        assert!(detect_sixel_graphics_from(
+            false,
+            env(&[("TERM", "foot-extra")])
+        ));
+        assert!(detect_sixel_graphics_from(
+            false,
+            env(&[("TERM", "mlterm")])
+        ));
+        assert!(!detect_sixel_graphics_from(
+            false,
+            env(&[("TERM", "xterm-256color")])
+        ));
+    }
+
+    /// Windows Terminal is a fast-path positive only on a native Windows
+    /// build; under WSL the DA1 probe decides.
+    #[test]
+    fn windows_terminal_is_a_sixel_fast_path_only_on_windows() {
+        let wt = [("WT_SESSION", "0b1c-guid")];
+        assert!(detect_sixel_graphics_from(true, env(&wt)));
+        assert!(!detect_sixel_graphics_from(false, env(&wt)));
+        assert!(!detect_sixel_graphics_from(
+            true,
+            env(&[("WT_SESSION", "")])
+        ));
+    }
+
+    #[test]
+    fn sixel_terminal_inside_tmux_is_not_detected() {
+        assert!(!detect_sixel_graphics_from(
+            false,
+            env(&[("TMUX", "/tmp/tmux-1000/default,1,0"), ("TERM", "foot")])
+        ));
+    }
+
+    // ── DA1 Sixel reply parsing ──────────────────────────────────────────
+
+    /// Windows Terminal 1.22's DA1 reply lists attribute 4.
+    #[test]
+    fn da1_reply_listing_attribute_4_advertises_sixel() {
+        assert!(parse_da1_sixel_reply(
+            b"\x1b[?61;4;6;7;14;21;22;23;24;28;32;42c"
+        ));
+        assert!(parse_da1_sixel_reply(b"\x1b[?62;4c"));
+    }
+
+    #[test]
+    fn da1_reply_without_attribute_4_does_not_advertise_sixel() {
+        assert!(!parse_da1_sixel_reply(b"\x1b[?62;22c"));
+        assert!(!parse_da1_sixel_reply(b"\x1b[?1;2c"));
+        assert!(!parse_da1_sixel_reply(b"\x1b[?62;14;42c"));
+    }
+
+    /// A service class of 4 (VT132) is not the Sixel attribute.
+    #[test]
+    fn da1_service_class_4_is_not_the_sixel_attribute() {
+        assert!(!parse_da1_sixel_reply(b"\x1b[?4;6c"));
+    }
+
+    /// The DA1 reply that follows a Kitty graphics reply in the combined
+    /// probe buffer is still read.
+    #[test]
+    fn da1_reply_after_a_kitty_error_reply_is_read() {
+        assert!(parse_da1_sixel_reply(
+            b"\x1b_Gi=1;ENOTSUPPORTED\x1b\\\x1b[?64;4;22c"
+        ));
+    }
+
+    #[test]
+    fn garbage_or_truncated_da1_reply_is_not_sixel() {
+        assert!(!parse_da1_sixel_reply(b""));
+        assert!(!parse_da1_sixel_reply(b"\x1b[?62;4"));
+        assert!(!parse_da1_sixel_reply(b"\x1b[?62;x4c"));
+        assert!(!parse_da1_sixel_reply(b"\x1b[?c"));
+        assert!(!parse_da1_sixel_reply(b"4;4;4c"));
+        assert!(!parse_da1_sixel_reply(&[0xff, 0xfe, b'4', b'c']));
+    }
+
+    // ── Transport choice ─────────────────────────────────────────────────
+
+    fn probe_answers(kitty: bool, sixel: bool) -> impl FnOnce() -> GraphicsProbe {
+        move || GraphicsProbe { kitty, sixel }
+    }
+
+    fn unreachable_probe() -> GraphicsProbe {
+        panic!("the live probe must not run")
+    }
+
+    #[test]
+    fn override_forces_the_transport_without_probing() {
+        use GraphicsOverride as O;
+        use GraphicsTransport as T;
+        let choose = |o| choose_graphics_transport(Some(o), true, true, false, unreachable_probe);
+        assert_eq!(choose(O::Off), None);
+        assert_eq!(choose(O::Kitty), Some(T::Kitty));
+        assert_eq!(choose(O::Sixel), Some(T::Sixel));
+        // A forced transport holds even behind a multiplexer.
+        assert_eq!(
+            choose_graphics_transport(Some(O::Sixel), false, false, true, unreachable_probe),
+            Some(T::Sixel)
+        );
+    }
+
+    #[test]
+    fn environment_fast_paths_skip_the_probe_kitty_first() {
+        use GraphicsTransport as T;
+        assert_eq!(
+            choose_graphics_transport(None, true, true, false, unreachable_probe),
+            Some(T::Kitty)
+        );
+        assert_eq!(
+            choose_graphics_transport(None, false, true, false, unreachable_probe),
+            Some(T::Sixel)
+        );
+    }
+
+    #[test]
+    fn multiplexer_without_override_is_unsupported_without_probing() {
+        assert_eq!(
+            choose_graphics_transport(None, false, false, true, unreachable_probe),
+            None
+        );
+    }
+
+    #[test]
+    fn probe_prefers_kitty_then_sixel_then_fallback() {
+        use GraphicsTransport as T;
+        let choose =
+            |k, s| choose_graphics_transport(None, false, false, false, probe_answers(k, s));
+        assert_eq!(choose(true, true), Some(T::Kitty));
+        assert_eq!(choose(true, false), Some(T::Kitty));
+        assert_eq!(choose(false, true), Some(T::Sixel));
+        assert_eq!(choose(false, false), None);
     }
 
     // ── Kitty graphics probe-reply parsing ─────────────────────────────
@@ -1512,6 +1785,30 @@ mod proptests {
             bytes in prop::collection::vec(any::<u8>(), 0..200)
         ) {
             let _ = parse_kitty_graphics_probe_reply(&bytes);
+        }
+
+        /// The DA1 Sixel classifier reads the same untrusted buffer and
+        /// must not panic on any of it either.
+        #[test]
+        fn parse_da1_sixel_reply_never_panics(
+            bytes in prop::collection::vec(any::<u8>(), 0..200)
+        ) {
+            let _ = parse_da1_sixel_reply(&bytes);
+        }
+
+        /// A well-formed DA1 reply advertises Sixel exactly when an
+        /// attribute after the service class is `4`.
+        #[test]
+        fn parse_da1_sixel_reply_matches_the_attribute_list(
+            class in 1u16..100,
+            attrs in prop::collection::vec(0u16..50, 0..10)
+        ) {
+            let mut reply = format!("\x1b[?{class}");
+            for a in &attrs {
+                reply.push_str(&format!(";{a}"));
+            }
+            reply.push('c');
+            prop_assert_eq!(parse_da1_sixel_reply(reply.as_bytes()), attrs.contains(&4));
         }
 
         /// A well-formed graphics response whose message is exactly `OK`

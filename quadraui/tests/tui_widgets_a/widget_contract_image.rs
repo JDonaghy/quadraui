@@ -180,6 +180,58 @@ fn surface_widget_image_paints_kitty_placeholders_when_kitty_graphics_are_confir
     assert!(!driver.screen_contains("[LOGO]"), "{}", driver.screen());
 }
 
+/// On a Sixel terminal the image's cells are left blank for the Sixel
+/// pixels drawn over them — no placeholder glyphs, no half-block mosaic,
+/// no fallback text — and read as a blank gap.
+#[cfg(feature = "tui-images")]
+#[test]
+fn surface_widget_image_leaves_its_cells_blank_under_sixel_graphics() {
+    // Built without the helper's first render: ratatui never writes a skip
+    // cell, so whatever an earlier frame put there would stay on screen.
+    let mut driver = TuiDriver::new(
+        ImageApp {
+            image: logo("[LOGO]"),
+            events: Vec::new(),
+        },
+        COLS,
+        ROWS,
+    );
+    let (backend, _) = driver.parts_mut();
+    backend.set_color_depth(ColorDepth::TrueColor);
+    backend.set_kitty_graphics_supported(false);
+    backend.set_sixel_graphics_supported(true);
+    backend.set_kitty_graphics_cell_px(Some((8, 16)));
+    assert!(backend.sixel_graphics().is_some());
+    driver.render();
+    assert!(!driver.screen_contains("[LOGO]"), "{}", driver.screen());
+    for y in AREA.y as usize..(AREA.y + AREA.height) as usize {
+        let line: String = raw_row(&driver, y)
+            .chars()
+            .skip(AREA.x as usize)
+            .take(AREA.width as usize)
+            .collect();
+        assert!(!line.contains('▀'), "row {y}: {line:?}");
+        assert!(!line.contains('\u{10EEEE}'), "row {y}: {line:?}");
+    }
+}
+
+/// Kitty graphics win when a terminal has both transports.
+#[cfg(feature = "tui-images")]
+#[test]
+fn kitty_graphics_take_precedence_over_sixel() {
+    let mut driver = driver(logo("[LOGO]"), ColorDepth::TrueColor);
+    let (backend, _) = driver.parts_mut();
+    backend.set_kitty_graphics_supported(true);
+    backend.set_sixel_graphics_supported(true);
+    backend.set_kitty_graphics_cell_px(Some((8, 16)));
+    assert!(backend.sixel_graphics().is_none());
+    driver.render();
+    let first = raw_row(&driver, AREA.y as usize)
+        .chars()
+        .nth(AREA.x as usize);
+    assert_eq!(first, Some('\u{10EEEE}'), "{}", driver.screen());
+}
+
 #[test]
 fn clicking_an_image_is_routed_but_never_consumed() {
     let mut driver = driver(logo("[LOGO]"), ColorDepth::Indexed256);
