@@ -1484,6 +1484,72 @@ fn dyn_widget_hit(hit_map: &[PaintedHit], id: WidgetId) -> Option<(Rect, Rc<dyn 
     })
 }
 
+/// The id of the first enabled, leaf (no `submenu`) item on any
+/// [`quadraui::AppMenu`] painted this frame whose own
+/// [`quadraui::primitives::context_menu::ContextMenuItem::key_equivalent`]
+/// matches `key`/`modifiers` — walking every top-level menu's items and
+/// nested submenus, in order, across every painted `menu_bar` leaf.
+///
+/// Ctrl and Cmd both count as the accelerator's one "primary" modifier,
+/// folded together on every platform: an item written `"Ctrl+K"` fires on
+/// a real Cmd+K press too, and one written `"Cmd+K"` fires on a real
+/// Ctrl+K press — on macOS Cmd is the idiom a user actually presses, and
+/// elsewhere it's Ctrl, so an app need not special-case either to get the
+/// other for free. `shift`/`alt` still have to match exactly, and the
+/// binding has to parse ([`quadraui::accelerator::parse_binding`]) to be
+/// considered at all — an unparseable `key_equivalent` literal never
+/// matches, the same as it never registers as a real accelerator either.
+fn menu_key_equivalent_match(
+    hit_map: &[PaintedHit],
+    key: &Key,
+    modifiers: &Modifiers,
+) -> Option<WidgetId> {
+    fn find_in(
+        items: &[ContextMenuItem],
+        key_name: &str,
+        modifiers: &Modifiers,
+    ) -> Option<WidgetId> {
+        let pressed_primary = modifiers.ctrl || modifiers.cmd;
+        for item in items {
+            if let Some(sub) = &item.submenu {
+                if let Some(found) = find_in(sub, key_name, modifiers) {
+                    return Some(found);
+                }
+                continue;
+            }
+            let (Some(id), Some(accelerator)) = (item.id, &item.key_equivalent) else {
+                continue;
+            };
+            if item.disabled {
+                continue;
+            }
+            let Some(parsed) = quadraui::accelerator::parse_binding(&accelerator.binding) else {
+                continue;
+            };
+            let parsed_primary = parsed.modifiers.ctrl || parsed.modifiers.cmd;
+            if parsed_primary == pressed_primary
+                && parsed.modifiers.shift == modifiers.shift
+                && parsed.modifiers.alt == modifiers.alt
+                && parsed.key == key_name
+            {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    let key_name = quadraui::accelerator::key_to_binding_name(key);
+    hit_map.iter().find_map(|hit| {
+        let PaintedHit::Widget { widget, .. } = hit else {
+            return None;
+        };
+        let menu = widget.as_any().downcast_ref::<quadraui::AppMenu>()?;
+        menu.menus
+            .iter()
+            .find_map(|def| find_in(&def.items, &key_name, modifiers))
+    })
+}
+
 thread_local! {
     /// The [`WidgetStateOwner`] whose states the thread's runtime
     /// [`quadraui::WidgetStateStore`] holds right now; `0` for none.
@@ -3806,6 +3872,29 @@ impl InteractionEngine {
                     .merge(continue_or_tooltip_redraw(tooltip_dismissed));
             }
             widget_key_reaction = outcome.reaction;
+        }
+
+        // A `KeyPressed` nothing above claimed: if it matches a painted
+        // `menu_bar`'s own item `key_equivalent` (Ctrl and Cmd folded
+        // into one primary modifier — see [`menu_key_equivalent_match`]'s
+        // own doc), it activates that item exactly as a click would, the
+        // same [`UiEvent::MenuActivated`] a native install or the painted
+        // dropdown's own click already reports — so a binding that
+        // registers `on_activate` for a menu item never has to also
+        // hand-write a key-to-item lookup table of its own. Tried only
+        // after every focused widget above has had first claim on the
+        // key (a focused text field's own Ctrl+C never reaches here,
+        // since [`Self::dispatch_dyn_widget_key`] above already consumed
+        // or replaced it).
+        if let UiEvent::KeyPressed { key, modifiers, .. } = &event {
+            if let Some(item) = menu_key_equivalent_match(&self.hit_map.borrow(), key, modifiers) {
+                let replacement = UiEvent::MenuActivated(item);
+                let persisted = self.persist_widget_state(&replacement);
+                let reaction = sink.dispatch(&replacement, None);
+                return persisted
+                    .merge(reaction)
+                    .merge(continue_or_tooltip_redraw(tooltip_dismissed));
+            }
         }
 
         // A wheel `Scroll` over a [`crate::widget_kinds::WIDGET_KINDS`]
@@ -13404,6 +13493,196 @@ mod tests {
         assert!(
             !driver.app().menu.borrow().is_open(),
             "a press outside the bar and the dropdown closes it"
+        );
+    }
+
+    /// A reusable one-frame [`AppLogic`] pairing a `menu_bar` leaf (whose
+    /// one item carries a `key_equivalent`) with a `text_input` leaf, for
+    /// [`ctrl_or_cmd_plus_a_menu_items_key_equivalent_activates_it_while_closed`]
+    /// and
+    /// [`a_focused_text_inputs_own_shortcut_still_wins_over_a_menu_key_equivalent`]
+    /// below. The text input paints first, so one leading `Tab` focuses it
+    /// ahead of the bar.
+    struct MenuAccelLogic {
+        menu: quadraui::AppMenu,
+        engine: InteractionEngine,
+        sink: RefCell<RecordingSink>,
+    }
+
+    impl MenuAccelLogic {
+        fn new() -> Self {
+            use quadraui::accelerator::{Accelerator, AcceleratorId, AcceleratorScope, KeyBinding};
+            use quadraui::{AppMenu, ContextMenuItem, MenuDef};
+
+            let copy_row = ContextMenuItem {
+                id: Some(WidgetId::new("menu:edit:copy-row")),
+                label: StyledText::plain("Copy Row"),
+                key_equivalent: Some(Accelerator {
+                    id: AcceleratorId::new("menu:edit:copy-row:key_equivalent"),
+                    binding: KeyBinding::Literal("Ctrl+C".into()),
+                    scope: AcceleratorScope::Global,
+                    label: None,
+                }),
+                ..Default::default()
+            };
+            let save = ContextMenuItem {
+                id: Some(WidgetId::new("menu:file:save")),
+                label: StyledText::plain("Save"),
+                key_equivalent: Some(Accelerator {
+                    id: AcceleratorId::new("menu:file:save:key_equivalent"),
+                    binding: KeyBinding::Literal("Ctrl+S".into()),
+                    scope: AcceleratorScope::Global,
+                    label: None,
+                }),
+                ..Default::default()
+            };
+            let menu = AppMenu::new(
+                WidgetId::new("menubar:main"),
+                vec![
+                    MenuDef {
+                        id: WidgetId::new("menu:file"),
+                        label: "&File".into(),
+                        disabled: false,
+                        items: vec![save],
+                    },
+                    MenuDef {
+                        id: WidgetId::new("menu:edit"),
+                        label: "&Edit".into(),
+                        disabled: false,
+                        items: vec![copy_row],
+                    },
+                ],
+            );
+            Self {
+                menu,
+                engine: InteractionEngine::new(),
+                sink: RefCell::new(RecordingSink::default()),
+            }
+        }
+    }
+
+    impl AppLogic for MenuAccelLogic {
+        type AreaId = ();
+
+        fn render(&self, backend: &mut dyn Backend, _area: ()) {
+            let text_input = TextInput::new(WidgetId::new("ti:1")).with_lines(vec!["hi".into()]);
+            let tree = LayoutNode::Row(LayoutContainer::new(
+                vec![
+                    LayoutNode::Leaf(LayoutLeaf {
+                        id: "ti:1".into(),
+                        descriptor: LeafDescriptor::Widget {
+                            kind: "text_input",
+                            widget: Rc::new(text_input),
+                        },
+                    }),
+                    LayoutNode::Leaf(LayoutLeaf {
+                        id: "menubar:main".into(),
+                        descriptor: LeafDescriptor::Widget {
+                            kind: "menu_bar",
+                            widget: Rc::new(self.menu.clone()),
+                        },
+                    }),
+                ],
+                Spacing::default(),
+            ));
+            let viewport = backend.viewport();
+            let area = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let mut hits = Vec::new();
+            paint_layout(backend, area, &tree, &mut hits);
+            self.engine.set_hits(hits);
+        }
+
+        fn extra_tab_stops(&self, _area: ()) -> Vec<(WidgetId, Rect)> {
+            self.engine.tab_stops()
+        }
+
+        fn handle(&mut self, event: UiEvent, backend: &mut dyn Backend) -> Reaction {
+            self.engine
+                .handle(event, backend, &mut *self.sink.borrow_mut())
+        }
+    }
+
+    fn ctrl(key: char) -> UiEvent {
+        UiEvent::KeyPressed {
+            key: Key::Char(key),
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        }
+    }
+
+    fn cmd(key: char) -> UiEvent {
+        UiEvent::KeyPressed {
+            key: Key::Char(key),
+            modifiers: Modifiers {
+                cmd: true,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        }
+    }
+
+    /// A raw `Ctrl+<letter>` (or, folded the same way, `Cmd+<letter>`)
+    /// that matches a painted `menu_bar` item's own `key_equivalent`
+    /// activates it — the same [`UiEvent::MenuActivated`] a click on that
+    /// row reports — with no dropdown ever having to open, and regardless
+    /// of which of the two modifiers a real keyboard sent.
+    #[test]
+    fn ctrl_or_cmd_plus_a_menu_items_key_equivalent_activates_it_while_closed() {
+        let mut driver = TuiDriver::new(MenuAccelLogic::new(), 40, 5);
+        driver.render();
+        assert!(!driver.app().menu.is_open());
+
+        driver.dispatch(ctrl('s'));
+        assert!(
+            driver
+                .app()
+                .sink
+                .borrow()
+                .dispatched
+                .iter()
+                .any(|(event, _)| *event
+                    == UiEvent::MenuActivated(WidgetId::new("menu:file:save"))),
+            "Ctrl+S should activate the item whose key_equivalent is \"Ctrl+S\""
+        );
+        assert!(!driver.app().menu.is_open(), "the dropdown never opened");
+
+        driver.app().sink.borrow_mut().dispatched.clear();
+        driver.dispatch(cmd('s'));
+        assert!(
+            driver
+                .app()
+                .sink
+                .borrow()
+                .dispatched
+                .iter()
+                .any(|(event, _)| *event
+                    == UiEvent::MenuActivated(WidgetId::new("menu:file:save"))),
+            "Cmd+S folds onto the same \"Ctrl+S\" key_equivalent"
+        );
+    }
+
+    /// A focused `text_input` leaf's own Ctrl+C (copy) consumes the key
+    /// itself ([`crate::engine`]'s generic `DynWidget` key routing gives
+    /// the focused widget first claim) — it is never stolen by a menu
+    /// item whose own `key_equivalent` happens to be the same chord.
+    #[test]
+    fn a_focused_text_inputs_own_shortcut_still_wins_over_a_menu_key_equivalent() {
+        let mut driver = TuiDriver::new(MenuAccelLogic::new(), 40, 5);
+        driver.press_named(NamedKey::Tab); // the text input is the first tab stop
+        driver.app().sink.borrow_mut().dispatched.clear();
+
+        driver.dispatch(ctrl('c'));
+
+        let dispatched = &driver.app().sink.borrow().dispatched;
+        assert!(
+            !dispatched
+                .iter()
+                .any(|(event, _)| matches!(event, UiEvent::MenuActivated(_))),
+            "the focused text input's own Ctrl+C must win over the menu's \
+             \"Copy Row\" key_equivalent: {dispatched:?}"
         );
     }
 

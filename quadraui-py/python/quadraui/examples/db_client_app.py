@@ -151,16 +151,6 @@ EXPORT_PROGRESS_STEP_PCT = 10
 BENCHMARK_SECONDS = 1.0
 AI_THINKING_SECONDS = 1.0
 
-# Ctrl+letter shortcuts the menus advertise, mapped to the item each stands
-# for. A terminal never delivers a menu's key equivalent, so the app routes
-# these itself.
-CTRL_SHORTCUTS = {
-    "t": "menu:file:new-query",
-    "s": "menu:file:save",
-    "w": "menu:file:close-tab",
-    "b": "menu:view:toggle-sidebar",
-}
-
 # The toolbar's actions as (id, label): also the overflow menu's items.
 TOOLBAR_ACTIONS = [
     ("db:save", "Save"),
@@ -2141,10 +2131,6 @@ class DbClientApp:
         if not isinstance(event, dict):
             return False
 
-        if "KeyPressed" in event:
-            if self.on_shortcut(event["KeyPressed"]):
-                return True
-
         if "FilesDropped" in event:
             self.on_files_dropped(event["FilesDropped"]["paths"])
             return True
@@ -2181,21 +2167,6 @@ class DbClientApp:
             self.open_table_at_path(self.tree_cursor)
         else:
             return False
-        return True
-
-    def on_shortcut(self, key_event: Dict[str, Any]) -> bool:
-        """Ctrl+K and the menus' Ctrl+letter shortcuts."""
-        key, mods = key_event["key"], key_event.get("modifiers") or {}
-        char = key.get("Char") if isinstance(key, dict) else None
-        if not mods.get("ctrl") or char is None:
-            return False
-        if char == "k":
-            self.open_palette()
-            return True
-        item = CTRL_SHORTCUTS.get(char)
-        if item is None:
-            return False
-        self.on_menu_activate(item)
         return True
 
     def on_context_menu_item(self, item_id: str) -> None:

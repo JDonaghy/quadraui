@@ -2999,11 +2999,15 @@ def _key_equivalent_wire(value: Any, owner_id: Optional[str]) -> Any:
     unchanged, per this module's own doc on not re-validating a shape your
     type checker already knows.
 
-    This `Accelerator` is only a rendering hint on the item -- it is not
-    separately registered for global dispatch (`PlatformServices::
-    register_global_shortcut`/`UiEvent::Accelerator`); an app wanting the
-    same key to also work outside an open menu registers it as its own
-    accelerator elsewhere."""
+    Beyond the rendered hint, the runtime itself matches a raw key press
+    against this item's `key_equivalent` -- with Ctrl and Cmd folded into
+    one "primary" modifier, so `"Ctrl+K"` fires on a real Cmd+K press too,
+    and vice versa -- and activates the item the same way a click does
+    (`on_activate`), whenever no focused widget (a text field's own
+    Ctrl+C, say) claims the key first. This is separate from
+    `PlatformServices::register_global_shortcut`/`UiEvent::Accelerator`,
+    which an app still reaches for itself for a shortcut that has to work
+    with no menu involved at all."""
     if isinstance(value, dict):
         return value
     if isinstance(value, str):

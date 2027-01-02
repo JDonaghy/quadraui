@@ -3,9 +3,10 @@
 from these instead of a raw wire dict, with `on_activate(item_id)` firing
 from both the in-window dropdown's own activation and a native menu
 install's bare `MenuActivated` (the same event either one reports), the
-`key_equivalent` shortcut hint painting on the row, and the dropdown's own
-open/focus state round-tripping across renders with nothing in `view()`
-echoing it by hand.
+`key_equivalent` shortcut hint painting on the row and also activating its
+item on a raw Ctrl/Cmd key press with the dropdown closed, and the
+dropdown's own open/focus state round-tripping across renders with nothing
+in `view()` echoing it by hand.
 
 Run against a built wheel/extension, e.g.:
 
@@ -49,6 +50,19 @@ def test_renders_top_level_label_and_key_equivalent_hint_only_once_open():
     ui.assert_not_text("Save", "Ctrl+S")
     _open_first_menu(ui)
     ui.assert_text("Save", "Ctrl+S", "Quit")
+
+
+def test_a_raw_ctrl_s_or_cmd_s_folded_the_same_way_fires_on_activate_with_the_dropdown_closed():
+    received = []
+    ui = _ui(on_activate=received.append)
+    ui.assert_not_text("Save")
+    ui.press("s", ctrl=True)
+    assert received == ["menu:file:save"]
+    ui.assert_not_text("Save")  # the dropdown never opened
+
+    received.clear()
+    ui.press("s", meta=True)  # Cmd on macOS keyboards
+    assert received == ["menu:file:save"], "Cmd folds onto the same Ctrl+S key_equivalent"
 
 
 def test_f10_then_enter_opens_the_first_menu_and_choosing_an_item_activates_it():
