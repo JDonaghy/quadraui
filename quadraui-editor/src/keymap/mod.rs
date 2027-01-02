@@ -385,6 +385,21 @@ pub trait Keymap {
         let _ = ctx;
     }
 
+    /// This keymap's own current `shiftwidth`/`tabstop`/`expandtab` —
+    /// [`Self::apply_set_options`]'s own fields read back out, in the
+    /// same [`VimHostContext`] shape regardless of which keymap is
+    /// asked (`VsCodeKeymap`'s override maps its differently-named
+    /// `indent_size`/`tab_size`/`insert_spaces` back onto it). A host
+    /// building the [`crate::indent::IndentSettings`] a re-indent needs
+    /// reads this rather than keeping its own copy, so `:set sw=2`
+    /// changes what the next `=` does exactly as it already changes the
+    /// next `<<`/`>>`. The default is [`VimHostContext::default`]: a
+    /// keymap with no options of its own (none exist yet besides the two
+    /// adapters below) has nothing else to report.
+    fn indent_settings(&self) -> VimHostContext {
+        VimHostContext::default()
+    }
+
     /// Pushes `line` in as the `:` command line a host most recently ran
     /// through [`crate::ex::execute_line_with_registers`] (its own
     /// [`crate::ex::ExState::last_command_line`]) — vim's own `:`
@@ -582,6 +597,15 @@ impl Keymap for VsCodeKeymap {
         self.ctx.indent_size = ctx.shiftwidth;
         self.ctx.tab_size = ctx.tabstop;
         self.ctx.insert_spaces = ctx.expandtab;
+    }
+
+    /// [`Self::apply_set_options`]'s own mapping, read back the other way.
+    fn indent_settings(&self) -> VimHostContext {
+        let mut ctx = VimHostContext::default();
+        ctx.shiftwidth = self.ctx.indent_size;
+        ctx.tabstop = self.ctx.tab_size;
+        ctx.expandtab = self.ctx.insert_spaces;
+        ctx
     }
 
     fn sync_folds(&mut self, folds: &crate::view::folds::FoldSnapshot) {
@@ -901,6 +925,12 @@ impl Keymap for VimKeymap {
         self.ctx.autoindent = ctx.autoindent;
     }
 
+    /// [`Self::ctx`] is already a [`VimHostContext`], so unlike
+    /// [`VsCodeKeymap`]'s own override this needs no field mapping.
+    fn indent_settings(&self) -> VimHostContext {
+        self.ctx.clone()
+    }
+
     fn sync_last_ex_command(&mut self, line: Option<&str>) {
         self.last_ex_command = line.map(str::to_string);
     }
@@ -1064,6 +1094,31 @@ mod tests {
             &mut regs,
         );
         assert_eq!(regs.get_register('"'), None);
+    }
+
+    /// [`Keymap::indent_settings`] reads back exactly what
+    /// [`Keymap::apply_set_options`] just wrote in, through each
+    /// adapter's own field mapping.
+    #[test]
+    fn indent_settings_round_trips_through_apply_set_options_on_both_keymaps() {
+        let mut ctx = VimHostContext::default();
+        ctx.shiftwidth = 3;
+        ctx.tabstop = 5;
+        ctx.expandtab = true;
+
+        let mut vim = VimKeymap::new(VimHostContext::default());
+        vim.apply_set_options(&ctx);
+        let vim_settings = vim.indent_settings();
+        assert_eq!(vim_settings.shiftwidth, 3);
+        assert_eq!(vim_settings.tabstop, 5);
+        assert!(vim_settings.expandtab);
+
+        let mut vscode = VsCodeKeymap::new(VsCodeHostContext::default());
+        vscode.apply_set_options(&ctx);
+        let vscode_settings = vscode.indent_settings();
+        assert_eq!(vscode_settings.shiftwidth, 3);
+        assert_eq!(vscode_settings.tabstop, 5);
+        assert!(vscode_settings.expandtab);
     }
 
     /// Both adapters answer [`Keymap::last_key_outcome`] through their own

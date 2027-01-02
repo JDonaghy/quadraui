@@ -720,8 +720,9 @@ window \"quadraui\" [focused]
 
 /// A find/replace panel and a drop overlay both capture as
 /// `OwnedContent::Opaque`, which carries no payload, so the tree names
-/// each surface from the role and label its own `a11y_info` reports and
-/// stops there rather than dropping it.
+/// each surface from the role and label its own `a11y_info` reports, and
+/// nests whatever its own `a11y_children` reports (the panel's query
+/// input) rather than dropping it.
 #[test]
 fn payload_less_overlays_still_appear_in_the_tree() {
     let (hit_regions, _input_width) =
@@ -765,6 +766,7 @@ fn payload_less_overlays_still_appear_in_the_tree() {
         "\
 window \"quadraui\" [focused]
   form \"Find and replace\"
+    text_input \"Find\" [value=\"needle\"]
   presentation \"Drop overlay\"",
     );
 }

@@ -176,6 +176,8 @@
 //! assert!(check_frame_order(&[Rung::Palette, Rung::Editor]).is_err());
 //! ```
 
+use std::collections::HashMap;
+
 use crate::backend::DrawsPrimitives;
 use crate::event::Rect;
 use crate::primitive::DynWidget;
@@ -1079,10 +1081,13 @@ pub struct OwnedNode {
     /// decorative primitives have no widget id here, matching that
     /// method's exclusions).
     pub widget_id: Option<WidgetId>,
-    /// Accessibility sidecar data for this node. Always `None` when
-    /// produced by [`OwnedFrame::from_layout`] — no primitive today
-    /// carries [`crate::a11y::A11yInfo`] to capture — but present on the
-    /// type so a consumer can attach it after the fact.
+    /// Accessibility sidecar data for this node. [`OwnedFrame::from_layout`]
+    /// sets this for a [`Surface::Widget`] whose content captured as
+    /// [`OwnedContent::Opaque`] (its own [`crate::a11y::A11yPrimitive::a11y_info`]
+    /// — see [`OwnedFrame::opaque_children_of`] for that same widget's
+    /// children, kept separately since this field carries no list of its
+    /// own); `None` for every other surface, and always overridable by a
+    /// consumer attaching its own afterwards.
     pub a11y: Option<crate::a11y::A11yInfo>,
     /// The captured primitive content.
     pub content: OwnedContent,
@@ -1173,6 +1178,27 @@ pub(crate) fn record_captured_frame(backend: &mut dyn Backend, build: impl FnOnc
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct OwnedFrame {
     nodes: Vec<OwnedNode>,
+    /// Every identified [`Surface::Widget`] whose content could not be
+    /// captured into a concrete [`OwnedContent`] variant
+    /// ([`DynWidget::capture`] answered [`OwnedContent::Opaque`] —
+    /// [`crate::Container`]'s own case, since `Box<dyn DynWidget>` can't
+    /// implement `serde::Serialize`), keyed by widget id, holding that
+    /// widget's own [`crate::a11y::A11yPrimitive::a11y_children`] —
+    /// already recursively nested for a `Container` of `Container`s,
+    /// since `Container::a11y_children` calls each child's own
+    /// `a11y_children` in turn. `from_layout`'s only writer; read back by
+    /// [`Self::opaque_children_of`] (`crate::a11y::tree`'s own `build_tree`
+    /// call site) so the a11y tree shows a captured `Container`'s real
+    /// nested roles/ids rather than the bare `OwnedContent::Opaque`
+    /// fallback's empty children. Not a field on [`OwnedNode`]: that type
+    /// is public with public fields and not `#[non_exhaustive]`, so a
+    /// new field there would be a breaking change for every downstream
+    /// struct literal; this sidecar map keeps `OwnedFrame`'s own private
+    /// field free to grow. `#[serde(default)]` so a payload serialized by
+    /// a version before this field existed still deserializes, with an
+    /// empty map (no opaque-children info) rather than a hard error.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    opaque_children: HashMap<WidgetId, Vec<crate::a11y::A11yChild>>,
 }
 
 impl OwnedFrame {
@@ -1186,6 +1212,7 @@ impl OwnedFrame {
     /// result is independent of it and can be serialized, persisted, or
     /// sent across a process/wire boundary.
     pub fn from_layout(layout: &ScreenLayout) -> Self {
+        let mut opaque_children = HashMap::new();
         let nodes = layout
             .surfaces
             .iter()
@@ -1194,9 +1221,17 @@ impl OwnedFrame {
                 let (rect, widget_id, content) = capture_surface(surface);
                 // A widget whose content cannot be captured still describes
                 // itself to the accessibility tree through its own
-                // `A11yPrimitive` impl.
+                // `A11yPrimitive` impl — including its own children, kept
+                // in `opaque_children` since `OwnedNode::a11y` has nowhere
+                // to carry them (see that field's own doc).
                 let a11y = match (surface, &content) {
                     (Surface::Widget { widget, .. }, OwnedContent::Opaque) => {
+                        if let Some(&id) = widget_id.as_ref() {
+                            let children = widget.a11y_children();
+                            if !children.is_empty() {
+                                opaque_children.insert(id, children);
+                            }
+                        }
                         Some(widget.a11y_info())
                     }
                     _ => None,
@@ -1210,7 +1245,24 @@ impl OwnedFrame {
                 }
             })
             .collect();
-        Self { nodes }
+        Self {
+            nodes,
+            opaque_children,
+        }
+    }
+
+    /// `id`'s own captured [`crate::a11y::A11yChild`]s, when `id` named
+    /// an [`OwnedContent::Opaque`] [`Surface::Widget`] with a non-empty
+    /// [`crate::a11y::A11yPrimitive::a11y_children`] at capture time —
+    /// see [`Self::opaque_children`]'s own field doc. Empty otherwise,
+    /// including for every other [`OwnedContent`] variant (those derive
+    /// their children straight from the captured primitive itself,
+    /// `crate::a11y::tree::describe`'s `Described::from_primitive` arm).
+    pub fn opaque_children_of(&self, id: &WidgetId) -> &[crate::a11y::A11yChild] {
+        self.opaque_children
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// The captured nodes, in the same back-to-front order they were
@@ -2569,6 +2621,23 @@ mod tests {
                 id: Some(list.id)
             },
             "a captured Surface::Widget(ListView) must hit-test identically to the live layout"
+        );
+    }
+
+    /// A JSON payload with no `opaque_children` key at all — exactly what
+    /// a version of this crate before that field existed would have
+    /// written — must still deserialize into an [`OwnedFrame`], with that
+    /// field defaulting to empty, rather than fail with "missing field
+    /// `opaque_children`". Additive-only: an old payload must keep
+    /// reading under a new library version.
+    #[test]
+    fn owned_frame_without_opaque_children_key_still_deserializes() {
+        let restored: OwnedFrame =
+            serde_json::from_str(r#"{"nodes":[]}"#).expect("OwnedFrame deserializes");
+        assert!(restored.nodes().is_empty());
+        assert_eq!(
+            restored.opaque_children_of(&WidgetId::new("anything")),
+            &[] as &[crate::a11y::A11yChild]
         );
     }
 

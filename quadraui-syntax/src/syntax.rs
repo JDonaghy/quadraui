@@ -1122,6 +1122,92 @@ impl Syntax {
         fold_range_in_tree(tree, self.language, line, point)
     }
 
+    /// Whether this `Syntax`'s language uses leading whitespace itself to
+    /// carry structure (Python, YAML —
+    /// [`language::SyntaxLanguage::preserves_indent_depth`]), so a
+    /// re-indenter (`quadraui_editor`'s own, behind `EditorWidget`'s `=`)
+    /// must never change a line's depth, only which characters express it.
+    pub fn preserves_indent_depth(&self) -> bool {
+        self.language.preserves_indent_depth()
+    }
+
+    /// Per-line indent depth for every line in `start_line..=end_line`,
+    /// each entry `Some(depth)` (in indent levels, not columns — the
+    /// caller multiplies by its own `'shiftwidth'`) or `None` for a line
+    /// inside a multi-line string/comment/fenced-code-block that starts
+    /// on an earlier line, which a re-indenter leaves untouched rather
+    /// than reflow. Returns `None` for the whole range when this language
+    /// has no [`language::SyntaxLanguage::indent_node_kinds`] table,
+    /// nothing has parsed yet, the tree is stale, or the smallest node
+    /// spanning the whole range itself contains a parse error — a
+    /// re-indenter falls back to its own bracket heuristic rather than
+    /// trust a broken parse to mean anything.
+    ///
+    /// Walks from the smallest node at each line's first non-blank column
+    /// up through its ancestors, counting one level per enclosing
+    /// [`language::SyntaxLanguage::indent_node_kinds`] container that
+    /// starts on an earlier line — except the innermost one a line's own
+    /// leading token happens to *close* (its own span ending exactly
+    /// where that container's does), so a line that is only a closing
+    /// delimiter (`}`, `)`, `]`, `</div>`) lands back at its opener's own
+    /// depth instead of one deeper.
+    pub fn indent_depths(&self, start_line: usize, end_line: usize) -> Option<Vec<Option<usize>>> {
+        let kinds = self.language.indent_node_kinds();
+        if kinds.is_empty() || self.is_stale() {
+            return None;
+        }
+        let tree = self.last_tree.as_ref()?;
+        let text = self.last_text.as_deref().unwrap_or("");
+        let start_point = line_start_point(text, start_line)?;
+        let end_point = line_end_point(text, end_line)?;
+        let span = tree
+            .root_node()
+            .descendant_for_point_range(start_point, end_point)?;
+        if span.has_error() {
+            return None;
+        }
+        Some(
+            (start_line..=end_line)
+                .map(|line| indent_depth_at_line(tree, kinds, text, line))
+                .collect(),
+        )
+    }
+
+    /// Which lines in `start_line..=end_line` sit inside a multi-line
+    /// string/comment/fenced-code-block that started on an earlier line —
+    /// for a depth-preserving language ([`Self::preserves_indent_depth`]),
+    /// whose own [`Self::indent_depths`] has no container table to report
+    /// the same thing through (Python/YAML indent by whitespace alone, not
+    /// nested containers). `None` under the same conditions
+    /// [`Self::indent_depths`] falls back for: nothing parsed yet, a stale
+    /// tree, or a parse error touching the range.
+    pub fn opaque_content_lines(&self, start_line: usize, end_line: usize) -> Option<Vec<bool>> {
+        if self.is_stale() {
+            return None;
+        }
+        let tree = self.last_tree.as_ref()?;
+        let text = self.last_text.as_deref().unwrap_or("");
+        let start_point = line_start_point(text, start_line)?;
+        let end_point = line_end_point(text, end_line)?;
+        let span = tree
+            .root_node()
+            .descendant_for_point_range(start_point, end_point)?;
+        if span.has_error() {
+            return None;
+        }
+        Some(
+            (start_line..=end_line)
+                .map(|line| {
+                    line_first_non_blank_point(text, line).is_some_and(|point| {
+                        tree.root_node()
+                            .descendant_for_point_range(point, point)
+                            .is_some_and(|leaf| is_opaque_ancestor(leaf, line))
+                    })
+                })
+                .collect(),
+        )
+    }
+
     /// A [`FoldTree`] over this `Syntax`'s current parse tree, or `None`
     /// before any parse. Cheap: a tree-sitter `Tree` clone shares the
     /// original's nodes, so a caller can keep one across a call that
@@ -1591,11 +1677,94 @@ fn fold_range_in_tree(
     None
 }
 
-fn line_end_point(text: &str, line: usize) -> Option<Point> {
+/// [`Syntax::indent_depths`]'s own per-line depth: the count of enclosing
+/// [`language::SyntaxLanguage::indent_node_kinds`] containers that open
+/// strictly before `line`, except the one (if any) whose own span ends
+/// exactly where the leaf at `line`'s first non-blank column does — that
+/// container is the one this line itself closes, so it contributes the
+/// closing line's indent unchanged rather than one level deeper. `None`
+/// when `line` is blank (nothing to report; [`Syntax::indent_depths`]'s
+/// own caller never re-indents a blank line anyway) or sits inside a
+/// multi-line string/comment/fenced-code-block that started on an
+/// earlier line, which a re-indenter must leave alone.
+fn indent_depth_at_line(tree: &Tree, kinds: &[&str], text: &str, line: usize) -> Option<usize> {
+    let point = line_first_non_blank_point(text, line)?;
+    let leaf = tree.root_node().descendant_for_point_range(point, point)?;
+    if is_opaque_ancestor(leaf, line) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut cur = leaf;
+    while let Some(parent) = cur.parent() {
+        if parent.start_position().row < line
+            && kinds.contains(&parent.kind())
+            && cur.end_byte() != parent.end_byte()
+        {
+            depth += 1;
+        }
+        cur = parent;
+    }
+    Some(depth)
+}
+
+/// Whether `leaf` (the node at some line's first non-blank column) sits
+/// inside a string/comment/fenced-code-block/heredoc ancestor that started
+/// before `line` — multi-line opaque content a re-indenter must never
+/// reflow the inside of. Matched by kind substring rather than an exact
+/// list per grammar (`string_literal`, `raw_string_literal`,
+/// `line_comment`, `block_comment`, `comment`, `heredoc_body`,
+/// `heredoc_content`, …) since every grammar this crate supports already
+/// names its own opaque-content nodes with one of these words.
+fn is_opaque_ancestor(leaf: tree_sitter::Node, line: usize) -> bool {
+    let mut probe = Some(leaf);
+    while let Some(n) = probe {
+        if n.start_position().row < line {
+            let kind = n.kind();
+            if kind.contains("string")
+                || kind.contains("comment")
+                || kind.contains("code_block")
+                || kind.contains("heredoc")
+            {
+                return true;
+            }
+        }
+        probe = n.parent();
+    }
+    false
+}
+
+/// The byte offset where `line` begins — `None` when `line` is past the
+/// end of `text` (fewer than `line` newlines in it). Shared by
+/// [`line_first_non_blank_point`], [`line_start_point`] and
+/// [`line_end_point`], which each only need a different offset *within*
+/// that line.
+fn line_byte_start(text: &str, line: usize) -> Option<usize> {
     let mut line_start = 0;
     for _ in 0..line {
         line_start += text[line_start..].find('\n')? + 1;
     }
+    Some(line_start)
+}
+
+/// The [`Point`] of `line`'s first non-whitespace character, or `None`
+/// for a line that is blank (or past the end of `text`).
+fn line_first_non_blank_point(text: &str, line: usize) -> Option<Point> {
+    let line_start = line_byte_start(text, line)?;
+    let rest = &text[line_start..];
+    let line_text = &rest[..rest.find('\n').unwrap_or(rest.len())];
+    let offset = line_text.find(|c: char| !c.is_whitespace())?;
+    Some(Point::new(line, offset))
+}
+
+/// The [`Point`] at the very start of `line` — `None` when `line` is past
+/// the end of `text`, the same bound [`line_end_point`] checks.
+fn line_start_point(text: &str, line: usize) -> Option<Point> {
+    line_byte_start(text, line)?;
+    Some(Point::new(line, 0))
+}
+
+fn line_end_point(text: &str, line: usize) -> Option<Point> {
+    let line_start = line_byte_start(text, line)?;
     let line_end = text[line_start..]
         .find('\n')
         .map_or(text.len(), |i| line_start + i);
@@ -2960,6 +3129,173 @@ mod tests {
         // Nor does an empty, two-line block — the closing brace sits
         // right under the header with nothing in between.
         assert_eq!(syntax.fold_range_at(2), None);
+    }
+
+    #[test]
+    fn indent_depths_rust_nested_blocks() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
+        let text = "fn outer() {\n    fn inner() {\n        stmt;\n    }\n}\n";
+        syntax.reparse(text);
+        // Lines: 0 "fn outer() {", 1 "    fn inner() {", 2 "        stmt;",
+        // 3 "    }", 4 "}".
+        let depths = syntax.indent_depths(0, 4).expect("rust has a table");
+        assert_eq!(
+            depths,
+            vec![Some(0), Some(1), Some(2), Some(1), Some(0)],
+            "a nested block's closing brace lands back at its opener's depth"
+        );
+    }
+
+    #[test]
+    fn indent_depths_none_when_the_language_has_no_table() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Bash);
+        syntax.reparse("echo hi\n");
+        assert_eq!(syntax.indent_depths(0, 0), None);
+    }
+
+    #[test]
+    fn indent_depths_falls_back_on_a_parse_error_in_range() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
+        // An unterminated block: tree-sitter marks this subtree erroneous.
+        syntax.reparse("fn outer() {\n    let x = (;\n");
+        assert_eq!(syntax.indent_depths(0, 1), None);
+    }
+
+    #[test]
+    fn indent_depths_leaves_a_multiline_string_untouched() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
+        let text = "fn f() {\n    let s = \"line one\nline two\";\n}\n";
+        syntax.reparse(text);
+        let depths = syntax.indent_depths(0, 3).expect("rust has a table");
+        // Line 2 is the second half of the string literal that started on
+        // line 1 — left alone (`None`) rather than reflowed to depth 1.
+        assert_eq!(depths[2], None);
+    }
+
+    #[test]
+    fn indent_depths_rust_match_arms_stay_one_level_under_the_match() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
+        let text = "fn f(x: i32) {\n    match x {\n        0 => \"zero\",\n        _ => \"other\",\n    }\n}\n";
+        syntax.reparse(text);
+        let depths = syntax.indent_depths(0, 5).expect("rust has a table");
+        // Lines: 0 "fn f...{", 1 "    match x {", 2/3 the arms, 4 "    }",
+        // 5 "}". A correctly indented `match` must not get flattened back
+        // out to the `match` line's own depth.
+        assert_eq!(
+            depths,
+            vec![Some(0), Some(1), Some(2), Some(2), Some(1), Some(0)],
+            "match arms indent one level deeper than the match block itself"
+        );
+    }
+
+    #[test]
+    fn indent_depths_rust_struct_literal_fields_stay_nested() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
+        let text = "fn f() {\n    let p = Point {\n        x: 1,\n        y: 2,\n    };\n}\n";
+        syntax.reparse(text);
+        let depths = syntax.indent_depths(0, 5).expect("rust has a table");
+        assert_eq!(
+            depths,
+            vec![Some(0), Some(1), Some(2), Some(2), Some(1), Some(0)],
+            "a multi-line struct literal's fields nest under it"
+        );
+    }
+
+    #[test]
+    fn indent_depths_rust_multiline_call_arguments_stay_nested() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
+        let text = "fn f() {\n    println!(\n        \"{}\",\n        1\n    );\n}\n";
+        syntax.reparse(text);
+        let depths = syntax.indent_depths(0, 5).expect("rust has a table");
+        assert_eq!(
+            depths,
+            vec![Some(0), Some(1), Some(2), Some(2), Some(1), Some(0)],
+            "a multi-line macro/call's arguments (inside its `token_tree`/\
+             `arguments`) nest under the call itself"
+        );
+    }
+
+    #[test]
+    fn indent_depths_c_struct_fields_stay_nested() {
+        let mut syntax = unbudgeted(SyntaxLanguage::C);
+        let text = "struct Point {\n    int x;\n    int y;\n};\n";
+        syntax.reparse(text);
+        let depths = syntax.indent_depths(0, 3).expect("c has a table");
+        assert_eq!(
+            depths,
+            vec![Some(0), Some(1), Some(1), Some(0)],
+            "a C struct's fields (`field_declaration_list`) nest under it"
+        );
+    }
+
+    #[test]
+    fn indent_depths_javascript_switch_cases_stay_nested() {
+        let mut syntax = unbudgeted(SyntaxLanguage::JavaScript);
+        let text =
+            "function f(x) {\n    switch (x) {\n        case 0:\n            break;\n    }\n}\n";
+        syntax.reparse(text);
+        let depths = syntax.indent_depths(0, 5).expect("javascript has a table");
+        assert_eq!(
+            depths,
+            vec![Some(0), Some(1), Some(2), Some(2), Some(1), Some(0)],
+            "a switch's cases and their own statements (both direct \
+             children of `switch_case`, which isn't itself a container) \
+             nest one level under the switch (`switch_body`)"
+        );
+    }
+
+    #[test]
+    fn opaque_content_lines_flags_a_python_triple_quoted_strings_continuation() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Python);
+        let text = "def f():\n    s = \"\"\"line one\n    line two\n    \"\"\"\n    return s\n";
+        syntax.reparse(text);
+        let opaque = syntax
+            .opaque_content_lines(0, 4)
+            .expect("python has a tree");
+        assert_eq!(
+            opaque,
+            vec![false, false, true, true, false],
+            "only the string's own continuation lines are opaque, not the \
+             line it starts on or the `return` after it"
+        );
+    }
+
+    #[test]
+    fn opaque_content_lines_flags_a_markdown_fenced_code_blocks_continuation() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Markdown);
+        let text = "# Title\n\n```\n  code one\n  code two\n```\n\nafter\n";
+        syntax.reparse(text);
+        let opaque = syntax
+            .opaque_content_lines(0, 7)
+            .expect("markdown has a tree");
+        assert_eq!(
+            opaque,
+            vec![false, false, false, true, true, true, false, false],
+            "a fenced code block's contents (and its own closing \
+             delimiter) are opaque; the heading and the text after the \
+             block are not"
+        );
+    }
+
+    #[test]
+    fn opaque_content_lines_flags_a_bash_heredocs_continuation() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Bash);
+        let text = "cat <<EOF\n  line one\n  line two\nEOF\necho done\n";
+        syntax.reparse(text);
+        let opaque = syntax.opaque_content_lines(0, 4).expect("bash has a tree");
+        assert_eq!(
+            opaque,
+            vec![false, true, true, true, false],
+            "a heredoc's body and its own terminator line are opaque; the \
+             command that opens it and anything after it are not"
+        );
+    }
+
+    #[test]
+    fn preserves_indent_depth_is_true_only_for_python_and_yaml() {
+        assert!(unbudgeted(SyntaxLanguage::Python).preserves_indent_depth());
+        assert!(unbudgeted(SyntaxLanguage::Yaml).preserves_indent_depth());
+        assert!(!unbudgeted(SyntaxLanguage::Rust).preserves_indent_depth());
     }
 
     #[test]

@@ -764,6 +764,16 @@ mod tui {
             "a double-click on the action never opens the row: {:?}",
             driver.app().events
         );
+        assert_eq!(
+            driver.app().events.last(),
+            Some(&TreeEvent::RowAction {
+                path: vec![0],
+                action_id: "pin".to_string(),
+            }),
+            "the press the runtime folded into a double-click still fires \
+             RowAction instead of being dropped: {:?}",
+            driver.app().events
+        );
     }
 
     #[test]

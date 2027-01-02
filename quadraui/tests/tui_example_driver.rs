@@ -17105,6 +17105,52 @@ fn editor_widget_vscode_ctrl_shift_bracket_folds_the_block_and_down_keeps_it_fol
     assert!(!driver.screen_contains("println!"), "{}", driver.screen());
 }
 
+/// On a US keyboard layout, a GTK host derives [`Key::Char`] from the
+/// shifted keyval, so `Ctrl+Shift+[`/`Ctrl+Shift+]` arrive as `{`/`}`
+/// rather than `[`/`]`. The VS Code fold/unfold chord accepts both forms.
+#[test]
+fn editor_widget_vscode_ctrl_shift_brace_folds_and_unfolds_the_block() {
+    let mut driver = TuiDriver::new(
+        quadraui::app::Run::new(editor_widget_ex::EditorDemo::with_startup_keymap("vscode")),
+        60,
+        12,
+    );
+    focus_editor(&mut driver);
+    driver.press_named(NamedKey::Down);
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Char('{'),
+        modifiers: Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    });
+    assert!(
+        !driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(!driver.screen_contains("println!"), "{}", driver.screen());
+    assert!(driver.screen_contains("fn main"), "{}", driver.screen());
+
+    driver.dispatch(UiEvent::KeyPressed {
+        key: Key::Char('}'),
+        modifiers: Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    });
+    assert!(
+        driver.screen_contains("let greeting"),
+        "{}",
+        driver.screen()
+    );
+    assert!(driver.screen_contains("println!"), "{}", driver.screen());
+}
+
 /// `zM` closes every fold on the view, even one `zo` left open; `zR`
 /// opens every one of them back up — Vim's own "close/open the lot"
 /// regardless of which `z` command defined or opened each one.
@@ -19405,6 +19451,38 @@ fn tree_row_actions_demo_shows_a_row_s_action_only_once_hovered() {
     assert!(!driver.app().is_pinned(1), "no other row was touched");
 }
 
+/// Two left presses on the same row's pin button inside the runtime's
+/// double-click window: the first arrives as `MouseDown`, the second as
+/// the synthesised `DoubleClick` — `TuiDriver::double_click` reproduces
+/// exactly that second-press delivery with no wall-clock dependence. Both
+/// must report `RowAction` (pin, then unpin), and neither selects the row;
+/// `widget_contract_tree.rs`'s
+/// `double_clicking_an_action_is_not_a_row_double_click` covers the
+/// row-double-click/activation half, which this demo's own event log
+/// can't distinguish from "ignored".
+#[test]
+fn tree_row_actions_demo_double_click_on_action_reports_two_row_actions() {
+    let mut driver = TuiDriver::new(TreeRowActionsDemo::new(), 40, 10);
+    let (_, main_y) = driver.find("main.rs").expect("main.rs visible");
+    driver.mouse_move(5.0, main_y);
+    let (pin_x, pin_y) = driver.find("PIN").expect("main.rs's pin button painted");
+
+    driver.click(pin_x, pin_y);
+    assert!(driver.app().is_pinned(0), "the first press pins main.rs");
+
+    driver.double_click(pin_x, pin_y);
+    assert!(
+        !driver.app().is_pinned(0),
+        "the folded second press still reports RowAction and unpins main.rs, \
+         rather than being swallowed as a row double-click"
+    );
+    assert_eq!(
+        driver.app().selected(),
+        None,
+        "neither press on the action button selected or activated the row"
+    );
+}
+
 /// `v` switches every row's action to `Always`-shown, painting every
 /// row's pin button with no hover or selection needed.
 #[test]
@@ -19426,4 +19504,45 @@ fn tree_row_actions_demo_v_shows_every_row_s_action() {
             "{label}'s row shows its pin button with Always visibility"
         );
     }
+}
+
+/// A label exactly as wide as its row has no room to spare for an
+/// `OnHover` action's column — it paints in full only while that column
+/// isn't reserved (unhovered), and truncates the moment hovering reserves
+/// it. An `Always` action's row truncates either way.
+#[test]
+fn tree_row_actions_demo_on_hover_action_reclaims_its_column_unhovered() {
+    // `Cargo.toml` (10 cells) plus the row's 2-cell indent exactly fills a
+    // 12-column tree area, leaving no room for the `OnHover` pin button's
+    // 3-cell "PIN" fallback — the label only fits unhovered, once the
+    // button's column isn't reserved.
+    let mut driver = TuiDriver::new(TreeRowActionsDemo::new(), 12, 10);
+    assert!(
+        driver.screen_contains("Cargo.toml"),
+        "unhovered, the label fills the row with no action column reserved:\n{}",
+        driver.screen()
+    );
+
+    let (_, y) = driver.find("Cargo.toml").expect("Cargo.toml visible");
+    driver.mouse_move(5.0, y);
+    assert!(
+        !driver.screen_contains("Cargo.toml"),
+        "hovering reserves the pin button's column and truncates the label:\n{}",
+        driver.screen()
+    );
+    assert!(
+        driver.screen_contains("PIN"),
+        "the pin button paints once its row is hovered:\n{}",
+        driver.screen()
+    );
+
+    // `Always` visibility reserves the action's column — and truncates
+    // the same label — whether or not the row is hovered.
+    let mut always = TuiDriver::new(TreeRowActionsDemo::new(), 12, 10);
+    always.type_char('v');
+    assert!(
+        !always.screen_contains("Cargo.toml"),
+        "an `Always` action truncates the label even unhovered:\n{}",
+        always.screen()
+    );
 }

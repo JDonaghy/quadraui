@@ -70,6 +70,12 @@ impl TreeRowActionsDemo {
         self.pinned.contains(&idx)
     }
 
+    /// The row selected by a row click (not a pin button press), for test
+    /// assertions.
+    pub fn selected(&self) -> Option<&TreePath> {
+        self.selected.as_ref()
+    }
+
     fn visibility(&self) -> RowActionVisibility {
         if self.always_shown {
             RowActionVisibility::Always

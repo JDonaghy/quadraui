@@ -113,4 +113,4 @@ mod visual;
 pub use engine::{
     default_autoindent, default_display_width, HostContext, HostHooks, Mode, VimEngine, VisualKind,
 };
-pub use operator_shift_join::shift_lines_buffer;
+pub use operator_shift_join::{build_indent, leading_indent_of, shift_lines_buffer};
