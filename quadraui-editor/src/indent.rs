@@ -59,13 +59,16 @@ pub struct IndentSettings {
 /// parameter (no `Syntax` attached, or its own call fell back) switches to
 /// [`bracket_depths`]'s own heuristic instead.
 ///
-/// `opaque`, independently, flags lines to skip for a [`preserve_depth`]
-/// language that has no `depth_plan` of its own to report them through
-/// (Python/YAML don't nest by container, so
-/// [`quadraui_syntax::Syntax::indent_depths`] never has a table for them;
+/// `opaque`, independently, flags lines to skip whenever `depth_plan` is
+/// `None`: a [`preserve_depth`] language with no container table of its
+/// own to report them through (Python/YAML don't nest by container, so
+/// [`quadraui_syntax::Syntax::indent_depths`] never has a table for them),
+/// but also a language with a container table whose tree is stale,
+/// unparsed, or has a parse error in range, and anything the `syntax`
+/// feature leaves with no attached [`quadraui_syntax::Syntax`] at all.
 /// [`quadraui_syntax::Syntax::opaque_content_lines`] is what a caller
-/// reads this from instead). Ignored once `depth_plan` is `Some`, since
-/// that already carries its own per-line skip.
+/// reads this from. Ignored once `depth_plan` is `Some`, since that
+/// already carries its own per-line skip.
 pub fn reindent_lines<B: TextBuffer>(
     buf: &mut B,
     start_line: usize,
@@ -94,21 +97,24 @@ pub fn reindent_lines<B: TextBuffer>(
         if text.trim().is_empty() {
             continue;
         }
-        if let Some(plan) = depth_plan {
-            if plan.get(offset).copied().flatten().is_none() {
+        // `depth` is only read when `preserve_depth` doesn't already
+        // override `new_cols` below, but the `continue`-on-skip branches
+        // above it apply either way: a `depth_plan` entry of `None` or an
+        // `opaque`-flagged line (no `depth_plan` of its own) both mean
+        // "leave this line untouched", for `preserve_depth` too.
+        let depth = if let Some(plan) = depth_plan {
+            let Some(depth) = plan.get(offset).copied().flatten() else {
+                continue;
+            };
+            depth
+        } else {
+            if opaque.is_some_and(|o| o.get(offset).copied().unwrap_or(false)) {
                 continue;
             }
-        } else if opaque.is_some_and(|o| o.get(offset).copied().unwrap_or(false)) {
-            continue;
-        }
-        let (cur_cols, cur_chars) = leading_indent_of(text, ts);
-        let new_cols = if preserve_depth {
-            cur_cols
-        } else if let Some(plan) = depth_plan {
-            plan[offset].unwrap() * sw
-        } else {
-            fallback.as_ref().unwrap()[offset] * sw
+            fallback.as_ref().map_or(0, |f| f[offset])
         };
+        let (cur_cols, cur_chars) = leading_indent_of(text, ts);
+        let new_cols = if preserve_depth { cur_cols } else { depth * sw };
         let new_indent = build_indent(new_cols, ts, settings.expandtab);
         let current_indent: String = text.chars().take(cur_chars).collect();
         if current_indent == new_indent {

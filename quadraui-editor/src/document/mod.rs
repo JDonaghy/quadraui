@@ -740,8 +740,15 @@ impl Document {
         #[cfg(not(feature = "syntax"))]
         let depth_plan: Option<Vec<Option<usize>>> = None;
 
+        // Any line whose depth doesn't come from a container-tree plan —
+        // `preserve_depth`'s whitespace-significant languages, but also a
+        // language with no `indent_node_kinds` table, an as-yet-unparsed
+        // or stale tree, or a parse error in range — falls through to the
+        // bracket-depth fallback below, so it needs the same opaque mask
+        // `preserve_depth` gets: otherwise that fallback reflows the
+        // inside of a multi-line string, heredoc or fenced code block.
         #[cfg(feature = "syntax")]
-        let opaque = if preserve_depth {
+        let opaque = if preserve_depth || depth_plan.is_none() {
             self.syntax
                 .as_ref()
                 .and_then(|s| s.opaque_content_lines(start_line, end_line))
@@ -2462,6 +2469,42 @@ mod tests {
             doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Yaml));
             assert!(doc.reindent_lines(0, 1, &settings(2)));
             assert_eq!(doc.text(), "a:\n  b: 1\n");
+        }
+
+        #[cfg(feature = "syntax")]
+        #[test]
+        fn markdown_fenced_code_block_is_left_untouched_by_the_bracket_fallback() {
+            use quadraui_syntax::{Syntax, SyntaxLanguage};
+            // Markdown has no `indent_node_kinds` table, so `indent_depths`
+            // returns `None` and this falls all the way through to the
+            // bracket-depth fallback — which must not reflow the fence's
+            // own contents just because it contains brackets.
+            let mut doc = Document::from_text(
+                "# Title\n\n```\nlet x = { y };\n  let z = 1;\n```\n",
+                UndoKind::Linear,
+            );
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Markdown));
+            let last = doc.line_count() - 1;
+            let before = doc.text();
+            assert!(!doc.reindent_lines(0, last, &settings(2)));
+            assert_eq!(doc.text(), before, "fenced code content stays verbatim");
+        }
+
+        #[cfg(feature = "syntax")]
+        #[test]
+        fn bash_heredoc_body_is_left_untouched_by_the_bracket_fallback() {
+            use quadraui_syntax::{Syntax, SyntaxLanguage};
+            // Bash has no `indent_node_kinds` table either, so this also
+            // exercises the bracket fallback with an opaque mask.
+            let mut doc = Document::from_text(
+                "cat <<EOF\n  line {one}\n  line two\nEOF\necho done\n",
+                UndoKind::Linear,
+            );
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Bash));
+            let last = doc.line_count() - 1;
+            let before = doc.text();
+            assert!(!doc.reindent_lines(0, last, &settings(2)));
+            assert_eq!(doc.text(), before, "heredoc body stays verbatim");
         }
 
         #[cfg(feature = "syntax")]
