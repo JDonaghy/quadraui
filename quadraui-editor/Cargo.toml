@@ -56,7 +56,8 @@ toml = "0.9"
 proptest = "1"
 # `indent`'s own tests exercise `Document::reindent_lines` against every
 # grammar the issue it closes names (Rust, JavaScript, C, JSON, HTML,
-# Python, YAML) — widened here, dev-only, from the `[dependencies]` entry
+# Python, YAML, Markdown, Bash) — widened here, dev-only, from the
+# `[dependencies]` entry
 # above's deliberately `rust`-only default (a consumer enabling `syntax`
 # gets just `rust` unless it asks for more itself; Cargo unions features
 # across `[dependencies]`/`[dev-dependencies]` for the same path, so this
@@ -70,6 +71,8 @@ quadraui-syntax = { version = "0.2.1", path = "../quadraui-syntax", default-feat
     "html",
     "python",
     "yaml",
+    "markdown",
+    "bash",
 ] }
 # `benches/wrap_scaling_bench.rs` -- same version/feature choice as
 # `quadraui/Cargo.toml`'s own criterion dev-dependency, for the same

@@ -434,20 +434,56 @@ impl SyntaxLanguage {
                 "declaration_list",
                 "field_declaration_list",
                 "enum_variant_list",
+                "match_block",
+                "field_initializer_list",
+                "arguments",
+                "parameters",
+                "token_tree",
+                "use_list",
             ],
             #[cfg(feature = "javascript")]
-            Self::JavaScript => &["statement_block", "object", "array", "class_body"],
+            Self::JavaScript => &[
+                "statement_block",
+                "object",
+                "array",
+                "class_body",
+                "switch_body",
+                "arguments",
+                "formal_parameters",
+            ],
             #[cfg(feature = "typescript")]
-            Self::TypeScript => &["statement_block", "object", "array", "class_body"],
+            Self::TypeScript => &[
+                "statement_block",
+                "object",
+                "array",
+                "class_body",
+                "switch_body",
+                "arguments",
+                "formal_parameters",
+            ],
             #[cfg(feature = "typescript")]
-            Self::TypeScriptReact => &["statement_block", "object", "array", "class_body"],
+            Self::TypeScriptReact => &[
+                "statement_block",
+                "object",
+                "array",
+                "class_body",
+                "switch_body",
+                "arguments",
+                "formal_parameters",
+            ],
             #[cfg(feature = "c")]
-            Self::C => &["compound_statement", "initializer_list"],
+            Self::C => &[
+                "compound_statement",
+                "initializer_list",
+                "field_declaration_list",
+                "enumerator_list",
+            ],
             #[cfg(feature = "cpp")]
             Self::Cpp => &[
                 "compound_statement",
                 "field_declaration_list",
                 "initializer_list",
+                "enumerator_list",
             ],
             #[cfg(feature = "json")]
             Self::Json => &["object", "array"],

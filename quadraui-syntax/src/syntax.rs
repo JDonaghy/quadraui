@@ -1708,18 +1708,23 @@ fn indent_depth_at_line(tree: &Tree, kinds: &[&str], text: &str, line: usize) ->
 }
 
 /// Whether `leaf` (the node at some line's first non-blank column) sits
-/// inside a string/comment/fenced-code-block ancestor that started before
-/// `line` — multi-line opaque content a re-indenter must never reflow the
-/// inside of. Matched by kind substring rather than an exact list per
-/// grammar (`string_literal`, `raw_string_literal`, `line_comment`,
-/// `block_comment`, `comment`, …) since every grammar this crate supports
-/// already names its own opaque-content nodes with one of these words.
+/// inside a string/comment/fenced-code-block/heredoc ancestor that started
+/// before `line` — multi-line opaque content a re-indenter must never
+/// reflow the inside of. Matched by kind substring rather than an exact
+/// list per grammar (`string_literal`, `raw_string_literal`,
+/// `line_comment`, `block_comment`, `comment`, `heredoc_body`,
+/// `heredoc_content`, …) since every grammar this crate supports already
+/// names its own opaque-content nodes with one of these words.
 fn is_opaque_ancestor(leaf: tree_sitter::Node, line: usize) -> bool {
     let mut probe = Some(leaf);
     while let Some(n) = probe {
         if n.start_position().row < line {
             let kind = n.kind();
-            if kind.contains("string") || kind.contains("comment") || kind.contains("code_block") {
+            if kind.contains("string")
+                || kind.contains("comment")
+                || kind.contains("code_block")
+                || kind.contains("heredoc")
+            {
                 return true;
             }
         }
@@ -1728,13 +1733,23 @@ fn is_opaque_ancestor(leaf: tree_sitter::Node, line: usize) -> bool {
     false
 }
 
-/// The [`Point`] of `line`'s first non-whitespace character, or `None`
-/// for a line that is blank (or past the end of `text`).
-fn line_first_non_blank_point(text: &str, line: usize) -> Option<Point> {
+/// The byte offset where `line` begins — `None` when `line` is past the
+/// end of `text` (fewer than `line` newlines in it). Shared by
+/// [`line_first_non_blank_point`], [`line_start_point`] and
+/// [`line_end_point`], which each only need a different offset *within*
+/// that line.
+fn line_byte_start(text: &str, line: usize) -> Option<usize> {
     let mut line_start = 0;
     for _ in 0..line {
         line_start += text[line_start..].find('\n')? + 1;
     }
+    Some(line_start)
+}
+
+/// The [`Point`] of `line`'s first non-whitespace character, or `None`
+/// for a line that is blank (or past the end of `text`).
+fn line_first_non_blank_point(text: &str, line: usize) -> Option<Point> {
+    let line_start = line_byte_start(text, line)?;
     let rest = &text[line_start..];
     let line_text = &rest[..rest.find('\n').unwrap_or(rest.len())];
     let offset = line_text.find(|c: char| !c.is_whitespace())?;
@@ -1744,18 +1759,12 @@ fn line_first_non_blank_point(text: &str, line: usize) -> Option<Point> {
 /// The [`Point`] at the very start of `line` — `None` when `line` is past
 /// the end of `text`, the same bound [`line_end_point`] checks.
 fn line_start_point(text: &str, line: usize) -> Option<Point> {
-    let mut line_start = 0;
-    for _ in 0..line {
-        line_start += text[line_start..].find('\n')? + 1;
-    }
+    line_byte_start(text, line)?;
     Some(Point::new(line, 0))
 }
 
 fn line_end_point(text: &str, line: usize) -> Option<Point> {
-    let mut line_start = 0;
-    for _ in 0..line {
-        line_start += text[line_start..].find('\n')? + 1;
-    }
+    let line_start = line_byte_start(text, line)?;
     let line_end = text[line_start..]
         .find('\n')
         .map_or(text.len(), |i| line_start + i);
@@ -3164,6 +3173,78 @@ mod tests {
     }
 
     #[test]
+    fn indent_depths_rust_match_arms_stay_one_level_under_the_match() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
+        let text = "fn f(x: i32) {\n    match x {\n        0 => \"zero\",\n        _ => \"other\",\n    }\n}\n";
+        syntax.reparse(text);
+        let depths = syntax.indent_depths(0, 5).expect("rust has a table");
+        // Lines: 0 "fn f...{", 1 "    match x {", 2/3 the arms, 4 "    }",
+        // 5 "}". A correctly indented `match` must not get flattened back
+        // out to the `match` line's own depth.
+        assert_eq!(
+            depths,
+            vec![Some(0), Some(1), Some(2), Some(2), Some(1), Some(0)],
+            "match arms indent one level deeper than the match block itself"
+        );
+    }
+
+    #[test]
+    fn indent_depths_rust_struct_literal_fields_stay_nested() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
+        let text = "fn f() {\n    let p = Point {\n        x: 1,\n        y: 2,\n    };\n}\n";
+        syntax.reparse(text);
+        let depths = syntax.indent_depths(0, 5).expect("rust has a table");
+        assert_eq!(
+            depths,
+            vec![Some(0), Some(1), Some(2), Some(2), Some(1), Some(0)],
+            "a multi-line struct literal's fields nest under it"
+        );
+    }
+
+    #[test]
+    fn indent_depths_rust_multiline_call_arguments_stay_nested() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Rust);
+        let text = "fn f() {\n    println!(\n        \"{}\",\n        1\n    );\n}\n";
+        syntax.reparse(text);
+        let depths = syntax.indent_depths(0, 5).expect("rust has a table");
+        assert_eq!(
+            depths,
+            vec![Some(0), Some(1), Some(2), Some(2), Some(1), Some(0)],
+            "a multi-line macro/call's arguments (inside its `token_tree`/\
+             `arguments`) nest under the call itself"
+        );
+    }
+
+    #[test]
+    fn indent_depths_c_struct_fields_stay_nested() {
+        let mut syntax = unbudgeted(SyntaxLanguage::C);
+        let text = "struct Point {\n    int x;\n    int y;\n};\n";
+        syntax.reparse(text);
+        let depths = syntax.indent_depths(0, 3).expect("c has a table");
+        assert_eq!(
+            depths,
+            vec![Some(0), Some(1), Some(1), Some(0)],
+            "a C struct's fields (`field_declaration_list`) nest under it"
+        );
+    }
+
+    #[test]
+    fn indent_depths_javascript_switch_cases_stay_nested() {
+        let mut syntax = unbudgeted(SyntaxLanguage::JavaScript);
+        let text =
+            "function f(x) {\n    switch (x) {\n        case 0:\n            break;\n    }\n}\n";
+        syntax.reparse(text);
+        let depths = syntax.indent_depths(0, 5).expect("javascript has a table");
+        assert_eq!(
+            depths,
+            vec![Some(0), Some(1), Some(2), Some(2), Some(1), Some(0)],
+            "a switch's cases and their own statements (both direct \
+             children of `switch_case`, which isn't itself a container) \
+             nest one level under the switch (`switch_body`)"
+        );
+    }
+
+    #[test]
     fn opaque_content_lines_flags_a_python_triple_quoted_strings_continuation() {
         let mut syntax = unbudgeted(SyntaxLanguage::Python);
         let text = "def f():\n    s = \"\"\"line one\n    line two\n    \"\"\"\n    return s\n";
@@ -3176,6 +3257,37 @@ mod tests {
             vec![false, false, true, true, false],
             "only the string's own continuation lines are opaque, not the \
              line it starts on or the `return` after it"
+        );
+    }
+
+    #[test]
+    fn opaque_content_lines_flags_a_markdown_fenced_code_blocks_continuation() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Markdown);
+        let text = "# Title\n\n```\n  code one\n  code two\n```\n\nafter\n";
+        syntax.reparse(text);
+        let opaque = syntax
+            .opaque_content_lines(0, 7)
+            .expect("markdown has a tree");
+        assert_eq!(
+            opaque,
+            vec![false, false, false, true, true, true, false, false],
+            "a fenced code block's contents (and its own closing \
+             delimiter) are opaque; the heading and the text after the \
+             block are not"
+        );
+    }
+
+    #[test]
+    fn opaque_content_lines_flags_a_bash_heredocs_continuation() {
+        let mut syntax = unbudgeted(SyntaxLanguage::Bash);
+        let text = "cat <<EOF\n  line one\n  line two\nEOF\necho done\n";
+        syntax.reparse(text);
+        let opaque = syntax.opaque_content_lines(0, 4).expect("bash has a tree");
+        assert_eq!(
+            opaque,
+            vec![false, true, true, true, false],
+            "a heredoc's body and its own terminator line are opaque; the \
+             command that opens it and anything after it are not"
         );
     }
 
