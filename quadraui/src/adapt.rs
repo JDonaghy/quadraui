@@ -338,8 +338,8 @@ mod tests {
             candidate(10.0, Some(8.0), Priority::LOW),
         ];
         // Natural = 21. Both collapsed = 17. Neither alone is enough to
-        // hit 15, so both must collapse before either can be asked to
-        // shed; once both collapse they already fit at 15.
+        // hit 17, so both must collapse before either can be asked to
+        // shed; once both collapse they already fit at 17.
         let report = adapt(&candidates, 17.0, 1.0, Overflow::Menu);
         assert_eq!(
             report.states,

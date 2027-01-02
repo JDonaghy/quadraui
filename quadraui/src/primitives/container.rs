@@ -51,8 +51,9 @@ use crate::interactive::{
     EventCx, FocusPolicy, FocusSpec, Interactive, Never, PointerKind, RoutedEvent, WidgetAction,
 };
 use crate::layout::stack::{
-    quantise_margin_horizontal, quantise_margin_vertical, quantise_spacing_horizontal,
-    quantise_spacing_vertical, stack_rects, Spacing, StackChild, StackStyle,
+    quantise_horizontal, quantise_margin_horizontal, quantise_margin_vertical,
+    quantise_spacing_horizontal, quantise_spacing_vertical, quantise_vertical, stack_rects,
+    Spacing, StackChild, StackStyle,
 };
 use crate::layout::{resolve_grid_tracks, GridTrack, NaturalSize};
 use crate::paint_surface::PaintSurface;
@@ -752,10 +753,14 @@ impl Container {
                     .unwrap_or(0.0);
                 let mut candidate = AdaptCandidate::new(natural, child.priority);
                 if let Some(floor) = child.floor {
+                    // A floor is a size constraint like `Fixed`/`min`/`max`,
+                    // not a gap: round it up the same way `stacked_child_rects`
+                    // rounds up a `SectionSize::Fixed`, so the report and the
+                    // rects agree on exactly how much room it needs.
                     let floor = if horizontal {
-                        quantise_spacing_horizontal(floor, ctx.char_width)
+                        quantise_horizontal(floor, ctx.char_width)
                     } else {
-                        quantise_spacing_vertical(floor, ctx.line_height)
+                        quantise_vertical(floor, ctx.line_height)
                     };
                     candidate = candidate.with_floor(floor);
                 }
@@ -783,27 +788,37 @@ impl Container {
         let kept: Vec<usize> = (0..self.children.len())
             .filter(|&i| report.states[i] != AdaptState::Overflowed)
             .collect();
-        let sizing: Vec<StackChild> =
-            kept.iter()
-                .map(|&i| {
-                    let child = &self.children[i];
-                    if report.states[i] == AdaptState::Collapsed {
-                        StackChild {
-                            size: SectionSize::Fixed(
-                                child.floor.unwrap_or(0.0).max(0.0).round() as u16
-                            ),
-                            min: child.size.min,
-                            max: child.size.max,
-                        }
-                    } else {
-                        child.size
+        let sizing: Vec<StackChild> = kept
+            .iter()
+            .map(|&i| {
+                let child = &self.children[i];
+                if report.states[i] == AdaptState::Collapsed {
+                    StackChild {
+                        // A floor is a size constraint: round up, not to
+                        // the nearest unit, so a fractional-pixel floor
+                        // never comes out smaller than what was asked
+                        // for.
+                        size: SectionSize::Fixed(child.floor.unwrap_or(0.0).max(0.0).ceil() as u16),
+                        min: child.size.min,
+                        max: child.size.max,
                     }
-                })
-                .collect();
+                } else {
+                    child.size
+                }
+            })
+            .collect();
+        let style = if ctx.density() == Density::Compact {
+            StackStyle {
+                gap: 0.0,
+                ..self.style
+            }
+        } else {
+            self.style
+        };
         let kept_rects = stack_rects(
             area,
             &sizing,
-            self.style,
+            style,
             horizontal,
             ctx.char_width,
             ctx.line_height,
@@ -1566,9 +1581,20 @@ mod tests {
         // and fits exactly, with nothing collapsed or shed.
         let compact_ctx = pixel_ctx().with_density(Density::Compact);
         let compact = Primitive::layout(&container, &compact_ctx, Rect::new(0.0, 0.0, 10.0, 1.0));
-        let report = compact.adapt.expect("Row always reports adapt");
+        let report = compact.adapt.as_ref().expect("Row always reports adapt");
         assert_eq!(report.states, vec![AdaptState::Shown, AdaptState::Shown]);
         assert!(!report.floor_reached);
+
+        // The rects the Compact pass actually hands back agree with the
+        // report: no gap between them, and both fit inside the 10.0-wide
+        // area instead of overflowing it.
+        assert_eq!(compact.children.len(), 2);
+        let a_rect = compact.children[0].rect;
+        let b_rect = compact.children[1].rect;
+        assert_eq!(a_rect.width, 5.0);
+        assert_eq!(b_rect.width, 5.0);
+        assert_eq!(a_rect.x + a_rect.width, b_rect.x);
+        assert!(b_rect.x + b_rect.width <= 10.0);
     }
 
     /// Cell-grid chrome paint — `BufferCellSurface` over a plain ratatui
