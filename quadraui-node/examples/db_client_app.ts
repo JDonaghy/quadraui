@@ -256,14 +256,6 @@ const SIDEBAR_INSET_PX = 8;
 const DB_CLIENT_NATIVE_WIDTH = 1280;
 const DB_CLIENT_NATIVE_HEIGHT = 800;
 
-/** Ctrl+letter shortcuts the menus advertise, mapped to the menu item each one stands for. */
-const CTRL_SHORTCUTS: Record<string, string> = {
-  t: "menu:file:new-query",
-  s: "menu:file:save",
-  w: "menu:file:close-tab",
-  b: "menu:view:toggle-sidebar",
-};
-
 /** The toolbar's actions as `[id, label]`, the overflow menu's items. */
 const TOOLBAR_ACTIONS: Array<[string, string]> = [
   ["db:save", "Save"],
@@ -2634,25 +2626,6 @@ class DbClientApp {
       const sql = paths.find((f) => f.toLowerCase().endsWith(".sql"));
       if (sql !== undefined) this._loadSqlFile(sql);
       return true;
-    }
-
-    // Ctrl+K opens the palette globally -- "Palette, not CommandCenter" is
-    // the Rust port's own module doc for why this isn't routed through
-    // `CommandCenterTarget::Search` alone.
-    if ("KeyPressed" in obj) {
-      const kp = (obj as { KeyPressed: { key: { Char?: string }; modifiers?: { ctrl?: boolean } } }).KeyPressed;
-      if (kp.key.Char === "k" && kp.modifiers?.ctrl === true) {
-        this._openPalette();
-        return true;
-      }
-      // The menus' advertised Ctrl shortcuts, handled here so they work in a
-      // terminal, where a menu's `keyEquivalent` is only a label. (Ctrl+Enter
-      // is not here: a terminal sends it as a plain Enter.)
-      const menuId = kp.modifiers?.ctrl === true && kp.key.Char !== undefined ? CTRL_SHORTCUTS[kp.key.Char] : undefined;
-      if (menuId !== undefined) {
-        this._onMenuActivate(menuId);
-        return true;
-      }
     }
 
     if (this.newConnOpen && "Form" in obj) {

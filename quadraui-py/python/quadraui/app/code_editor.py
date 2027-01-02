@@ -398,6 +398,28 @@ class Document:
         changed (`False` for an empty `text`)."""
         return self._handle.paste(text)
 
+    def replace_range(self, start: int, end: int, text: str) -> bool:
+        """Replaces the half-open character range `start..end` -- the
+        same offset convention as `get_cursor_offset` -- with `text`, as
+        one undo step, leaving the cursor just after it. For a completion
+        popup's "accept" action: replace the typed prefix
+        `word_at_cursor` found with the chosen item's full text, in place
+        of synthesizing one Backspace key event per prefix character and
+        a separate `paste`. `start`/`end` are clamped to the document's
+        length and swapped if `start > end`, rather than raising. Returns
+        whether the document's text actually changed."""
+        return self._handle.replace_range(start, end, text)
+
+    def word_at_cursor(self) -> Tuple[str, int]:
+        """The identifier run (alphanumeric or `_`) immediately before
+        the primary cursor, and the character offset --
+        `get_cursor_offset`'s own convention, ready for
+        `replace_range`'s own `start` -- where it begins. `("",
+        get_cursor_offset())` when the cursor has no such character
+        right before it."""
+        result = self._handle.word_at_cursor()
+        return (result["prefix"], result["start"])
+
     def handle_key(self, event: Any) -> bool:
         """Feeds one raw app event into the session, firing whichever of
         `on_change`/`on_selection_change`/`on_mode_changed`/`on_command`/

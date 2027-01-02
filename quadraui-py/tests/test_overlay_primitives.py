@@ -418,13 +418,21 @@ def _menu_items(label):
 def test_show_overlay_context_menu_rect_anchor_opens_flush_against_trigger_bottom_edge():
     # A positive-size anchor is read as the trigger's own rect, not a
     # point -- the menu opens flush against its bottom edge (`"Below"`
-    # is the default placement), one row below the trigger's own row.
+    # is the default placement). On TUI the menu paints a one-cell border
+    # ring around its items, and that painted ring is what sits flush:
+    # its top edge on row 3 (trigger row 2 + its own height 1), the first
+    # item one row further down, and the trigger's row left untouched.
     app = QuiApp(40, 20)
     app.show_overlay("context_menu", {"items": _menu_items("Copy")}, (2.0, 2.0, 10.0, 1.0))
     assert app.screen_contains("Copy")
     lines = app.screen().split("\n")
     menu_row = next(i for i, line in enumerate(lines) if "Copy" in line)
-    assert menu_row == 3, f"menu should open at row 3 (trigger row 2 + its own height 1): {lines}"
+    assert menu_row == 4, (
+        f"menu ring should open at row 3 (trigger row 2 + its own height 1), "
+        f"its first item at row 4: {lines}"
+    )
+    assert lines[3].strip(), f"the menu's top ring should paint on row 3: {lines}"
+    assert not lines[2].strip(), f"the trigger's row 2 must not be covered: {lines}"
 
 
 def test_show_overlay_context_menu_rect_anchor_flips_above_when_no_room_underneath():
@@ -437,7 +445,10 @@ def test_show_overlay_context_menu_rect_anchor_flips_above_when_no_room_undernea
     assert app.screen_contains("Copy")
     lines = app.screen().split("\n")
     menu_row = next(i for i, line in enumerate(lines) if "Copy" in line)
-    assert menu_row < 7, f"menu should open above the row-7 trigger, not below it: {lines}"
+    # The bottom border ring paints one row below the last item, so the
+    # item row must be at most 5 for the ring (row 6) to clear row 7.
+    assert menu_row <= 5, f"menu (ring included) should open above the row-7 trigger: {lines}"
+    assert not lines[7].strip(), f"the trigger's row 7 must not be covered: {lines}"
 
 
 def test_show_overlay_context_menu_zero_size_anchor_still_opens_at_the_point():

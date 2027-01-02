@@ -230,8 +230,13 @@ impl Child {
     /// [`crate::primitives::multi_section_view::SectionSize`]'s own
     /// default), no grid placement, [`Priority::NORMAL`] and no floor.
     pub fn new(widget: impl DynWidget) -> Self {
+        Self::boxed(Box::new(widget))
+    }
+
+    /// [`Self::new`] over a widget that is already type-erased.
+    pub(crate) fn boxed(widget: Box<dyn DynWidget>) -> Self {
         Self {
-            widget: Box::new(widget),
+            widget,
             size: StackChild::default(),
             grid: None,
             priority: Priority::NORMAL,

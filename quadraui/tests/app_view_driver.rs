@@ -7,7 +7,12 @@
 use std::cell::Cell;
 
 use quadraui::prelude::*;
+use quadraui::primitive::Size;
+use quadraui::primitives::container::Container;
 use quadraui::tui::testing::TuiDriver;
+use quadraui::{
+    A11yInfo, A11yPrimitive, FontRole, LayoutCtx, NaturalSize, PaintEnv, PaintSurface, Primitive,
+};
 
 #[derive(Default)]
 struct Counter {
@@ -734,4 +739,157 @@ fn a_right_click_reports_a_container_click_on_click_leaves_alone() {
     assert!(driver.app().clicks.is_empty());
     driver.click(x, y);
     assert_eq!(driver.app().clicks, ["inner"]);
+}
+
+#[derive(Default)]
+struct ThreeDeep {
+    messages: Vec<&'static str>,
+}
+
+impl View for ThreeDeep {
+    type Msg = &'static str;
+    fn view(&self) -> Node<&'static str> {
+        column([
+            text("top").content(),
+            row([
+                column([
+                    text("label").content(),
+                    button("go").id("go").on_click("go").content(),
+                ])
+                .id("inner")
+                .on_click("inner")
+                .padding(16.0)
+                .content(),
+                text("side").content(),
+            ])
+            .content(),
+        ])
+        .id("outer")
+        .on_click("outer")
+    }
+    fn update(&mut self, msg: &'static str) -> Command {
+        self.messages.push(msg);
+        Command::None
+    }
+}
+
+#[test]
+fn a_three_deep_view_tree_routes_through_one_container_tree() {
+    let mut driver = TuiDriver::new(Run::new(ThreeDeep::default()), 30, 10);
+    let tree = driver.app().frame_tree(());
+    // The whole view is one root node: the outer column as a `Container`,
+    // holding the row and the inner column as nested `Container`s.
+    assert_eq!(tree.nodes().len(), 1, "one root node");
+    let root = &tree.nodes()[0];
+    assert_eq!(root.id, WidgetId::new("outer"));
+    assert!(
+        root.widget.as_any().is::<Container>(),
+        "the root is a Container"
+    );
+    assert!(tree.containers().is_empty(), "no flat clickable containers");
+    // A leaf three containers down is still found by id at its placed rect.
+    let go = tree.find(&WidgetId::new("go")).expect("nested leaf found");
+    let (x, y) = driver.find("go").expect("button on screen");
+    assert!(go.rect.contains(Point::new(x, y)));
+
+    // The nested button answers a click, and the press bubbled through no
+    // container: its own message only.
+    click(&mut driver, "go");
+    assert_eq!(driver.app().messages, ["go"]);
+    // Passive text inside the inner column reports the inner column.
+    click(&mut driver, "label");
+    assert_eq!(driver.app().messages, ["go", "inner"]);
+    // Text in the (unclickable) middle row bubbles past it to the outer
+    // column.
+    click(&mut driver, "side");
+    assert_eq!(driver.app().messages, ["go", "inner", "outer"]);
+
+    // Keyboard focus reaches the nested button and Enter activates it.
+    driver.press_named(NamedKey::Tab);
+    driver.press_named(NamedKey::Enter);
+    assert_eq!(driver.app().messages, ["go", "inner", "outer", "go"]);
+}
+
+/// A leaf whose measured width always goes through
+/// [`quadraui::LayoutCtx::text_width`] — unlike every built-in widget,
+/// which measures a cell-grid `Units::Cells` width straight off
+/// [`quadraui::text_util::display_width`] and so never disagrees with
+/// [`LayoutCtx::text_width`]'s own no-measurer fallback
+/// (`char_width * chars().count()`) on pure ASCII. Stands in for a
+/// GTK/macOS/Win proportional-font widget: a wide (double-width) label
+/// makes the fallback and the measurer-resolved width diverge even on
+/// TUI, the only way this crate's own test suite can pin "the rect
+/// `Run::render` paints at is the rect routing hit-tests against" without
+/// a pixel backend.
+#[derive(Clone)]
+struct WideLabel {
+    id: WidgetId,
+    label: String,
+}
+
+impl A11yPrimitive for WideLabel {
+    fn a11y_info(&self) -> A11yInfo {
+        A11yInfo::default()
+    }
+}
+
+impl Primitive for WideLabel {
+    type Layout = Rect;
+    type Event = ();
+
+    fn id(&self) -> Option<&WidgetId> {
+        Some(&self.id)
+    }
+
+    fn measure(&self, ctx: &LayoutCtx, _avail: Size) -> NaturalSize {
+        NaturalSize::new(
+            Some(ctx.text_width(&self.label, FontRole::Chrome)),
+            Some(1.0),
+        )
+    }
+
+    fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+        rect
+    }
+
+    fn paint(&self, _layout: &Rect, _surface: &mut dyn PaintSurface, _env: &PaintEnv) {}
+}
+
+quadraui::non_interactive!(WideLabel);
+
+impl Leaf for WideLabel {
+    fn set_id(&mut self, id: WidgetId) {
+        self.id = id;
+    }
+}
+
+struct WideRow;
+
+impl View for WideRow {
+    type Msg = ();
+    fn view(&self) -> Node<()> {
+        row([
+            widget(WideLabel {
+                id: WidgetId::new("wide"),
+                label: "水水".to_string(),
+            })
+            .content(),
+            button("B").id("b").content(),
+        ])
+    }
+    fn update(&mut self, _: ()) -> Command {
+        Command::None
+    }
+}
+
+#[test]
+fn a_wide_glyph_leafs_content_width_paints_where_routing_hit_tests_it() {
+    let driver = TuiDriver::new(Run::new(WideRow), 20, 1);
+    let tree = driver.app().frame_tree(());
+    let b = tree.find(&WidgetId::new("b")).expect("button routed");
+    // "水水" is two `char`s but a four-cell display width: the
+    // no-measurer fallback this regressed to would place "b" at x=2.0,
+    // two cells short of where the backend's real (measurer-resolved,
+    // same as `display_width` on TUI) width puts it.
+    assert_eq!(b.rect.x, 4.0, "{}", driver.screen());
 }

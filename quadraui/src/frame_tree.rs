@@ -82,6 +82,12 @@ pub struct FrameTree {
     nodes: Vec<FrameTreeNode>,
     popups: Vec<OpenPopup>,
     containers: Vec<FrameTreeContainer>,
+    /// Owned copies of descendants nested inside a [`Self::push`] node,
+    /// at the rects that node's layout places them: what [`Self::find`]
+    /// answers for an id no root node carries. Never hit-tested; a point
+    /// reaches a descendant through its root node's own
+    /// [`DynWidget::children`].
+    descendants: Vec<FrameTreeNode>,
     /// Immediate-parent id for every descendant `deepest_in_node` or
     /// `resolve_in_node` has walked through this frame — one entry per
     /// recursion step, not just the final answer, so a later ancestor
@@ -205,8 +211,40 @@ impl FrameTree {
     /// The node addressed by `id`, regardless of position — the lookup
     /// key-based routing (keyboard focus, pointer capture) uses instead
     /// of [`Self::hit_test`].
+    ///
+    /// Answers a descendant nested inside a root node too, when the
+    /// tree's builder indexed one (the `app` layer indexes every leaf of
+    /// its `Container` tree).
     pub fn find(&self, id: &WidgetId) -> Option<&FrameTreeNode> {
-        self.nodes.iter().find(|node| &node.id == id)
+        self.nodes
+            .iter()
+            .chain(&self.descendants)
+            .find(|node| &node.id == id)
+    }
+
+    /// Indexes an owned copy of a widget nested inside a root node, at
+    /// the rect that node's layout places it, for [`Self::find`].
+    ///
+    /// A descendant `find` resolves this way never runs `resolve_in_node`
+    /// for it, so its parent chain is never recorded in [`Self::parents`]
+    /// — harmless today since nothing id-addressed (focus, capture) needs
+    /// to bubble to an ancestor of an `app`-layer leaf, but a future
+    /// caller that does would need `resolve_in_node` on the path to it
+    /// too, not just this index.
+    pub(crate) fn push_descendant(&mut self, id: WidgetId, rect: Rect, widget: Box<dyn DynWidget>) {
+        self.descendants.push(FrameTreeNode { id, rect, widget });
+    }
+
+    /// The root nodes, then every indexed descendant: each widget that
+    /// may own state or open popups this frame.
+    #[cfg(any(
+        feature = "tui",
+        feature = "gtk",
+        all(feature = "macos", target_os = "macos"),
+        feature = "win"
+    ))]
+    pub(crate) fn nodes_and_descendants(&self) -> impl Iterator<Item = &FrameTreeNode> {
+        self.nodes.iter().chain(&self.descendants)
     }
 
     /// Record that `deepest_in_node`/`resolve_in_node` reached `child`

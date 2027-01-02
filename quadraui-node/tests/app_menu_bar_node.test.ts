@@ -5,9 +5,10 @@
 // object, with `onActivate(itemId)` firing from both the in-window
 // dropdown's own activation and a native menu install's bare
 // `MenuActivated` (the same event either one reports), the
-// `keyEquivalent` shortcut hint painting on the row, and the dropdown's
-// own open/focus state round-tripping across renders with nothing in
-// `view()` echoing it by hand.
+// `keyEquivalent` shortcut hint painting on the row and also activating
+// its item on a raw Ctrl/Cmd key press with the dropdown closed, and the
+// dropdown's own open/focus state round-tripping across renders with
+// nothing in `view()` echoing it by hand.
 //
 // Run against a built addon, e.g.:
 //
@@ -54,6 +55,19 @@ test("renders the top-level label, and the key_equivalent hint only once open", 
   h.assertNotText("Save", "Ctrl+S");
   openFirstMenu(h);
   h.assertText("Save", "Ctrl+S", "Quit");
+});
+
+test("a raw Ctrl+S (or Cmd+S, folded the same way) fires onActivate with the dropdown closed", () => {
+  const received: string[] = [];
+  const h = ui((itemId: string) => received.push(itemId));
+  h.assertNotText("Save");
+  h.press("s", { ctrl: true });
+  assert.deepEqual(received, ["menu:file:save"]);
+  h.assertNotText("Save", "the dropdown never opened");
+
+  received.length = 0;
+  h.press("s", { meta: true }); // Cmd on macOS keyboards
+  assert.deepEqual(received, ["menu:file:save"], "Cmd folds onto the same Ctrl+S key_equivalent");
 });
 
 test("F10 then Enter opens the first menu, and choosing an item activates it", () => {

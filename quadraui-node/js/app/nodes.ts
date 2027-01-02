@@ -3459,11 +3459,15 @@ let acceleratorAutoIds = 0;
  * `Accelerator` passes through unchanged, per this module's own doc on
  * typing a payload parameter against the generated wire type directly.
  *
- * This `Accelerator` is only a rendering hint on the item -- it is not
- * separately registered for global dispatch (`PlatformServices::
- * registerGlobalShortcut`/`UiEvent::Accelerator`); an app wanting the same
- * key to also work outside an open menu registers it as its own
- * accelerator elsewhere.
+ * Beyond the rendered hint, the runtime itself matches a raw key press
+ * against this item's `key_equivalent` -- with Ctrl and Cmd folded into
+ * one "primary" modifier, so `"Ctrl+K"` fires on a real Cmd+K press too,
+ * and vice versa -- and activates the item the same way a click does
+ * (`onActivate`), whenever no focused widget (a text field's own Ctrl+C,
+ * say) claims the key first. This is separate from `PlatformServices::
+ * registerGlobalShortcut`/`UiEvent::Accelerator`, which an app still
+ * reaches for itself for a shortcut that has to work with no menu
+ * involved at all.
  */
 function keyEquivalentWire(value: string | Accelerator, ownerId: string | undefined): Accelerator {
   if (typeof value !== "string") {

@@ -1228,6 +1228,11 @@ test("Ctrl+T and Ctrl+W reach the same handlers as File > New Query and Close Ta
   const calls: string[] = [];
   const original = db["_onMenuActivate"].bind(db);
   db["_onMenuActivate"] = (id: string) => (calls.push(id), original(id));
+  // The menu's own `onActivate` callback is captured fresh by each render
+  // (the same `MenuActivated` a click resolves through), so a swap made
+  // after the last render needs one of its own before a key_equivalent
+  // reaches it.
+  h.refresh();
   h.press("t", { ctrl: true });
   h.press("w", { ctrl: true });
   assert.deepEqual(calls, ["menu:file:new-query", "menu:file:close-tab"]);
