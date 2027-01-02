@@ -30,7 +30,7 @@
 
 use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive, A11yRole};
 use crate::event::Rect;
-use crate::interactive::Never;
+use crate::interactive::{FocusPolicy, FocusSpec, Never};
 use crate::layout::stack::{
     quantise_margin_horizontal, quantise_margin_vertical, quantise_spacing_horizontal,
     quantise_spacing_vertical, stack_rects, Spacing, StackChild, StackStyle,
@@ -265,11 +265,26 @@ pub struct Container {
     /// follows (e.g. [`crate::BoardModel::selected_card_id`]). No effect
     /// on [`Chrome::None`].
     pub selected: bool,
+    /// This container's own [`A11yInfo::role`]. Defaults to
+    /// [`A11yRole::Group`], matching every `Container` built before this
+    /// field existed — a plain layout box reads as a generic grouping to
+    /// an assistive technology unless the app names something more
+    /// specific (e.g. [`A11yRole::Toolbar`] for a container standing in
+    /// for one).
+    pub role: A11yRole,
+    /// Whether the host's recursive focus-stop walk descends into
+    /// [`Self::children`] — see [`FocusPolicy`]. Defaults to
+    /// [`FocusPolicy::Flow`]: a `Container`'s own descendants are
+    /// reachable by Tab unless the app opts a particular container out
+    /// with [`FocusPolicy::Skip`] (e.g. a decorative wrapper around
+    /// otherwise-focusable content that should never receive keyboard
+    /// focus at all).
+    pub focus: FocusPolicy,
 }
 
 impl Container {
-    /// An empty container over `flow`, default style, no spacing and no
-    /// chrome.
+    /// An empty container over `flow`, default style, no spacing, no
+    /// chrome, [`A11yRole::Group`] and [`FocusPolicy::Flow`].
     pub fn new(id: WidgetId, flow: Flow) -> Self {
         Self {
             id,
@@ -279,6 +294,8 @@ impl Container {
             spacing: Spacing::default(),
             chrome: Chrome::default(),
             selected: false,
+            role: A11yRole::Group,
+            focus: FocusPolicy::Flow,
         }
     }
 
@@ -309,6 +326,18 @@ impl Container {
     /// This container with [`Self::selected`] replaced.
     pub fn with_selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// This container with [`Self::role`] replaced.
+    pub fn with_role(mut self, role: A11yRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// This container with [`Self::focus`] replaced.
+    pub fn with_focus(mut self, focus: FocusPolicy) -> Self {
+        self.focus = focus;
         self
     }
 
@@ -853,7 +882,7 @@ impl Primitive for Container {
 
 impl A11yPrimitive for Container {
     fn a11y_info(&self) -> A11yInfo {
-        A11yInfo::new().with_role(A11yRole::Group)
+        A11yInfo::new().with_role(self.role)
     }
 
     /// Each child's own [`A11yPrimitive::a11y_info`]/`a11y_children`,
@@ -870,7 +899,33 @@ impl A11yPrimitive for Container {
     }
 }
 
-crate::non_interactive!(Container);
+impl crate::interactive::Interactive for Container {
+    type State = ();
+    type Action = Never;
+
+    /// `Container` itself is never a focus stop — only its children are,
+    /// reached by the host's recursive walk through [`Self::children`]
+    /// (see [`Self::focus_policy`]). A layout box with no control of its
+    /// own has nothing for Tab to land on.
+    fn focus(&self) -> FocusSpec {
+        FocusSpec::None
+    }
+
+    /// [`Self::focus`]'s policy field — see [`FocusPolicy`]'s own doc.
+    fn focus_policy(&self) -> FocusPolicy {
+        self.focus
+    }
+
+    fn handle(
+        &self,
+        _state: &mut Self::State,
+        _event: &crate::interactive::RoutedEvent,
+        _layout: &Self::Layout,
+        _cx: &mut crate::interactive::EventCx,
+    ) -> crate::Handled<Self::Action> {
+        crate::Handled::Ignored
+    }
+}
 
 impl std::fmt::Debug for Container {
     /// Prints [`Self::children`] through [`Child`]'s own manual `Debug`
@@ -884,6 +939,8 @@ impl std::fmt::Debug for Container {
             .field("spacing", &self.spacing)
             .field("chrome", &self.chrome)
             .field("selected", &self.selected)
+            .field("role", &self.role)
+            .field("focus", &self.focus)
             .finish()
     }
 }

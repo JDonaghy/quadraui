@@ -87,6 +87,32 @@ mod tui {
         );
     }
 
+    /// `primitive::painted_hit` answers by the nested leaf's own id, not
+    /// any of the three `Container`s wrapping it — `draw_dyn` records
+    /// every descendant [`Container::children`] holds, to any depth, not
+    /// only the root widget it was called with.
+    #[test]
+    fn painted_hit_answers_nested_descendants_by_their_own_id() {
+        let driver = TuiDriver::new(
+            ContainerApp {
+                root: nested_tree(),
+                rect: RECT,
+            },
+            20,
+            4,
+        );
+        let top = driver
+            .find("TOP")
+            .unwrap_or_else(|| panic!("TOP painted:\n{}", driver.screen()));
+
+        let hit = quadraui::primitive::painted_hit(top.0, top.1);
+        assert_eq!(
+            hit.map(|(id, _)| id),
+            Some(WidgetId::new("top")),
+            "painted_hit must answer the nested leaf's own id, not a Row/Column wrapper"
+        );
+    }
+
     /// `Chrome::Group`'s caption lands in the top border and the child
     /// still paints inside the content rect the border/padding carve
     /// out of it — the acceptance bar's "chrome paints before children

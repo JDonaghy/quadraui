@@ -46,7 +46,8 @@
 
 use crate::event::Rect;
 use crate::frame_tree::FrameTree;
-use crate::interactive::{FocusSpec, SubTarget};
+use crate::interactive::{FocusPolicy, FocusSpec, SubTarget};
+use crate::primitive::DynWidget;
 use crate::types::WidgetId;
 
 /// Wrap `current + delta` into `0..n`, the one index-cycling arithmetic
@@ -205,22 +206,73 @@ impl FocusTree {
                 }
             }
         }
-        stops.sort_by(|a, b| {
-            a.rect
-                .y
-                .partial_cmp(&b.rect.y)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(
-                    a.rect
-                        .x
-                        .partial_cmp(&b.rect.x)
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                )
-        });
+        sort_stops(&mut stops);
         Self {
             stops,
             focused: None,
             focus_visible: false,
+        }
+    }
+
+    /// [`Self::from_frame_tree`], expanded through [`DynWidget::children`]
+    /// the same way hit-testing/hover/press/capture already recurse (see
+    /// `crate::frame_tree::deepest_in_node`) — so a descendant's own
+    /// [`Interactive::focus`] stop, however deeply nested, is a real tab
+    /// stop too, in tree order, not only a root [`FrameTree::push`]
+    /// node's. A node (root or descendant) whose
+    /// [`Interactive::focus_policy`] answers [`FocusPolicy::Skip`]
+    /// contributes its own stop as usual but is never descended into —
+    /// its whole subtree is excluded.
+    ///
+    /// Needs `backend` (unlike [`Self::from_frame_tree`]) to resolve each
+    /// descendant's own layout via [`crate::backend::layout_like_paint`],
+    /// the same way [`crate::frame_tree::deepest_in_node`] does — a
+    /// [`FrameTree`] node only carries its *root* rect, not the resolved
+    /// layout a `DynWidget::children` call needs. `pub(crate)`: this is
+    /// the runtime's own seam (`crate::runtime::route_widget_event`), not
+    /// part of the public, app-facing `FocusTree` contract
+    /// [`Self::from_frame_tree`]/[`Self::sync`]/[`Self::sync_tab_order`]
+    /// already cover.
+    pub(crate) fn from_frame_tree_recursive(
+        tree: &FrameTree,
+        backend: &dyn crate::Backend,
+    ) -> Self {
+        let mut stops: Vec<FocusTreeStop> = Vec::new();
+        for node in tree.nodes() {
+            push_recursive_stops(
+                backend,
+                node.id,
+                node.rect,
+                node.widget.as_ref(),
+                &mut stops,
+            );
+        }
+        sort_stops(&mut stops);
+        Self {
+            stops,
+            focused: None,
+            focus_visible: false,
+        }
+    }
+
+    /// Adopt `rebuilt`'s stops in place, preserving focus exactly the
+    /// way [`Self::sync`] does — the shared merge step both [`Self::sync`]
+    /// and the runtime's own recursive equivalent
+    /// (`crate::runtime::route_widget_event`, built from
+    /// [`Self::from_frame_tree_recursive`]) use, split out so the caller
+    /// can build `rebuilt` with whatever borrow of a backend it needs
+    /// *before* taking `&mut self` — `backend.focus_tree_mut()` and
+    /// `backend` itself can't be borrowed at once otherwise.
+    pub(crate) fn adopt_rebuilt(&mut self, rebuilt: Self) {
+        let keep_focus = self.focused.as_ref().is_some_and(|cur| {
+            rebuilt
+                .stops
+                .iter()
+                .any(|stop| stop.address == *cur || (cur.1.is_none() && stop.address.0 == cur.0))
+        });
+        self.stops = rebuilt.stops;
+        if !keep_focus {
+            self.focused = None;
         }
     }
 
@@ -242,17 +294,7 @@ impl FocusTree {
     /// ([`crate::runtime::route_widget_event`]) — because the rebuilt
     /// stops are only ever addressed per-child, never `(id, None)`.
     pub fn sync(&mut self, tree: &FrameTree) {
-        let rebuilt = Self::from_frame_tree(tree);
-        let keep_focus = self.focused.as_ref().is_some_and(|cur| {
-            rebuilt
-                .stops
-                .iter()
-                .any(|stop| stop.address == *cur || (cur.1.is_none() && stop.address.0 == cur.0))
-        });
-        self.stops = rebuilt.stops;
-        if !keep_focus {
-            self.focused = None;
-        }
+        self.adopt_rebuilt(Self::from_frame_tree(tree));
     }
 
     /// Rebuild this tree's stops from a flat `(WidgetId, Rect)` list, for
@@ -432,6 +474,72 @@ impl FocusTree {
             true
         } else {
             false
+        }
+    }
+}
+
+/// [`FocusTree::from_frame_tree`]'s own sort, shared with
+/// [`FocusTree::from_frame_tree_recursive`] so the two build identically
+/// ordered stops from whatever set either one collects — reading order,
+/// top-to-bottom then left-to-right by rect, ties broken by
+/// [`Vec::sort_by`]'s stable ordering (preserving declaration order for
+/// stops sharing one rect, e.g. every child of a `FocusSpec::Children`
+/// widget).
+fn sort_stops(stops: &mut [FocusTreeStop]) {
+    stops.sort_by(|a, b| {
+        a.rect
+            .y
+            .partial_cmp(&b.rect.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                a.rect
+                    .x
+                    .partial_cmp(&b.rect.x)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+}
+
+/// [`FocusTree::from_frame_tree_recursive`]'s own recursion step: push
+/// `widget`'s own stop(s) (exactly [`FocusTree::from_frame_tree`]'s
+/// per-node arm), then — unless [`Interactive::focus_policy`] answers
+/// [`FocusPolicy::Skip`] — resolve `widget`'s layout at `rect` via
+/// [`crate::backend::layout_like_paint`] and recurse into each
+/// identified child of [`DynWidget::children`], addressed under its own
+/// id and rect exactly as a root [`FrameTree::push`] node would be.
+///
+/// [`crate::interactive::Interactive`] is referenced only in this
+/// function's doc, not its signature — `focus`/`focus_policy` are
+/// [`DynWidget`]'s own type-erased forwards of it.
+fn push_recursive_stops(
+    backend: &dyn crate::Backend,
+    id: WidgetId,
+    rect: Rect,
+    widget: &dyn DynWidget,
+    stops: &mut Vec<FocusTreeStop>,
+) {
+    match widget.focus() {
+        FocusSpec::None => {}
+        FocusSpec::Stop => stops.push(FocusTreeStop {
+            address: (id, None),
+            rect,
+        }),
+        FocusSpec::Children(children) => {
+            for child in children {
+                stops.push(FocusTreeStop {
+                    address: (id, Some(child.sub)),
+                    rect,
+                });
+            }
+        }
+    }
+    if matches!(widget.focus_policy(), FocusPolicy::Skip) {
+        return;
+    }
+    let layout = crate::backend::layout_like_paint(backend, widget, rect);
+    for child in widget.children(layout.as_ref()) {
+        if let Some(&child_id) = child.widget.id() {
+            push_recursive_stops(backend, child_id, child.rect, child.widget, stops);
         }
     }
 }
