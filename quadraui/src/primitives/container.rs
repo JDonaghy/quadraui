@@ -35,8 +35,14 @@
 //! [`crate::Handled::Ignored`], so an event it doesn't claim keeps
 //! bubbling to its own ancestors exactly as before this field existed.
 //!
-//! Not yet wired up: a `Container` has no `adapt` of its own. A later
-//! slice of the container epic adds it.
+//! For [`Flow::Row`]/[`Flow::Column`], [`Primitive::layout`] runs
+//! `crate::adapt`'s pass over every child's own natural main-axis size
+//! before handing the result to [`crate::layout::stack::stack_rects`]:
+//! [`Child::priority`] decides which child sheds first, [`Child::floor`]
+//! is what it collapses to before that, and [`Container::overflow`]
+//! decides whether a child that still doesn't fit sheds into
+//! [`Container::menu_projection`] or stays collapsed. What the pass did
+//! is reported on [`ContainerLayout::adapt`].
 
 use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive, A11yRole};
 use crate::adapt::{adapt, AdaptCandidate, AdaptReport, AdaptState, Overflow, Priority};
