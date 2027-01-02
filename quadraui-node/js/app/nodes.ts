@@ -20,6 +20,7 @@ import type {
   ButtonVariant,
   DividerValue,
   Cell as CellDescriptor,
+  Chrome as ChromeValue,
   Chart as ChartDescriptor,
   ChartKind,
   Chat as ChatDescriptor,
@@ -531,6 +532,16 @@ export interface ColumnOptions extends LayoutOptions {
   padding?: PaddingValue;
   margin?: number;
   gap?: number;
+  /**
+   * This column's own background/border, painted before any child --
+   * `"fill"`/`"frame"` a plain box, or `{ group: { caption } }` the same
+   * box with a caption painted into the top border (TUI) or a reserved
+   * band just above it (GTK/macOS/Win). Omitted paints nothing, the
+   * pre-`border` shape every `Column` had. `Frame`/`Group`'s stroke sits
+   * between `margin` and `padding`, so each child's own rect shrinks by
+   * the border's width on top of whatever `padding` already insets.
+   */
+  border?: ChromeValue;
 }
 
 /**
@@ -552,13 +563,14 @@ function compactChildren(items: unknown[]): unknown[] {
  * `gap`) can't follow a rest parameter.
  */
 export function Column(items: Renderable[], options: ColumnOptions = {}): Node {
-  const { padding, margin, gap } = options;
+  const { padding, margin, gap, border } = options;
 
   function build(_nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
     const wire: Record<string, unknown> = { column: compactChildren(children.items as unknown[]) };
     if (padding !== undefined) wire.padding = padding;
     if (margin !== undefined) wire.margin = margin;
     if (gap !== undefined) wire.gap = gap;
+    if (border !== undefined) wire.border = border;
     return wire;
   }
 
@@ -569,17 +581,20 @@ export interface RowOptions extends LayoutOptions {
   padding?: PaddingValue;
   margin?: number;
   gap?: number;
+  /** {@link ColumnOptions.border}'s own doc -- identical shape. */
+  border?: ChromeValue;
 }
 
 /** A horizontal stack -- {@link Column}'s sibling, same unaddressable shape. */
 export function Row(items: Renderable[], options: RowOptions = {}): Node {
-  const { padding, margin, gap } = options;
+  const { padding, margin, gap, border } = options;
 
   function build(_nodeId: string, children: Record<string, unknown>): Record<string, unknown> {
     const wire: Record<string, unknown> = { row: compactChildren(children.items as unknown[]) };
     if (padding !== undefined) wire.padding = padding;
     if (margin !== undefined) wire.margin = margin;
     if (gap !== undefined) wire.gap = gap;
+    if (border !== undefined) wire.border = border;
     return wire;
   }
 

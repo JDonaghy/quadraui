@@ -484,6 +484,7 @@ def Column(
     padding: Any = None,
     margin: Optional[float] = None,
     gap: Optional[float] = None,
+    border: Any = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
@@ -497,7 +498,16 @@ def Column(
     click only; a double-click's own second press (reported separately as
     `DoubleClick`) does not also invoke it. Omitting both keeps the
     pre-existing, non-clickable shape every `Column` had before a
-    container could carry an id."""
+    container could carry an id.
+
+    `border` paints this column's own background/border before any child
+    -- `"fill"`/`"frame"` a plain box, or `{"group": {"caption": ...}}`
+    the same box with a caption painted into the top border (TUI) or a
+    reserved band just above it (GTK/macOS/Win). `None` (the default)
+    paints nothing, the pre-`border` shape every `Column` had. A
+    `"frame"`/`"group"` border sits between `margin` and `padding`, so
+    each child's own rect shrinks by the border's width on top of
+    whatever `padding` already insets."""
 
     def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         wire: Dict[str, Any] = {"column": children["items"]}
@@ -507,6 +517,8 @@ def Column(
             wire["margin"] = margin
         if gap is not None:
             wire["gap"] = gap
+        if border is not None:
+            wire["border"] = border
         if id is not None or on_click is not None:
             wire["id"] = node_id
         return wire
@@ -522,12 +534,14 @@ def Row(
     padding: Any = None,
     margin: Optional[float] = None,
     gap: Optional[float] = None,
+    border: Any = None,
     size: "SizeSpec" = None,
     min: Optional[float] = None,
     max: Optional[float] = None,
 ) -> Node:
     """A horizontal stack -- `Column`'s sibling, same `id=`/`on_click=`
-    clickable-container shape."""
+    clickable-container shape and the same `border=` shape (see
+    `Column`'s own doc)."""
 
     def build(node_id: str, children: Dict[str, Any]) -> Dict[str, Any]:
         wire: Dict[str, Any] = {"row": children["items"]}
@@ -537,6 +551,8 @@ def Row(
             wire["margin"] = margin
         if gap is not None:
             wire["gap"] = gap
+        if border is not None:
+            wire["border"] = border
         if id is not None or on_click is not None:
             wire["id"] = node_id
         return wire

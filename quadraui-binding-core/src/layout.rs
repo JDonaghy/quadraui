@@ -10,11 +10,12 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use quadraui::{
-    Align, Justify, Rect, ScrollAxis, SectionSize, SidebarPanel, Spacing, Split, SplitTree, TabBar,
+    Align, Chrome, Justify, Rect, ScrollAxis, SectionSize, SidebarPanel, Spacing, Split, SplitTree,
+    Style, TabBar,
 };
 
 use quadraui::layout::{grid_cell_rects, GridTrack};
-use quadraui::primitive::DynWidget;
+use quadraui::primitive::{DynWidget, Units};
 
 use crate::DecodeError;
 
@@ -163,6 +164,19 @@ pub use quadraui::style_override_tokens;
 /// resolves to the innermost such container as
 /// [`quadraui::UiEvent::ContainerClicked`] (see
 /// [`crate::hit::PaintedHit::Container`]).
+///
+/// `chrome` is this container's own background/border — the wire's
+/// `"border"` sibling key, decoded onto a [`quadraui::Chrome`] the same
+/// way an in-tree [`quadraui::Container`] carries one on its own
+/// `chrome` field. Defaults to [`Chrome::None`], so an existing `"row"`/
+/// `"column"` node with no `"border"` key paints exactly as it always
+/// has. `crate::render::paint_layout`'s own `Row`/`Column` arm paints it
+/// (through an ad hoc zero-child [`quadraui::Container`], never
+/// re-deriving [`Chrome`]'s own paint logic) before this container's
+/// children, which [`Self::content_rect`] then places inside the
+/// resulting border/padding inset — `crate::host::resolve_layout_node`'s
+/// own `Row`/`Column` arm calls the same method, so a nested `Scroll`'s
+/// viewport can't diverge from what is actually painted.
 pub struct LayoutContainer {
     pub children: Vec<LayoutChild>,
     pub spacing: Spacing,
@@ -170,14 +184,15 @@ pub struct LayoutContainer {
     pub align: Align,
     pub wrap: bool,
     pub id: Option<String>,
+    pub chrome: Chrome,
 }
 
 impl LayoutContainer {
     /// Builds a container whose every child uses the default
     /// [`LayoutChild::new`] sizing (`EqualShare`, no min/max) and whose
-    /// `justify`/`align`/`wrap`/`id` are all their defaults — the
-    /// equal-share-only, non-clickable shape. Convenient for a call site
-    /// that only ever deals in bare
+    /// `justify`/`align`/`wrap`/`id`/`chrome` are all their defaults — the
+    /// equal-share-only, non-clickable, chromeless shape. Convenient for a
+    /// call site that only ever deals in bare
     /// [`LayoutNode`]s (most of this crate's own tests, and any decode
     /// path that hasn't been taught the new per-child keys).
     pub fn new(children: Vec<LayoutNode>, spacing: Spacing) -> Self {
@@ -188,7 +203,41 @@ impl LayoutContainer {
             align: Align::default(),
             wrap: false,
             id: None,
+            chrome: Chrome::default(),
         }
+    }
+
+    /// This container's children inset inside `area`: margin, then
+    /// [`Self::chrome`]'s own border (and, on a pixel surface,
+    /// [`quadraui::Chrome::caption_band`]'s layout-time approximation of
+    /// a [`Chrome::Group`] caption's reserved height), then
+    /// [`Self::spacing`]'s padding — the same box-model order an in-tree
+    /// [`quadraui::Container`] resolves for its own children. A plain
+    /// `Chrome::None` container (the pre-`chrome` default) takes the
+    /// `margin`-then-`padding` shortcut [`Spacing::inset`] already
+    /// resolved for every `Row`/`Column` before this field existed, so
+    /// an existing tree with no `"border"` key sees the exact same rect.
+    ///
+    /// Called from both [`crate::render::paint_layout`] (painting
+    /// children into the rect this resolves) and
+    /// [`crate::host::resolve_layout_node`] (resolving nested container
+    /// state, e.g. a `Scroll`'s viewport, against the same rect) — never
+    /// duplicated at either call site, so the two can't drift apart.
+    pub fn content_rect(
+        &self,
+        area: Rect,
+        style: &Style,
+        char_width: f32,
+        line_height: f32,
+        units: Units,
+    ) -> Rect {
+        if matches!(self.chrome, Chrome::None) {
+            return self.spacing.inset(area, char_width, line_height);
+        }
+        let border = self.chrome.border_width(style, units);
+        let band = self.chrome.caption_band(line_height);
+        self.chrome
+            .content_rect(area, &self.spacing, char_width, line_height, border, band)
     }
 }
 
@@ -646,6 +695,7 @@ mod tests {
             align: Align::default(),
             wrap: false,
             id: None,
+            chrome: Chrome::default(),
         });
         let error = validate_unique_leaf_ids("test", &node).unwrap_err();
         assert_eq!(error.code(), "decode_failed");
@@ -720,6 +770,7 @@ mod tests {
             align: Align::default(),
             wrap: false,
             id: Some("tile".to_string()),
+            chrome: Chrome::default(),
         });
         let error = validate_unique_leaf_ids("test", &node).unwrap_err();
         assert_eq!(error.code(), "decode_failed");
@@ -747,6 +798,7 @@ mod tests {
             align: Align::default(),
             wrap: false,
             id: None,
+            chrome: Chrome::default(),
         });
         assert!(validate_unique_leaf_ids("test", &node).is_ok());
     }

@@ -293,6 +293,64 @@ fn row_with_no_id_key_decodes_to_none() {
     assert_eq!(container.id, None);
 }
 
+/// A `"row"`/`"column"` node's `"border"` key decodes onto
+/// [`crate::layout::LayoutContainer::chrome`] — a bare string for
+/// [`Chrome::Fill`]/[`Chrome::Frame`], and `{"group": {"caption": ...}}`
+/// for [`Chrome::Group`].
+#[test]
+fn round_trips_a_row_nodes_border_key() {
+    let value = json!({
+        "row": [{"id": "a", "button": {"id": "a", "label": "A"}}],
+        "border": "frame",
+    });
+    let node = decode(&value).expect("valid row with border");
+    let LayoutNode::Row(container) = node else {
+        panic!("expected a row node");
+    };
+    assert_eq!(container.chrome, Chrome::Frame);
+
+    let value = json!({
+        "column": [{"id": "a", "button": {"id": "a", "label": "A"}}],
+        "border": {"group": {"caption": "Settings"}},
+    });
+    let node = decode(&value).expect("valid column with border");
+    let LayoutNode::Column(container) = node else {
+        panic!("expected a column node");
+    };
+    assert_eq!(
+        container.chrome,
+        Chrome::Group {
+            caption: "Settings".to_string()
+        }
+    );
+}
+
+/// Missing `"border"` decodes to [`Chrome::None`] -- the pre-`chrome`
+/// shape every `"row"`/`"column"` node had before this key existed.
+#[test]
+fn row_with_no_border_key_decodes_to_chrome_none() {
+    let value = json!({
+        "row": [{"id": "a", "button": {"id": "a", "label": "A"}}],
+    });
+    let node = decode(&value).expect("valid row");
+    let LayoutNode::Row(container) = node else {
+        panic!("expected a row node");
+    };
+    assert_eq!(container.chrome, Chrome::None);
+}
+
+/// An unrecognised `"border"` string is a decode error naming what is
+/// accepted instead.
+#[test]
+fn rejects_an_unknown_border_value() {
+    let value = json!({
+        "row": [{"id": "a", "button": {"id": "a", "label": "A"}}],
+        "border": "bogus",
+    });
+    let err = err(decode(&value));
+    assert!(err.to_string().contains("must be one of"), "{err}");
+}
+
 /// A non-string `"id"` value is a decode error naming the key, not a
 /// silent coercion.
 #[test]
