@@ -41,7 +41,7 @@
 use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive, A11yRole};
 use crate::event::{MouseButton, Rect};
 use crate::interactive::{
-    EventCx, FocusSpec, Interactive, Never, PointerKind, RoutedEvent, WidgetAction,
+    EventCx, FocusPolicy, FocusSpec, Interactive, Never, PointerKind, RoutedEvent, WidgetAction,
 };
 use crate::layout::stack::{
     quantise_margin_horizontal, quantise_margin_vertical, quantise_spacing_horizontal,
@@ -278,6 +278,21 @@ pub struct Container {
     /// follows (e.g. [`crate::BoardModel::selected_card_id`]). No effect
     /// on [`Chrome::None`].
     pub selected: bool,
+    /// This container's own [`A11yInfo::role`]. Defaults to
+    /// [`A11yRole::Group`], matching every `Container` built before this
+    /// field existed — a plain layout box reads as a generic grouping to
+    /// an assistive technology unless the app names something more
+    /// specific (e.g. [`A11yRole::Toolbar`] for a container standing in
+    /// for one).
+    pub role: A11yRole,
+    /// Whether the host's recursive focus-stop walk descends into
+    /// [`Self::children`] — see [`FocusPolicy`]. Defaults to
+    /// [`FocusPolicy::Flow`]: a `Container`'s own descendants are
+    /// reachable by Tab unless the app opts a particular container out
+    /// with [`FocusPolicy::Skip`] (e.g. a decorative wrapper around
+    /// otherwise-focusable content that should never receive keyboard
+    /// focus at all).
+    pub focus: FocusPolicy,
     /// Whether this container reports a press/double-click no child
     /// claims as [`crate::UiEvent::ContainerClicked`] under
     /// [`Self::id`] — see the module doc. Defaults to `false`, so an
@@ -287,8 +302,8 @@ pub struct Container {
 }
 
 impl Container {
-    /// An empty container over `flow`, default style, no spacing and no
-    /// chrome.
+    /// An empty container over `flow`, default style, no spacing, no
+    /// chrome, [`A11yRole::Group`] and [`FocusPolicy::Flow`].
     pub fn new(id: WidgetId, flow: Flow) -> Self {
         Self {
             id,
@@ -298,6 +313,8 @@ impl Container {
             spacing: Spacing::default(),
             chrome: Chrome::default(),
             selected: false,
+            role: A11yRole::Group,
+            focus: FocusPolicy::Flow,
             clickable: false,
         }
     }
@@ -329,6 +346,18 @@ impl Container {
     /// This container with [`Self::selected`] replaced.
     pub fn with_selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// This container with [`Self::role`] replaced.
+    pub fn with_role(mut self, role: A11yRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// This container with [`Self::focus`] replaced.
+    pub fn with_focus(mut self, focus: FocusPolicy) -> Self {
+        self.focus = focus;
         self
     }
 
@@ -879,7 +908,7 @@ impl Primitive for Container {
 
 impl A11yPrimitive for Container {
     fn a11y_info(&self) -> A11yInfo {
-        A11yInfo::new().with_role(A11yRole::Group)
+        A11yInfo::new().with_role(self.role)
     }
 
     /// Each child's own [`A11yPrimitive::a11y_info`]/`a11y_children`,
@@ -926,6 +955,11 @@ impl Interactive for Container {
     /// [`crate::frame_tree::FrameTree::push_container`] contract.
     fn focus(&self) -> FocusSpec {
         FocusSpec::None
+    }
+
+    /// [`Self::focus`]'s policy field — see [`FocusPolicy`]'s own doc.
+    fn focus_policy(&self) -> FocusPolicy {
+        self.focus
     }
 
     /// [`Self::clickable`] reports a press/double-click as
@@ -979,6 +1013,8 @@ impl std::fmt::Debug for Container {
             .field("spacing", &self.spacing)
             .field("chrome", &self.chrome)
             .field("selected", &self.selected)
+            .field("role", &self.role)
+            .field("focus", &self.focus)
             .field("clickable", &self.clickable)
             .finish()
     }

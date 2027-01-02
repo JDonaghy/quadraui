@@ -176,7 +176,7 @@
 use std::collections::HashMap;
 
 use serde::ser::SerializeStruct;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::a11y::{A11yAction, A11yChecked, A11yInfo, A11yLive, A11yRole};
 use crate::event::Rect;
@@ -310,7 +310,7 @@ impl Serialize for A11yNodeId {
 /// for the same logical child across frames — prefer a widget id's
 /// string over a positional index where the primitive has one. The
 /// child's node id is `parent.child(&key)`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct A11yChild {
     /// Stable per-parent key; combined with the parent's id to form the
     /// child's node id.
@@ -1017,11 +1017,21 @@ fn build_tree(
         // `A11yTreeBuilder::with_children`) replaces the primitive's own
         // derived children wholesale — there is no per-child merge, since
         // the override exists precisely for shapes (markdown headings and
-        // links) the primitive cannot derive at all.
+        // links) the primitive cannot derive at all. Falling short of an
+        // explicit override, a widget captured as `OwnedContent::Opaque`
+        // (a `Container`, since `Box<dyn DynWidget>` can't implement
+        // `serde::Serialize`) still shows its own real nested children —
+        // `frame.opaque_children_of` captured them at `from_layout` time,
+        // since the widget itself doesn't survive past capture — rather
+        // than `describe`'s own fallback, which has none at all.
         let children: &[A11yChild] = match &owned.widget_id {
             Some(widget) => children_overrides
                 .get(widget)
                 .map(Vec::as_slice)
+                .or_else(|| {
+                    let opaque = frame.opaque_children_of(widget);
+                    (!opaque.is_empty()).then_some(opaque)
+                })
                 .unwrap_or(&described.children),
             None => &described.children,
         };
@@ -2829,6 +2839,63 @@ mod tests {
             .expect("surface node");
         assert_eq!(node.role(), A11yRole::Group);
         assert_eq!(node.label(), Some("Floating panel"));
+    }
+
+    /// A `Container` reached through `Surface::Widget` can't capture into
+    /// a concrete [`OwnedContent`] variant (`Box<dyn DynWidget>` has no
+    /// `serde::Serialize`), so it takes the same `OwnedContent::Opaque`
+    /// path [`unmapped_primitive_is_a_labelled_group`] exercises — but
+    /// unlike a primitive with no real a11y story, a `Container`'s own
+    /// [`crate::a11y::A11yPrimitive::a11y_children`] nests every
+    /// descendant, to any depth, with a real role of its own
+    /// ([`Container::with_role`]); that nesting must still reach the
+    /// snapshot, not just the container's own flat `a11y_info`.
+    #[test]
+    fn opaque_container_shows_its_nested_roles_through_the_snapshot() {
+        use crate::primitives::container::{Child, Container, Flow};
+        use crate::primitives::text_display::TextDisplay;
+
+        let mut caption = TextDisplay::new(WidgetId::new("caption"));
+        caption.title = Some(StyledText::plain("Caption"));
+        let inner = Container::new(WidgetId::new("inner"), Flow::Column)
+            .with_role(A11yRole::Toolbar)
+            .with_children([Child::new(caption)]);
+        let outer =
+            Container::new(WidgetId::new("outer"), Flow::Row).with_children([Child::new(inner)]);
+
+        let frame = frame_with(vec![Surface::Widget {
+            rect: Rect::new(0.0, 0.0, 30.0, 10.0),
+            widget: Box::new(outer),
+        }]);
+        let tree = frame_to_tree(&frame, &FocusTree::new());
+
+        let outer_node = tree
+            .children_of(tree.root())
+            .first()
+            .copied()
+            .expect("outer Container node");
+        assert_eq!(
+            outer_node.role(),
+            A11yRole::Group,
+            "outer Container keeps its default role"
+        );
+        let inner_node = tree
+            .children_of(outer_node.id)
+            .first()
+            .copied()
+            .expect("the outer Container's nested inner Container");
+        assert_eq!(
+            inner_node.role(),
+            A11yRole::Toolbar,
+            "the nested Container's own with_role must reach the snapshot"
+        );
+        let caption_node = tree
+            .children_of(inner_node.id)
+            .first()
+            .copied()
+            .expect("the inner Container's own nested leaf");
+        assert_eq!(caption_node.role(), A11yRole::Document);
+        assert_eq!(caption_node.label(), Some("Caption"));
     }
 
     #[test]

@@ -772,8 +772,13 @@ where
     // `route_widget_key`/`WidgetEventHost` read it below. Cheap to
     // rebuild every routed event, same tradeoff `app.frame_tree` above
     // already makes (see this module's doc on why a `FrameTree` node
-    // can't be cached across the frame).
-    backend.focus_tree_mut().sync(&tree);
+    // can't be cached across the frame). Recursive so a descendant's own
+    // focus stop, however deeply nested under a `Container`, is a real
+    // tab stop too — built with an immutable borrow of `backend` before
+    // `focus_tree_mut()`'s mutable one, via `adopt_rebuilt`, since the
+    // two can't be held at once.
+    let rebuilt_focus = crate::focus::FocusTree::from_frame_tree_recursive(&tree, backend);
+    backend.focus_tree_mut().adopt_rebuilt(rebuilt_focus);
 
     // Open popups sit above every node: they see the event first.
     resolve_tree_popups(backend, &mut tree);
@@ -4065,6 +4070,7 @@ mod container_routing_tests {
         pressed: bool,
         hovered: bool,
         released: bool,
+        moved: bool,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4147,6 +4153,13 @@ mod container_routing_tests {
                     ..
                 } => {
                     state.hovered = false;
+                    Handled::Consumed
+                }
+                RoutedEvent::Pointer {
+                    kind: PointerKind::Move,
+                    ..
+                } => {
+                    state.moved = true;
                     Handled::Consumed
                 }
                 _ => Handled::Ignored,
@@ -4481,6 +4494,132 @@ mod container_routing_tests {
             backend.widget_routing_mut().unwrap().captured,
             None,
             "the Leaf's own `release_pointer` call must clear the capture"
+        );
+    }
+
+    /// A drag that starts on the nested `Leaf` (captured on press) keeps
+    /// routing to it by id once the pointer moves outside the `Row`'s own
+    /// rect entirely — `route_widget_move`'s captured branch dispatches
+    /// by id ([`dispatch_to_id`]) with no rect-containment check, so a
+    /// drag already in progress never loses its target just because the
+    /// pointer left the container it started in.
+    #[test]
+    fn a_drag_on_the_nested_leaf_keeps_routing_outside_the_containers_rect() {
+        let (mut backend, mut app) = harness();
+
+        preprocess_event(mouse_down_at(1.0, 0.0), &mut backend, &mut app);
+        assert_eq!(
+            backend.widget_routing_mut().unwrap().captured,
+            Some(app.leaf)
+        );
+
+        // `nested_tree`'s Row is only `Rect::new(0.0, 0.0, 20.0, 10.0)` —
+        // this point is well outside it.
+        preprocess_event(
+            UiEvent::MouseMoved {
+                position: Point::new(500.0, 500.0),
+                buttons: Default::default(),
+            },
+            &mut backend,
+            &mut app,
+        );
+        assert!(
+            leaf_state(&app).moved,
+            "the captured Leaf must still receive PointerKind::Move outside the Row's rect"
+        );
+        assert_eq!(
+            backend.widget_routing_mut().unwrap().captured,
+            Some(app.leaf),
+            "the capture survives a move outside the container entirely"
+        );
+    }
+
+    /// [`crate::focus::FocusTree::from_frame_tree_recursive`] expands a
+    /// `Row > Column > Leaf` tree's stops through [`DynWidget::children`]
+    /// the same way hit-testing/hover/press already recurse: the nested
+    /// `Leaf`'s own [`FocusSpec::Stop`] is a real stop, addressed under
+    /// its own id, even though neither `Row` nor `Column` contributes one
+    /// of their own (both are `non_interactive`-shaped — `focus()`
+    /// answers [`FocusSpec::None`]).
+    #[test]
+    fn recursive_focus_stops_reach_the_nested_leaf_across_three_levels() {
+        let (backend, app) = harness();
+        let tree = app.frame_tree(());
+
+        let stops = crate::focus::FocusTree::from_frame_tree_recursive(&tree, &backend);
+
+        assert_eq!(
+            stops.tab_order(),
+            vec![(app.leaf, None)],
+            "only the nested Leaf contributes a stop, across Row > Column > Leaf"
+        );
+    }
+
+    /// `Row[Column[a, b], Column[c, d]]`: the recursive walk's tab order
+    /// is full tree/DFS order (`a, b, c, d`), not a flat sort of every
+    /// stop's own rect. Both columns' first leaf lands on the row's top
+    /// half and its second leaf on the bottom half, so `b` and `c` share
+    /// a row — a reading-order sort over every individual stop would
+    /// interleave the two columns into `a, c, b, d`.
+    #[test]
+    fn recursive_focus_stops_follow_tree_order_not_a_flat_reading_order_sort() {
+        let a = WidgetId::new("a");
+        let b = WidgetId::new("b");
+        let c = WidgetId::new("c");
+        let d = WidgetId::new("d");
+        let column_1 = Container::new(WidgetId::new("col1"), Flow::Column)
+            .with_children([Child::new(Leaf::new(a)), Child::new(Leaf::new(b))]);
+        let column_2 = Container::new(WidgetId::new("col2"), Flow::Column)
+            .with_children([Child::new(Leaf::new(c)), Child::new(Leaf::new(d))]);
+        let row = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_children([Child::new(column_1), Child::new(column_2)]);
+
+        let mut tree = FrameTree::new();
+        tree.push(
+            WidgetId::new("row"),
+            Rect::new(0.0, 0.0, 20.0, 10.0),
+            Box::new(row),
+        );
+
+        let backend = TuiBackend::new();
+        let stops = crate::focus::FocusTree::from_frame_tree_recursive(&tree, &backend);
+
+        assert_eq!(
+            stops.tab_order(),
+            vec![(a, None), (b, None), (c, None), (d, None)],
+            "tree order must not be broken up by a flat rect sort: {:?}",
+            stops.tab_order()
+        );
+    }
+
+    /// [`crate::FocusPolicy::Skip`] on a nested `Container` excludes its
+    /// whole subtree from the recursive focus-stop walk — the `Leaf`
+    /// nested under a `Skip`-policy `Column` is unreachable by Tab, even
+    /// though it is still painted, hit-tested and routable by mouse
+    /// exactly as before (this only governs keyboard tab order).
+    #[test]
+    fn focus_policy_skip_excludes_the_whole_nested_subtree() {
+        let row = WidgetId::new("row");
+        let column = WidgetId::new("column");
+        let leaf = WidgetId::new("leaf");
+        let column_widget = Container::new(column, Flow::Column)
+            .with_focus(crate::interactive::FocusPolicy::Skip)
+            .with_children([Child::new(Leaf::new(leaf)).with_size(StackChild {
+                size: SectionSize::Fixed(1),
+                min: None,
+                max: None,
+            })]);
+        let row_widget = Container::new(row, Flow::Row).with_children([Child::new(column_widget)]);
+        let mut tree = FrameTree::new();
+        tree.push(row, Rect::new(0.0, 0.0, 20.0, 10.0), Box::new(row_widget));
+
+        let backend = TuiBackend::new();
+        let stops = crate::focus::FocusTree::from_frame_tree_recursive(&tree, &backend);
+
+        assert!(
+            stops.tab_order().is_empty(),
+            "Skip on the Column must exclude the Leaf nested under it: {:?}",
+            stops.tab_order()
         );
     }
 }

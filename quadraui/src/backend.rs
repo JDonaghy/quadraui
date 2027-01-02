@@ -2788,8 +2788,97 @@ pub trait DrawsPrimitives: Backend {
                 focus_ring,
                 caret_rect,
             });
+            // Record every descendant `w` itself holds (`Container`'s own
+            // children, to any depth) *after* `w`'s own record above —
+            // `PaintedWidgets::painted_hit`'s "topmost (last-recorded)
+            // wins" rule must prefer a descendant over the container
+            // wrapping it, the same way it prefers one widget painted
+            // over another. Walks `layout` (not `recorded`, already
+            // moved above) — the same owned value this call already
+            // painted with and is about to return, so the record matches
+            // exactly what's on screen.
+            record_descendant_widgets(self, state, w, layout.as_ref());
         }
         layout
+    }
+}
+
+/// Recurses into `widget`'s own [`DynWidget::children`] (already resolved
+/// against `layout`, e.g. [`crate::Container`]'s children at their
+/// absolute rects) and records each identified one into
+/// [`crate::primitive::PaintedWidgets`], the same record
+/// [`DrawsPrimitives::draw_dyn`] keeps for the widget it was called
+/// with — so [`crate::primitive::painted_hit`]/`painted_layout`/
+/// `painted_focus_ring`/`painted_caret_rect` answer by id for any
+/// descendant, however deeply nested, not only the one identified
+/// widget a caller painted directly.
+///
+/// `draw_dyn` paints a container's children itself, through
+/// [`crate::Primitive::paint`]/[`crate::Primitive::paint_cells`], not by
+/// calling back into `draw_dyn` for each one — so nothing records them
+/// without this walk. Each child's own layout is a second
+/// [`crate::primitive::DynWidget::layout`] resolution against its
+/// already-known rect via [`layout_like_paint`] (pure by contract: same
+/// widget, same rect, same answer `paint` already used), since
+/// [`PlacedChild::layout`] borrows from this call's own `layout`
+/// argument and this record needs an owned, `'static` copy to outlive
+/// it. A child with no id of its own ([`DynWidget::id`] answering `None`)
+/// is not recorded — there is nothing to address it by — but its own
+/// children (if any) are still walked, so an unidentified wrapper never
+/// hides an identified grandchild.
+///
+/// [`PlacedChild::rect`] is already absolute (every built-in container
+/// resolves its children's rects against the absolute rect it was
+/// itself laid out at, not widget-local), so — unlike
+/// [`crate::interactive::Interactive::sub_regions`]'s widget-local
+/// rects — it needs no translation against a parent offset here.
+fn record_descendant_widgets<B: Backend + ?Sized>(
+    backend: &B,
+    state: &dyn PaintState,
+    widget: &dyn DynWidget,
+    layout: &dyn PrimitiveLayout,
+) {
+    for child in widget.children(layout) {
+        let Some(&id) = child.widget.id() else {
+            record_descendant_widgets(backend, state, child.widget, child.layout);
+            continue;
+        };
+        let fresh = layout_like_paint(backend, child.widget, child.rect);
+        let sub_regions: Vec<_> = child
+            .widget
+            .sub_regions(fresh.as_ref())
+            .into_iter()
+            .map(|(r, sub)| {
+                (
+                    Rect::new(r.x + child.rect.x, r.y + child.rect.y, r.width, r.height),
+                    sub,
+                )
+            })
+            .collect();
+        let hover_targets = child.widget.hover_on_sub_regions_only().then(|| {
+            sub_regions
+                .iter()
+                .map(|(_, sub)| *sub)
+                .filter(|sub| child.widget.sub_region_name(*sub).is_none())
+                .collect()
+        });
+        let focus_ring = child.widget.focus_ring(fresh.as_ref()).resolve(child.rect);
+        let caret_rect =
+            crate::widget_state::with_widget_state_ref(child.widget.id(), |widget_state| {
+                child.widget.caret_rect(widget_state, fresh.as_ref())
+            })
+            .map(|r| Rect::new(r.x + child.rect.x, r.y + child.rect.y, r.width, r.height));
+        crate::primitive::record_painted_widget(crate::primitive::PaintedWidget {
+            id,
+            rect: child.rect,
+            layout: fresh,
+            sub_regions,
+            hover_targets,
+            paint_state: crate::primitive::PaintStateSnapshot::of(state),
+            focus_ring,
+            caret_rect,
+        });
+        record_descendant_widgets(backend, state, child.widget, child.layout);
     }
 }
 
