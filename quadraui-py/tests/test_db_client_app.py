@@ -455,6 +455,11 @@ def test_ctrl_t_and_ctrl_w_reach_the_menu_handlers(db, h):
     calls = []
     original = db.on_menu_activate
     db.on_menu_activate = lambda item: (calls.append(item), original(item))
+    # The menu's own `on_activate` callback is captured fresh by each
+    # render (the same `MenuActivated` a click resolves through), so a
+    # swap made after the last render needs one of its own before a
+    # key_equivalent reaches it.
+    h.refresh()
     h.press("t", ctrl=True)
     h.press("w", ctrl=True)
     assert calls == ["menu:file:new-query", "menu:file:close-tab"]
