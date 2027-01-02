@@ -174,6 +174,24 @@ fn menu_width(backend: &dyn Backend, items: &[ContextMenuItem]) -> f32 {
     crate::primitives::context_menu::level_width(&ctx, items, ctx.line_height)
 }
 
+/// The viewport and border-ring inset a single
+/// [`Primitive::layout`] call resolves for `menu` on `backend`: the
+/// viewport [`ContextMenu::layout`]/[`ContextMenu::layout_at`] place
+/// against, and the ring width [`paint_placed_menu`] grows the painted
+/// box by on every side (one cell on TUI, zero on GTK/macOS/Win). The
+/// rect handed to `layout_primitive` only selects which layout runs;
+/// neither resolved value depends on it, so any rect works here. Callers
+/// that need both values call this once instead of
+/// [`menu_viewport`]/[`menu_border_inset`] separately, which each run
+/// their own `layout_primitive` pass.
+///
+/// [`Primitive::layout`]: crate::primitive::Primitive::layout
+fn menu_viewport_and_inset(backend: &dyn Backend, menu: &ContextMenu) -> (Rect, f32) {
+    let vp = backend.viewport();
+    let layout = backend.layout_primitive(Rect::new(0.0, 0.0, vp.width, vp.height), menu);
+    (layout.viewport, layout.border_inset)
+}
+
 /// The rect a host hands [`ContextMenu::layout`]/[`ContextMenu::layout_at`]
 /// as its viewport: `backend`'s whole surface, inset on every side by the
 /// border ring [`ContextMenuPrimitiveLayout::border_inset`] reserves, so a
@@ -182,10 +200,21 @@ fn menu_width(backend: &dyn Backend, items: &[ContextMenuItem]) -> f32 {
 ///
 /// [`ContextMenuPrimitiveLayout::border_inset`]: crate::primitives::context_menu::ContextMenuPrimitiveLayout::border_inset
 pub(crate) fn menu_viewport(backend: &dyn Backend, menu: &ContextMenu) -> Rect {
-    let vp = backend.viewport();
-    backend
-        .layout_primitive(Rect::new(0.0, 0.0, vp.width, vp.height), menu)
-        .viewport
+    menu_viewport_and_inset(backend, menu).0
+}
+
+/// The border ring width [`paint_placed_menu`] grows the painted box by
+/// on every side: one cell on TUI, zero on GTK/macOS/Win. The rect handed
+/// in only selects which [`Primitive::layout`] runs; the resolved inset
+/// doesn't depend on it, so any rect works here. Non-test callers that
+/// also need the viewport use [`menu_viewport_and_inset`] directly to
+/// avoid a second `layout_primitive` pass; this wrapper exists for tests
+/// that only need the inset.
+///
+/// [`Primitive::layout`]: crate::primitive::Primitive::layout
+#[cfg(all(test, feature = "tui"))]
+pub(crate) fn menu_border_inset(backend: &dyn Backend, menu: &ContextMenu) -> f32 {
+    menu_viewport_and_inset(backend, menu).1
 }
 
 /// Paints `menu` at its already-placed `layout` through the widget
@@ -463,10 +492,30 @@ impl ContextMenuController {
             anchor.width,
             anchor.height,
         );
+        // A rect anchor (height > 0, e.g. a toolbar button's bounds) grows
+        // by the popup's own border ring on its top and bottom edge before
+        // `layout_at` places the menu against it. `paint_placed_menu` grows
+        // the resolved `bounds` outward by that same `border_inset` when it
+        // paints, so without this the painted ring's edge lands one inset
+        // inside the trigger's own row instead of flush against it — on
+        // TUI, covering the trigger's bottom row when placed `Below`, or
+        // its top row when flipped `Above`. A point anchor (height 0, a
+        // right-click position) has no trigger rect to clear and keeps its
+        // current placement.
+        let (vp, inset) = menu_viewport_and_inset(backend, menu);
+        let anchor = if anchor.height > 0.0 {
+            Rect::new(
+                anchor.x,
+                anchor.y - inset,
+                anchor.width,
+                anchor.height + inset * 2.0,
+            )
+        } else {
+            anchor
+        };
         let lh = menu_line_height(backend);
         let (item_h, sep_h) = menu_item_heights(lh);
         let menu_width = menu_width(backend, &menu.items);
-        let vp = menu_viewport(backend, menu);
         menu.layout_at(anchor, vp, menu_width, |i| {
             if menu.items[i].is_separator() {
                 ContextMenuItemMeasure::new(sep_h)
@@ -680,13 +729,18 @@ mod tests {
 
     /// A `Below`-placed rect anchor with room underneath opens flush
     /// against the trigger's bottom edge, rather than overlapping the
-    /// trigger's own bounds the way a point anchor's origin can.
+    /// trigger's own bounds the way a point anchor's origin can. The
+    /// modal stack only records `layout.bounds` (the items box); the
+    /// *painted* box `paint_placed_menu` actually draws is that box grown
+    /// by `border_inset` on every side, which is the edge that must clear
+    /// the trigger.
     #[test]
     fn open_at_rect_anchor_below_opens_flush_against_trigger_bottom_edge() {
         let mut backend = TuiBackend::new();
         let mut ctl = ContextMenuController::new();
         let mut m = menu();
         m.placement = crate::primitives::context_menu::ContextMenuPlacement::Below;
+        let inset = menu_border_inset(&backend, &m);
         let trigger = Rect::new(2.0, 2.0, 10.0, 1.0);
         ctl.open_at(m, trigger, &mut backend);
         let bounds = backend
@@ -695,18 +749,26 @@ mod tests {
             .top()
             .map(|e| e.bounds)
             .expect("the open menu is on the modal stack");
-        assert_eq!(bounds.y, trigger.y + trigger.height);
+        let painted_top = bounds.y - inset;
+        assert_eq!(
+            painted_top,
+            trigger.y + trigger.height,
+            "painted ring {painted_top} should sit flush against the trigger's bottom edge, not overlap it"
+        );
     }
 
     /// A `Below`-placed rect anchor near the bottom of the viewport, with
     /// no room underneath, auto-flips above so the popup's bottom edge
-    /// sits flush with the trigger's top edge instead of past it.
+    /// sits flush with the trigger's top edge instead of past it — again
+    /// measured on the *painted* box (bounds grown by `border_inset`),
+    /// not the raw items box the modal stack records.
     #[test]
     fn open_at_rect_anchor_below_flips_above_when_no_room_underneath() {
         let mut backend = TuiBackend::new();
         let mut ctl = ContextMenuController::new();
         let mut m = menu();
         m.placement = crate::primitives::context_menu::ContextMenuPlacement::Below;
+        let inset = menu_border_inset(&backend, &m);
         let vp = menu_viewport(&backend, &m);
         let trigger = Rect::new(2.0, vp.y + vp.height - 1.0, 10.0, 1.0);
         ctl.open_at(m, trigger, &mut backend);
@@ -716,9 +778,10 @@ mod tests {
             .top()
             .map(|e| e.bounds)
             .expect("the open menu is on the modal stack");
+        let painted_bottom = bounds.y + bounds.height + inset;
         assert!(
-            bounds.y + bounds.height <= trigger.y,
-            "menu {bounds:?} should sit above trigger {trigger:?}"
+            painted_bottom <= trigger.y,
+            "painted ring bottom {painted_bottom} should sit above trigger {trigger:?}, not overlap it"
         );
     }
 
