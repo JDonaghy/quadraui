@@ -740,6 +740,24 @@ fn native_spec(
     }
 }
 
+/// `child`'s main-axis [`MainAxisSpec`] exactly as [`stack_rects`]
+/// resolves it — `Fixed` size and `min`/`max` quantised into native units
+/// along the `horizontal` (or vertical) axis — so a caller that reasons
+/// about the same children ahead of [`stack_rects`] (a container's adapt
+/// pass) sizes each one the way the geometry will. `content` is `0.0`.
+pub(crate) fn stack_child_main_spec(
+    child: &StackChild,
+    horizontal: bool,
+    char_width: f32,
+    line_height: f32,
+) -> MainAxisSpec {
+    if horizontal {
+        native_spec(child, char_width, quantise_horizontal)
+    } else {
+        native_spec(child, line_height, quantise_vertical)
+    }
+}
+
 /// A per-axis rounding function: `quantise_horizontal` or `quantise_vertical`.
 type Quantise = fn(f32, f32) -> f32;
 

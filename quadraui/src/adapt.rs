@@ -404,9 +404,9 @@ mod tests {
 
     /// A candidate with no floor skips [`AdaptState::Collapsed`] entirely —
     /// it moves straight from [`AdaptState::Shown`] to
-    /// [`AdaptState::Overflowed`] under [`Overflow::Menu`], even though a
-    /// sibling with a floor collapsed first (step 1 tries every
-    /// candidate's cheaper option, not just the floor-less one's).
+    /// [`AdaptState::Overflowed`] under [`Overflow::Menu`]. Step 1 visits
+    /// it first (lowest priority) and skips it, having no floor to
+    /// collapse to, then collapses its floored sibling; step 2 sheds it.
     #[test]
     fn no_floor_skips_straight_to_overflow() {
         let candidates = [

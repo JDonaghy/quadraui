@@ -51,9 +51,9 @@ use crate::interactive::{
     EventCx, FocusPolicy, FocusSpec, Interactive, Never, PointerKind, RoutedEvent, WidgetAction,
 };
 use crate::layout::stack::{
-    quantise_horizontal, quantise_margin_horizontal, quantise_margin_vertical,
-    quantise_spacing_horizontal, quantise_spacing_vertical, quantise_vertical, stack_rects,
-    Spacing, StackChild, StackStyle,
+    apply_min_max, quantise_horizontal, quantise_margin_horizontal, quantise_margin_vertical,
+    quantise_spacing_horizontal, quantise_spacing_vertical, quantise_vertical,
+    stack_child_main_spec, stack_rects, Spacing, StackChild, StackStyle,
 };
 use crate::layout::{resolve_grid_tracks, GridTrack, NaturalSize};
 use crate::paint_surface::PaintSurface;
@@ -216,7 +216,12 @@ pub struct Child {
     /// see `crate::adapt`'s module doc. `None` (the default) means this
     /// child has no smaller shape to offer: the adapt pass moves it
     /// straight from shown to shed (or leaves it alone under
-    /// [`Overflow::Clip`]) with no intermediate collapsed step.
+    /// [`Overflow::Clip`]) with no intermediate collapsed step. Only a
+    /// [`SectionSize::Fixed`]/[`SectionSize::Content`] child ever needs
+    /// one: a flexible (`Percent`/`Weight`/`EqualShare`) child shrinks into
+    /// whatever room is left on its own, so the adapt pass counts it at
+    /// its `min` and never collapses or sheds it for lack of room. Ignored
+    /// for a [`StackStyle::wrap`] stack, which wraps instead.
     pub floor: Option<f32>,
 }
 
@@ -672,8 +677,8 @@ impl Container {
 
     /// Each child's rect inside `rect`, in declaration order, plus the
     /// adapt pass's own report for [`Flow::Row`]/[`Flow::Column`] (`None`
-    /// for [`Flow::Grid`], which has no main axis to shed a child
-    /// along) — the shared geometry [`Primitive::layout`]/
+    /// for [`Flow::Grid`], which has no main axis to shed a child along,
+    /// and for a [`StackStyle::wrap`] stack, which wraps instead) — the shared geometry [`Primitive::layout`]/
     /// [`Primitive::measure`] build on.
     fn child_rects(&self, ctx: &LayoutCtx, rect: Rect) -> (Vec<Rect>, Option<AdaptReport>) {
         let style = Self::resolved_style(ctx.style(), ctx.style_override());
@@ -685,8 +690,15 @@ impl Container {
         match &self.flow {
             Flow::Row | Flow::Column => {
                 let horizontal = self.horizontal();
+                // A wrapping stack moves a child that doesn't fit onto the
+                // next line instead of overflowing, so there is nothing for
+                // the adapt pass to collapse or shed.
+                if self.style.wrap {
+                    let rects = self.stacked_child_rects(ctx, area, horizontal, None);
+                    return (rects, None);
+                }
                 let report = self.adapt_report(ctx, area, horizontal);
-                let rects = self.stacked_child_rects(ctx, area, horizontal, &report);
+                let rects = self.stacked_child_rects(ctx, area, horizontal, Some(&report));
                 (rects, Some(report))
             }
             Flow::Grid { columns, rows } => {
@@ -723,13 +735,26 @@ impl Container {
     }
 
     /// Run `crate::adapt`'s pass over every [`Self::children`] entry's own
-    /// natural main-axis extent (via [`DynWidget::measure`]), so
-    /// [`Self::stacked_child_rects`] and [`Self::menu_projection`] agree on
-    /// exactly what shed. [`LayoutCtx::density`] at [`Density::Compact`]
-    /// tightens the gap between children to `0.0` before the pass runs, on
-    /// top of whatever [`Self::style`]'s own gap already is — a host under
-    /// room pressure gets the tighter packing for free, before any child
-    /// needs to collapse or shed at all.
+    /// main-axis extent, resolved from the same
+    /// [`crate::layout::stack::MainAxisSpec`]
+    /// [`stack_rects`] lays it out by, so [`Self::stacked_child_rects`] and
+    /// [`Self::menu_projection`] agree on exactly what shed:
+    ///
+    /// - a [`SectionSize::Fixed`] child counts its quantised fixed size;
+    /// - a [`SectionSize::Content`] child counts its measurement
+    ///   ([`DynWidget::measure`]);
+    /// - a [`SectionSize::Percent`]/[`SectionSize::Weight`]/
+    ///   [`SectionSize::EqualShare`] child counts only its `min` (or
+    ///   `0.0`): [`stack_rects`] shrinks it into whatever room is left, so
+    ///   it never overflows on its own account;
+    ///
+    /// and every natural size and [`Child::floor`] is clamped by the
+    /// child's own `min`/`max` exactly as [`stack_rects`] clamps it.
+    /// [`LayoutCtx::density`] at [`Density::Compact`] tightens the gap
+    /// between children to `0.0` before the pass runs, on top of whatever
+    /// [`Self::style`]'s own gap already is — a host under room pressure
+    /// gets the tighter packing for free, before any child needs to
+    /// collapse or shed at all.
     fn adapt_report(&self, ctx: &LayoutCtx, area: Rect, horizontal: bool) -> AdaptReport {
         let gap = if horizontal {
             quantise_spacing_horizontal(self.style.gap, ctx.char_width)
@@ -746,23 +771,34 @@ impl Container {
             .children
             .iter()
             .map(|child| {
-                let natural = child
-                    .widget
-                    .measure(ctx, Size::new(area.width, area.height))
-                    .main(horizontal)
-                    .unwrap_or(0.0);
+                let spec =
+                    stack_child_main_spec(&child.size, horizontal, ctx.char_width, ctx.line_height);
+                let raw = match spec.size {
+                    SectionSize::Fixed(v) => v as f32,
+                    SectionSize::Content => child
+                        .widget
+                        .measure(ctx, Size::new(area.width, area.height))
+                        .main(horizontal)
+                        .unwrap_or(0.0),
+                    SectionSize::Percent(_) | SectionSize::Weight(_) | SectionSize::EqualShare => {
+                        0.0
+                    }
+                };
+                let natural = apply_min_max(&spec, raw);
                 let mut candidate = AdaptCandidate::new(natural, child.priority);
                 if let Some(floor) = child.floor {
                     // A floor is a size constraint like `Fixed`/`min`/`max`,
                     // not a gap: round it up the same way `stacked_child_rects`
-                    // rounds up a `SectionSize::Fixed`, so the report and the
-                    // rects agree on exactly how much room it needs.
+                    // rounds up a `SectionSize::Fixed`, then clamp it the way
+                    // `stack_rects` clamps the collapsed child's fixed size,
+                    // so the report and the rects agree on exactly how much
+                    // room it needs.
                     let floor = if horizontal {
                         quantise_horizontal(floor, ctx.char_width)
                     } else {
                         quantise_vertical(floor, ctx.line_height)
                     };
-                    candidate = candidate.with_floor(floor);
+                    candidate = candidate.with_floor(apply_min_max(&spec, floor));
                 }
                 candidate
             })
@@ -770,7 +806,8 @@ impl Container {
         adapt(&candidates, available, gap, self.overflow)
     }
 
-    /// [`Self::children`]'s own rects once `report` has decided which ones
+    /// [`Self::children`]'s own rects once `report` (`None`: every child
+    /// shown) has decided which ones
     /// collapse to [`Child::floor`] or shed out of the main flow — the
     /// [`AdaptState::Overflowed`] ones are dropped from the
     /// [`stack_rects`] call entirely (so the ones left behind share
@@ -783,16 +820,21 @@ impl Container {
         ctx: &LayoutCtx,
         area: Rect,
         horizontal: bool,
-        report: &AdaptReport,
+        report: Option<&AdaptReport>,
     ) -> Vec<Rect> {
+        let state = |i: usize| {
+            report
+                .and_then(|r| r.states.get(i).copied())
+                .unwrap_or(AdaptState::Shown)
+        };
         let kept: Vec<usize> = (0..self.children.len())
-            .filter(|&i| report.states[i] != AdaptState::Overflowed)
+            .filter(|&i| state(i) != AdaptState::Overflowed)
             .collect();
         let sizing: Vec<StackChild> = kept
             .iter()
             .map(|&i| {
                 let child = &self.children[i];
-                if report.states[i] == AdaptState::Collapsed {
+                if state(i) == AdaptState::Collapsed {
                     StackChild {
                         // A floor is a size constraint: round up, not to
                         // the nearest unit, so a fractional-pixel floor
@@ -843,6 +885,9 @@ impl Container {
     /// clip (`docs/decisions/DECISIONS.md` D-041). Empty when
     /// [`Self::overflow`] is [`Overflow::Clip`], `layout` is a
     /// [`Flow::Grid`]'s own (no adapt pass ran), or nothing shed.
+    /// `layout` must be this container's own [`Primitive::layout`]
+    /// result: children are looked up by index, and a layout from another
+    /// container is not detected.
     pub fn menu_projection<'a>(&'a self, layout: &ContainerLayout) -> Vec<&'a Child> {
         let Some(report) = &layout.adapt else {
             return Vec::new();
@@ -1551,6 +1596,133 @@ mod tests {
         let projected = container.menu_projection(&layout);
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0].widget.id(), Some(&WidgetId::new("b")));
+    }
+
+    /// A leaf measuring `measured` wide, sized [`SectionSize::Fixed`]`(fixed)`.
+    fn fixed_size_child(id: &str, measured: f32, fixed: u16) -> Child {
+        Child::new(FixedWidth::new(id, measured)).with_size(StackChild {
+            size: SectionSize::Fixed(fixed),
+            ..StackChild::default()
+        })
+    }
+
+    /// A [`SectionSize::Fixed`] child is counted at its fixed size, not
+    /// its (smaller) measurement: two `Fixed(20)` children over 5-wide
+    /// leaves don't fit 30, so [`Overflow::Menu`] sheds one, and the
+    /// surviving rect is the 20 the report counted.
+    #[test]
+    fn fixed_children_adapt_by_their_fixed_size_not_their_measurement() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_overflow(Overflow::Menu)
+            .with_children([
+                fixed_size_child("a", 5.0, 20),
+                fixed_size_child("b", 5.0, 20).with_priority(Priority::LOW),
+            ]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 30.0, 1.0));
+        let report = layout.adapt.as_ref().expect("Row always reports adapt");
+        assert_eq!(
+            report.states,
+            vec![AdaptState::Shown, AdaptState::Overflowed]
+        );
+        assert!(!report.floor_reached);
+        assert_eq!(layout.children[0].rect.width, 20.0);
+        assert_eq!(layout.children[1].rect.width, 0.0);
+        let projected = container.menu_projection(&layout);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].widget.id(), Some(&WidgetId::new("b")));
+    }
+
+    /// The reverse: a `Fixed(2)` child whose leaf measures 50 only ever
+    /// takes 2, so a 10-wide row of it and a 5-wide sibling fits with
+    /// nothing collapsed or shed.
+    #[test]
+    fn small_fixed_child_with_a_large_measurement_is_not_shed() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_overflow(Overflow::Menu)
+            .with_children([
+                fixed_size_child("a", 50.0, 2)
+                    .with_priority(Priority::LOW)
+                    .with_floor(1.0),
+                fixed_child("b", 5.0),
+            ]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 10.0, 1.0));
+        let report = layout.adapt.as_ref().expect("Row always reports adapt");
+        assert_eq!(report.states, vec![AdaptState::Shown, AdaptState::Shown]);
+        assert!(!report.floor_reached);
+        assert_eq!(layout.children[0].rect.width, 2.0);
+        assert_eq!(layout.children[1].rect.width, 5.0);
+    }
+
+    /// A collapsed child's `min` wins over a smaller [`Child::floor`] in
+    /// both the report and the rect: the floor counted is the clamped 6,
+    /// so a 12-wide row of two 10-wide children floored at 2 (min 6) still
+    /// can't fit and sheds one under [`Overflow::Menu`].
+    #[test]
+    fn collapsed_floor_is_clamped_by_min_in_report_and_rects() {
+        let min_child = |id: &str| {
+            Child::new(FixedWidth::new(id, 10.0))
+                .with_size(StackChild {
+                    size: SectionSize::Content,
+                    min: Some(7.0),
+                    max: None,
+                })
+                .with_floor(2.0)
+        };
+        let container = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_overflow(Overflow::Menu)
+            .with_children([min_child("a"), min_child("b").with_priority(Priority::LOW)]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 12.0, 1.0));
+        let report = layout.adapt.as_ref().expect("Row always reports adapt");
+        assert_eq!(
+            report.states,
+            vec![AdaptState::Collapsed, AdaptState::Overflowed]
+        );
+        assert!(!report.floor_reached);
+        // Collapsed to its floor, clamped up to its min — 7, not 2.
+        assert_eq!(layout.children[0].rect.width, 7.0);
+        assert_eq!(layout.children[1].rect.width, 0.0);
+    }
+
+    /// Flexible (default [`SectionSize::EqualShare`]) children share the
+    /// room [`stack_rects`] has without overflowing it, so the adapt pass
+    /// never reports the floor for them, however wide their leaves measure.
+    #[test]
+    fn flexible_children_never_reach_the_floor() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row).with_children([
+            Child::new(FixedWidth::new("a", 50.0)),
+            Child::new(FixedWidth::new("b", 50.0)),
+        ]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 10.0, 1.0));
+        let report = layout.adapt.as_ref().expect("Row always reports adapt");
+        assert_eq!(report.states, vec![AdaptState::Shown, AdaptState::Shown]);
+        assert!(!report.floor_reached);
+        assert_eq!(layout.children[0].rect.width, 5.0);
+        assert_eq!(layout.children[1].rect.width, 5.0);
+    }
+
+    /// A [`StackStyle::wrap`] row wraps a child that doesn't fit onto the
+    /// next line instead of shedding it: no adapt report, nothing
+    /// projected, every child laid out at its own size.
+    #[test]
+    fn wrapping_row_skips_the_adapt_pass() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_style(StackStyle {
+                wrap: true,
+                ..StackStyle::default()
+            })
+            .with_overflow(Overflow::Menu)
+            .with_children([
+                fixed_child("a", 8.0).with_floor(4.0),
+                fixed_child("b", 8.0)
+                    .with_priority(Priority::LOW)
+                    .with_floor(4.0),
+            ]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 10.0, 4.0));
+        assert!(layout.adapt.is_none());
+        assert!(container.menu_projection(&layout).is_empty());
+        assert_eq!(layout.children[0].rect.width, 8.0);
+        assert_eq!(layout.children[1].rect.width, 8.0);
+        assert!(layout.children[1].rect.y > layout.children[0].rect.y);
     }
 
     /// [`Density::Compact`] tightens the gap between children to `0.0`
