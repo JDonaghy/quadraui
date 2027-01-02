@@ -58,6 +58,7 @@ const PLATFORM_FILES: &[(&str, &[&str])] = &[
             "run",
             "services",
             "shell_runner",
+            "sixel",
             "testing",
             "text",
             "vt_testing",
@@ -173,7 +174,7 @@ struct BackendBaseline {
 const BACKEND_BASELINES: &[BackendBaseline] = &[
     BackendBaseline {
         dir: "tui",
-        non_test_lines: 10887,
+        non_test_lines: 11528,
     },
     BackendBaseline {
         dir: "gtk",

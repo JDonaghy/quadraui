@@ -50,8 +50,12 @@ mod image_decode;
 // emit_osc52_with` reuses them instead of carrying its own copy.
 mod kitty_graphics;
 mod run;
+// Sixel byte encoding, the image transport for terminals without the
+// Kitty graphics protocol. Only the image paint path calls it.
 pub mod services;
 pub mod shell_runner;
+#[cfg(feature = "tui-images")]
+mod sixel;
 pub mod testing;
 pub mod text;
 // vt100/ANSI-byte-stream conformance observer — needs

@@ -276,36 +276,26 @@ fn setup_terminal(config: RunConfig) -> io::Result<TerminalSetup> {
         let _ = enable_sgr_pixel_mouse(&mut stdout);
     }
 
-    // ── Kitty graphics protocol detection ───────────────────────────────
-    // `QUADRAUI_TUI_GRAPHICS` forces the answer in either direction,
-    // bypassing both the env heuristic and the live probe entirely — see
-    // `caps`'s module doc, "Kitty graphics protocol" section.
-    let kitty_graphics_supported = match super::caps::kitty_graphics_override() {
-        Some(forced) => forced,
-        None => {
-            // A terminal this crate can already name with high confidence
-            // (kitty itself, Ghostty) skips the live round trip entirely —
-            // see `caps::detect_kitty_graphics_from`'s doc for the exact
-            // signals. Everything else gets the live protocol probe,
-            // unless it's sitting behind a multiplexer already known not
-            // to forward escape sequences it doesn't understand — the
-            // identical gap `sgr_pixel_mouse_blocked_by_multiplexer`
-            // exists for, reused here rather than duplicated.
-            super::caps::detect_kitty_graphics()
-                || (!super::caps::sgr_pixel_mouse_blocked_by_multiplexer()
-                    && super::caps::probe_kitty_graphics())
-        }
-    };
-    let kitty_graphics_cell_px = if kitty_graphics_supported {
-        query_kitty_graphics_cell_px()
-    } else {
-        None
-    };
+    // ── Image transport (Kitty graphics or Sixel) ───────────────────────
+    // Chosen in one place, `caps::choose_graphics_transport`: the
+    // `QUADRAUI_TUI_GRAPHICS` override, then the environment fast paths,
+    // then one live probe whose DA1 sentinel answers for Sixel too — unless
+    // a multiplexer that forwards neither protocol sits in between. See
+    // `caps`'s module doc, "Kitty graphics protocol" and "Sixel graphics".
+    let transport = super::caps::choose_graphics_transport(
+        super::caps::graphics_override(),
+        super::caps::detect_kitty_graphics(),
+        super::caps::detect_sixel_graphics(),
+        super::caps::sgr_pixel_mouse_blocked_by_multiplexer(),
+        super::caps::probe_graphics,
+    );
+    let graphics_cell_px = transport.and_then(|_| query_graphics_cell_px());
     // No usable pixel size means there is no correct way to place a
     // graphic, so the capability collapses to unsupported regardless of
-    // the probe/heuristic/override answer above — see
-    // `TuiBackend::kitty_graphics`'s doc.
-    let kitty_graphics_supported = kitty_graphics_supported && kitty_graphics_cell_px.is_some();
+    // the transport chosen above — see `TuiBackend::kitty_graphics`'s doc.
+    let transport = transport.filter(|_| graphics_cell_px.is_some());
+    let kitty_graphics_supported = transport == Some(super::caps::GraphicsTransport::Kitty);
+    let sixel_graphics_supported = transport == Some(super::caps::GraphicsTransport::Sixel);
 
     let mut backend = TuiBackend::new();
     // Overwrite `TuiBackend::new()`'s environment-only guess with the live
@@ -329,10 +319,11 @@ fn setup_terminal(config: RunConfig) -> io::Result<TerminalSetup> {
     // no-op in that (overwhelmingly common) case.
     backend.set_sgr_pixel_mouse(sgr_pixel_mouse);
     backend.set_cell_pixel_size(cell_pixel_size);
-    // Record the Kitty-graphics negotiation outcome — see
-    // `TuiBackend::kitty_graphics`'s doc.
+    // Record the image-transport negotiation outcome — see
+    // `TuiBackend::kitty_graphics`'s and `TuiBackend::sixel_graphics`'s docs.
     backend.set_kitty_graphics_supported(kitty_graphics_supported);
-    backend.set_kitty_graphics_cell_px(kitty_graphics_cell_px);
+    backend.set_sixel_graphics_supported(sixel_graphics_supported);
+    backend.set_kitty_graphics_cell_px(graphics_cell_px);
     let crossterm_backend = CrosstermBackend::new(stdout);
     // Quantise every frame's SGR to what this terminal actually supports
     // — `backend.color_depth()` was detected from
@@ -695,6 +686,7 @@ impl<A: AppLogic> TuiRunner<A> {
         let mut guard = self.terminal.borrow_mut();
         if full_repaint {
             guard.clear()?;
+            self.backend.invalidate_sixel_images();
         }
         render_frame(&mut guard, &mut self.backend, &self.app)?;
         flush_kitty_graphics_writes(&mut self.backend, guard.backend_mut())?;
@@ -826,14 +818,14 @@ impl<A: AppLogic> TuiRunner<A> {
                     }
                 }
             }
-            // Same invalidation for the Kitty-graphics cell pixel size —
-            // only worth re-measuring when the capability is actually in
-            // use, since `query_kitty_graphics_cell_px` falls all the way
+            // Same invalidation for the image-transport cell pixel size —
+            // only worth re-measuring when a transport is actually in
+            // use, since `query_graphics_cell_px` falls all the way
             // through to a live `CSI 16 t` round trip when `TIOCGWINSZ`
             // comes back empty.
-            if self.backend.kitty_graphics().is_some() {
+            if self.backend.kitty_graphics().is_some() || self.backend.sixel_graphics().is_some() {
                 self.backend
-                    .set_kitty_graphics_cell_px(query_kitty_graphics_cell_px());
+                    .set_kitty_graphics_cell_px(query_graphics_cell_px());
             }
             self.resize_debouncer.note(viewport);
             self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
@@ -984,6 +976,9 @@ where
             for (at, cell) in popup_cells {
                 buf[at] = cell;
             }
+            // Last buffer pass: every overlay has painted, so each Sixel
+            // image knows which of its cells are still its own.
+            backend.finish_sixel_frame(buf);
             // Apply the caret whatever last called `CellSurface::set_cursor`
             // this frame placed (an editor's bar or underline caret). A
             // widget paints only the buffer, not the `Frame`, so the
@@ -1168,13 +1163,13 @@ fn query_cell_pixel_size() -> Option<crate::TerminalCellSize> {
     ))
 }
 
-/// Resolve the per-cell pixel size Kitty-graphics placement needs, as a
+/// Resolve the per-cell pixel size image placement (Kitty or Sixel) needs, as a
 /// whole-pixel `(width, height)` pair. Prefers the already-available
 /// `TIOCGWINSZ`-backed [`query_cell_pixel_size`] (rounded to the nearest
 /// whole pixel), falling back to a live `CSI 16 t` query —
 /// `caps::query_cell_pixel_size_csi16t`'s doc — when that's unavailable
 /// (always the case on Windows) or reports a non-positive dimension.
-fn query_kitty_graphics_cell_px() -> Option<(u16, u16)> {
+fn query_graphics_cell_px() -> Option<(u16, u16)> {
     if let Some(size) = query_cell_pixel_size() {
         if size.width > 0.0 && size.height > 0.0 {
             return Some((size.width.round() as u16, size.height.round() as u16));
@@ -1941,5 +1936,47 @@ mod kitty_graphics_tests {
             sink.len() - before_flush_3 > 0,
             "the image leaving the layout must queue and flush a delete sequence"
         );
+    }
+
+    /// The Sixel transport through the same production pair: the first
+    /// frame writes one Sixel DCS at the image's cell, an identical frame
+    /// writes no image bytes, and the image leaving the layout has ratatui rewrite its
+    /// cells (which erases the pixels) with no new image sent.
+    #[test]
+    fn sixel_sends_once_and_its_cells_are_rewritten_when_it_leaves() {
+        let sink = RecordingSink::default();
+        let mut terminal = fixed_terminal(sink.clone());
+        let mut backend = TuiBackend::new();
+        backend.set_color_depth(ColorDepth::TrueColor);
+        backend.set_kitty_graphics_supported(false);
+        backend.set_sixel_graphics_supported(true);
+        backend.set_kitty_graphics_cell_px(Some((8, 16)));
+        assert!(backend.sixel_graphics().is_some());
+        let mut app = ImageApp { visible: true };
+        let written = |from: usize| sink.0.borrow()[from..].to_vec();
+
+        render_frame(&mut terminal, &mut backend, &app).expect("paint frame 1");
+        let before_flush_1 = sink.len();
+        flush_kitty_graphics_writes(&mut backend, terminal.backend_mut()).expect("flush frame 1");
+        let image_bytes = String::from_utf8(written(before_flush_1)).expect("ASCII");
+        assert!(
+            image_bytes.starts_with("\x1b7\x1b[1;1H\x1bP0;1;0q"),
+            "{image_bytes:?}"
+        );
+        assert_eq!(image_bytes.matches("\x1bP").count(), 1);
+
+        let before_render_2 = sink.len();
+        render_frame(&mut terminal, &mut backend, &app).expect("paint frame 2");
+        flush_kitty_graphics_writes(&mut backend, terminal.backend_mut()).expect("flush frame 2");
+        let frame_2 = String::from_utf8_lossy(&written(before_render_2)).into_owned();
+        assert!(!frame_2.contains("\x1bP"), "{frame_2:?}");
+
+        app.visible = false;
+        let before_render_3 = sink.len();
+        render_frame(&mut terminal, &mut backend, &app).expect("paint frame 3");
+        let cells_3 = sink.len() - before_render_3;
+        flush_kitty_graphics_writes(&mut backend, terminal.backend_mut()).expect("flush frame 3");
+        assert!(cells_3 > 0, "the vacated cells must be rewritten");
+        assert_eq!(sink.len() - before_render_3, cells_3, "no image is sent");
     }
 }
