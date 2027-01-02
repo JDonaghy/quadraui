@@ -94,8 +94,8 @@ use quadraui_editor::{UndoKind, View as SessionView, ViewId};
 #[cfg(feature = "syntax")]
 use quadraui_syntax::{Syntax, SyntaxLanguage, SyntaxReparseOutcome};
 use quadraui_text::{
-    Edit, EditError, Effect, Key as TextKey, Modifiers as TextModifiers, Pos, Range, RegisterStore,
-    Selection, Selections, TextBuffer,
+    CommandId, Edit, EditError, Effect, Key as TextKey, Modifiers as TextModifiers, Pos, Range,
+    RegisterStore, Selection, Selections, TextBuffer,
 };
 
 use super::node::{widget, Node};
@@ -192,6 +192,15 @@ pub struct EditorWidget {
     /// built-in prompt (on by default) — see
     /// [`EditorWidget::with_command_line`].
     auto_prompt: bool,
+    /// Whether this widget re-indents the lines `=` (or `<`/`>`-style
+    /// counted `==`, `gg=G`, Visual `=`) names, on by default — see
+    /// [`EditorWidget::set_auto_reindent`]. An app that wants to drive
+    /// its own indenter (an LSP `textDocument/rangeFormatting`, say)
+    /// turns this off and reads the same `CommandId::INDENT`
+    /// [`Effect::HostCommand`] back out of [`EditorWidget::update`]/
+    /// [`EditorWidget::take_host_commands`] instead, the same place it
+    /// would have gone with no built-in indenter at all.
+    auto_reindent: bool,
     /// Set when the open `:` prompt was triggered from Visual mode (`:h
     /// v_:`) — the engine's own mode/selection is left exactly as Visual
     /// left it for as long as the prompt stays open, so
@@ -850,6 +859,7 @@ impl EditorWidget {
             prompt: None,
             hlsearch_suppressed_for: None,
             auto_prompt: true,
+            auto_reindent: true,
             prompt_leaves_visual: false,
             cmdline_history: Vec::new(),
             search_history: Vec::new(),
@@ -1140,6 +1150,21 @@ impl EditorWidget {
     pub fn with_command_line(mut self, enabled: bool) -> Self {
         self.auto_prompt = enabled;
         self
+    }
+
+    /// Whether `=` re-indents automatically — see [`Self::auto_reindent`]'s
+    /// own field doc.
+    pub fn auto_reindent(&self) -> bool {
+        self.auto_reindent
+    }
+
+    /// Turns automatic `=` re-indenting on (the default) or off. An app
+    /// that turns this off still sees every `=`'s `CommandId::INDENT`
+    /// [`Effect::HostCommand`] — from [`Self::update`] directly, or from
+    /// [`Self::take_host_commands`] for one the active keymap routed
+    /// straight past it — to drive its own indenter with instead.
+    pub fn set_auto_reindent(&mut self, enabled: bool) {
+        self.auto_reindent = enabled;
     }
 
     /// The id the widget is addressed by.
@@ -1700,6 +1725,107 @@ impl EditorWidget {
             unhandled.push(effect);
         }
         unhandled
+    }
+
+    /// Runs [`Self::reindent_lines_at`] for every `=`-reindent
+    /// (`CommandId::INDENT`) command in [`Self::host_commands`] that
+    /// [`Self::take_host`] just merged in — `=` reaches the keymap's
+    /// grammar the same way `<`/`>`/`gd`/`Ctrl-W` do
+    /// ([`quadraui_editor::host::EditorHost::unknown_command`], not a
+    /// [`Self::update`]-returned [`Effect::HostCommand`] the way a
+    /// submitted `:` line's own unhandled command does), so this is
+    /// [`Self::apply_view_option_commands`]'s counterpart for that path
+    /// rather than `update`'s own returned-effects one. A no-op while
+    /// [`Self::auto_reindent`] is off — the command stays in
+    /// [`Self::host_commands`] either way, for [`Self::take_host_commands`]
+    /// to report, so an app with its own indenter still sees it.
+    fn apply_pending_indent_commands(&mut self) {
+        if !self.auto_reindent {
+            return;
+        }
+        let pending = std::mem::take(&mut self.host_commands);
+        for (name, args) in pending {
+            if CommandId::new(name.clone()) == CommandId::INDENT {
+                if let [start, end] = args.as_slice() {
+                    if let (Ok(start), Ok(end)) = (start.parse(), end.parse()) {
+                        self.reindent_lines_at(start, end);
+                        continue;
+                    }
+                }
+            }
+            self.host_commands.push((name, args));
+        }
+    }
+
+    /// This view's [`quadraui_editor::View::indent_settings`], converted
+    /// into the [`quadraui_editor::IndentSettings`]
+    /// [`Document::reindent_lines`] itself takes — the three fields both
+    /// shapes carry, under the vim-flavoured names every keymap's own
+    /// options round-trip through (see [`Keymap::indent_settings`]'s own
+    /// doc).
+    fn indent_settings(&self, view: &SessionView) -> quadraui_editor::IndentSettings {
+        let ctx = view.indent_settings();
+        quadraui_editor::IndentSettings {
+            shiftwidth: ctx.shiftwidth,
+            tabstop: ctx.tabstop,
+            expandtab: ctx.expandtab,
+        }
+    }
+
+    /// The buffer-edit half of `=`: re-indents `start_line..=end_line`
+    /// through [`Document::reindent_lines`] as one undo step, then lands
+    /// the cursor on the range's first line at its first non-blank
+    /// column — the same convention [`quadraui_vim::operator_shift_join::shift_lines`]
+    /// uses for `<`/`>` (`:h =` gives `=` no convention of its own beyond
+    /// "leaves the cursor on the first line"). A no-op (returns `false`)
+    /// while read-only, or with no view/document to reindent.
+    fn reindent_lines_at(&mut self, start_line: usize, end_line: usize) -> bool {
+        if self.refuse_if_read_only() {
+            return false;
+        }
+        let Some(view) = self.session_view() else {
+            return false;
+        };
+        let doc_id = view.document();
+        let settings = self.indent_settings(&view);
+        drop(view);
+        let changed = self
+            .edit_doc(doc_id, |doc| {
+                doc.reindent_lines(start_line, end_line, &settings)
+            })
+            .unwrap_or(false);
+        let line = start_line.min(self.line_count().saturating_sub(1));
+        let col = self
+            .doc(doc_id)
+            .and_then(|doc| {
+                doc.line(line)
+                    .map(|l| l.chars().take_while(|c| c.is_whitespace()).count())
+            })
+            .unwrap_or(0);
+        let target = Pos::new(line, col);
+        if changed {
+            if let Some(mut view) = self.session_view_mut() {
+                view.note_host_undo_step(target);
+            }
+        }
+        self.jump_to(target);
+        self.scroll_to_cursor();
+        changed
+    }
+
+    /// Re-indents the lines the primary selection covers (just the
+    /// cursor's own line for a bare cursor) as one undo step, through the
+    /// same [`Document::reindent_lines`] vim's own `=` drives — for a menu
+    /// item or keybinding an app wires under either keymap, since neither
+    /// ships an `=`-shaped grammar of its own under VS Code's bindings.
+    /// Returns whether anything changed.
+    pub fn reindent_selection(&mut self) -> bool {
+        let Some(view) = self.session_view() else {
+            return false;
+        };
+        let (lo, hi) = ordered(*view.selections().primary());
+        drop(view);
+        self.reindent_lines_at(lo.line, hi.line)
     }
 
     /// The node showing this editor. `message` wraps each input it
@@ -2316,6 +2442,7 @@ impl EditorWidget {
         if host.copied_text.is_some() {
             self.copied_text = host.copied_text;
         }
+        self.apply_pending_indent_commands();
     }
 
     /// Drains the `Effect::HostCommand`s the active keymap sent straight to
@@ -7980,6 +8107,139 @@ mod tests {
                  {small_ms:.4}ms at {SMALL} -- that's {:.1}x, over the {RATIO_BOUND}x bound: \
                  its cost is growing with the document's line count again",
                 large_ms / small_ms.max(f64::MIN_POSITIVE)
+            );
+        }
+    }
+
+    /// `=` re-indenting through [`EditorWidget`]: `==`, a counted `3==`,
+    /// the `=ip` text object, `gg=G` over the whole buffer, and Visual
+    /// mode's own `V…=` — each one undone with a single `u`, the same
+    /// acceptance bar `<`/`>` already meet.
+    #[cfg(feature = "syntax")]
+    mod reindent {
+        use super::*;
+
+        fn rust_editor(text: &str) -> EditorWidget {
+            let mut ctx = quadraui_editor::keymap::VimHostContext::default();
+            ctx.shiftwidth = 4;
+            ctx.tabstop = 4;
+            ctx.expandtab = true;
+            EditorWidget::new("e", text, Box::new(VimKeymap::new(ctx)))
+                .with_language(SyntaxLanguage::Rust)
+        }
+
+        #[test]
+        fn double_equals_reindents_the_current_line_and_undoes_with_u() {
+            let mut ed = rust_editor("fn f() {\nlet x = 1;\n}\n");
+            ed.update(key('j'));
+            type_str(&mut ed, "==");
+            assert_eq!(ed.text(), "fn f() {\n    let x = 1;\n}\n");
+            type_str(&mut ed, "u");
+            assert_eq!(ed.text(), "fn f() {\nlet x = 1;\n}\n");
+        }
+
+        #[test]
+        fn counted_equals_reindents_that_many_lines_as_one_undo_step() {
+            let mut ed = rust_editor("fn f() {\nlet x = 1;\nlet y = 2;\n}\n");
+            ed.update(key('j'));
+            type_str(&mut ed, "3==");
+            assert_eq!(ed.text(), "fn f() {\n    let x = 1;\n    let y = 2;\n}\n");
+            type_str(&mut ed, "u");
+            assert_eq!(ed.text(), "fn f() {\nlet x = 1;\nlet y = 2;\n}\n");
+        }
+
+        #[test]
+        fn equals_i_p_reindents_the_inner_paragraph_as_one_undo_step() {
+            let mut ed = rust_editor("fn f() {\nlet x = 1;\nlet y = 2;\n}\n\nfn g() {}\n");
+            ed.update(key('j'));
+            type_str(&mut ed, "=ip");
+            assert_eq!(
+                ed.text(),
+                "fn f() {\n    let x = 1;\n    let y = 2;\n}\n\nfn g() {}\n"
+            );
+            type_str(&mut ed, "u");
+            assert_eq!(
+                ed.text(),
+                "fn f() {\nlet x = 1;\nlet y = 2;\n}\n\nfn g() {}\n"
+            );
+        }
+
+        #[test]
+        fn gg_equals_g_reindents_the_whole_buffer_as_one_undo_step() {
+            let mut ed =
+                rust_editor("fn main() {\nlet x = 1;\n  if x == 1 {\nprintln!(\"{}\", x);\n}\n}\n");
+            type_str(&mut ed, "gg=G");
+            assert_eq!(
+                ed.text(),
+                "fn main() {\n    let x = 1;\n    if x == 1 {\n        println!(\"{}\", x);\n    }\n}\n"
+            );
+            type_str(&mut ed, "u");
+            assert_eq!(
+                ed.text(),
+                "fn main() {\nlet x = 1;\n  if x == 1 {\nprintln!(\"{}\", x);\n}\n}\n"
+            );
+        }
+
+        #[test]
+        fn visual_line_equals_reindents_the_selected_lines_as_one_undo_step() {
+            let mut ed = rust_editor("fn f() {\nlet x = 1;\nlet y = 2;\n}\n");
+            ed.update(key('j'));
+            type_str(&mut ed, "Vj=");
+            assert_eq!(ed.text(), "fn f() {\n    let x = 1;\n    let y = 2;\n}\n");
+            type_str(&mut ed, "u");
+            assert_eq!(ed.text(), "fn f() {\nlet x = 1;\nlet y = 2;\n}\n");
+        }
+
+        #[test]
+        fn second_pass_over_an_already_reindented_buffer_is_a_no_op() {
+            let mut ed = rust_editor("fn f() {\nlet x = 1;\n}\n");
+            ed.update(key('j'));
+            type_str(&mut ed, "==");
+            let once = ed.text();
+            type_str(&mut ed, "==");
+            assert_eq!(
+                ed.text(),
+                once,
+                "a second `==` on an already-reindented line changes nothing"
+            );
+        }
+
+        #[test]
+        fn reindent_selection_drives_the_same_reindenter_outside_either_keymap() {
+            let mut ed = rust_editor("fn f() {\nlet x = 1;\nlet y = 2;\n}\n");
+            // A bare cursor (anchor == head) on line 1 only — `ip`-less
+            // `=ip`-equivalent menu action over just the current line.
+            if let Some(mut view) = ed.session_view_mut() {
+                view.set_selections(Selections::single(Selection::new(
+                    Pos::new(1, 0),
+                    Pos::new(1, 0),
+                )));
+            }
+            assert!(ed.reindent_selection());
+            assert_eq!(ed.text(), "fn f() {\n    let x = 1;\nlet y = 2;\n}\n");
+        }
+
+        /// [`EditorWidget::set_auto_reindent`]`(false)` leaves the buffer
+        /// untouched and hands the raw `CommandId::INDENT` command back
+        /// to the app instead — the escape hatch an app with its own
+        /// indenter needs.
+        #[test]
+        fn auto_reindent_off_leaves_the_buffer_untouched_and_reports_the_command() {
+            let mut ed = rust_editor("fn f() {\nlet x = 1;\n}\n");
+            ed.set_auto_reindent(false);
+            ed.update(key('j'));
+            type_str(&mut ed, "==");
+            assert_eq!(
+                ed.text(),
+                "fn f() {\nlet x = 1;\n}\n",
+                "the buffer is untouched with auto-reindent off"
+            );
+            assert_eq!(
+                ed.take_host_commands(),
+                vec![(
+                    CommandId::INDENT.to_string(),
+                    vec!["1".to_string(), "1".to_string()]
+                )]
             );
         }
     }
