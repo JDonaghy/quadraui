@@ -197,6 +197,13 @@ macro_rules! schema_as {
 #[cfg(feature = "schema")]
 pub(crate) use schema_as;
 
+// Not under `primitives/`, same reasoning as `font_role`/`generic_font`
+// below: the general "not enough room" policy a container runs over its
+// own children is not itself a widget — no `Layout`, no `hit_test`, no
+// `Backend::draw_*` method of its own — so it must not inflate the
+// primitive count `readme_truth.rs` derives from `primitives/mod.rs`'s
+// `pub mod` list.
+pub mod adapt;
 // Not `pub mod`, and not under `primitives/`: `A11yInfo` is shared
 // accessibility groundwork, not a widget primitive — no `Layout`, no
 // `hit_test`, no `Backend::draw_*` method — so it doesn't belong in the
@@ -631,6 +638,8 @@ pub use a11y::{
     A11yActionValue, A11yChecked, A11yChild, A11yInfo, A11yLive, A11yNodeId, A11yPrimitive,
     A11yRole, A11yTree, A11yTreeBuilder, A11yTreeNode, A11yUpdate, A11yValueRange, FocusSource,
 };
+// `Container`'s adapt pass — see `adapt`'s own module doc.
+pub use adapt::{AdaptReport, AdaptState, Overflow, Priority};
 pub use behaviour::row_window::ItemsWindow;
 pub use caret_blink::CaretBlinkState;
 pub use diff::compute_hunks;
@@ -962,7 +971,7 @@ pub use cell_surface::{
     BorderSet, CellModifier, CellStyle as CellSurfaceStyle, CellSurface, CursorShape,
 };
 // The `Primitive` trait — see that module's doc.
-pub use primitive::{LayoutCtx, PaintEnv, Placed, Primitive, WithFontRole};
+pub use primitive::{Density, LayoutCtx, PaintEnv, Placed, Primitive, WithFontRole};
 // The behaviour half of the widget contract — see `interactive`'s module
 // doc. `non_interactive!` itself is exported at the crate root by
 // `#[macro_export]`, not re-exported here.

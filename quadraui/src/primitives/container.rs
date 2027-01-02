@@ -35,23 +35,32 @@
 //! [`crate::Handled::Ignored`], so an event it doesn't claim keeps
 //! bubbling to its own ancestors exactly as before this field existed.
 //!
-//! Not yet wired up: a `Container` has no `adapt` of its own. A later
-//! slice of the container epic adds it.
+//! For [`Flow::Row`]/[`Flow::Column`], [`Primitive::layout`] runs
+//! `crate::adapt`'s pass over every child's own natural main-axis size
+//! before handing the result to [`crate::layout::stack::stack_rects`]:
+//! [`Child::priority`] decides which child sheds first, [`Child::floor`]
+//! is what it collapses to before that, and [`Container::overflow`]
+//! decides whether a child that still doesn't fit sheds into
+//! [`Container::menu_projection`] or stays collapsed. What the pass did
+//! is reported on [`ContainerLayout::adapt`].
 
 use crate::a11y::{A11yChild, A11yInfo, A11yPrimitive, A11yRole};
+use crate::adapt::{adapt, AdaptCandidate, AdaptReport, AdaptState, Overflow, Priority};
 use crate::event::{MouseButton, Rect};
 use crate::interactive::{
     EventCx, FocusPolicy, FocusSpec, Interactive, Never, PointerKind, RoutedEvent, WidgetAction,
 };
 use crate::layout::stack::{
-    quantise_margin_horizontal, quantise_margin_vertical, quantise_spacing_horizontal,
-    quantise_spacing_vertical, stack_rects, Spacing, StackChild, StackStyle,
+    apply_min_max, quantise_horizontal, quantise_margin_horizontal, quantise_margin_vertical,
+    quantise_spacing_horizontal, quantise_spacing_vertical, quantise_vertical,
+    stack_child_main_spec, stack_rects, Spacing, StackChild, StackStyle,
 };
 use crate::layout::{resolve_grid_tracks, GridTrack, NaturalSize};
 use crate::paint_surface::PaintSurface;
 use crate::primitive::{
-    DynWidget, LayoutCtx, PaintEnv, PaintTarget, PlacedChild, Primitive, Size, Units,
+    Density, DynWidget, LayoutCtx, PaintEnv, PaintTarget, PlacedChild, Primitive, Size, Units,
 };
+use crate::primitives::multi_section_view::SectionSize;
 use crate::style::Style;
 use crate::types::{Color, WidgetId};
 #[cfg(feature = "tui")]
@@ -196,12 +205,30 @@ pub struct Child {
     pub widget: Box<dyn DynWidget>,
     pub size: StackChild,
     pub grid: Option<GridPlacement>,
+    /// This child's own adapt [`Priority`] among its siblings — see
+    /// [`Container::overflow`]/`crate::adapt`'s module doc. Ignored for
+    /// [`Flow::Grid`] (a grid cell count doesn't shrink/shed the way a
+    /// row/column's main axis does). Defaults to [`Priority::NORMAL`].
+    pub priority: Priority,
+    /// The smallest main-axis extent (portable surface-native pixels,
+    /// same units as [`Container::spacing`]'s own fields) this child can
+    /// collapse to before its container sheds it instead of clipping —
+    /// see `crate::adapt`'s module doc. `None` (the default) means this
+    /// child has no smaller shape to offer: the adapt pass moves it
+    /// straight from shown to shed (or leaves it alone under
+    /// [`Overflow::Clip`]) with no intermediate collapsed step. Only a
+    /// [`SectionSize::Fixed`]/[`SectionSize::Content`] child ever needs
+    /// one: a flexible (`Percent`/`Weight`/`EqualShare`) child shrinks into
+    /// whatever room is left on its own, so the adapt pass counts it at
+    /// its `min` and never collapses or sheds it for lack of room. Ignored
+    /// for a [`StackStyle::wrap`] stack, which wraps instead.
+    pub floor: Option<f32>,
 }
 
 impl Child {
     /// `widget`, with an equal-share [`StackChild`] (matching
     /// [`crate::primitives::multi_section_view::SectionSize`]'s own
-    /// default) and no grid placement.
+    /// default), no grid placement, [`Priority::NORMAL`] and no floor.
     pub fn new(widget: impl DynWidget) -> Self {
         Self::boxed(Box::new(widget))
     }
@@ -212,6 +239,8 @@ impl Child {
             widget,
             size: StackChild::default(),
             grid: None,
+            priority: Priority::NORMAL,
+            floor: None,
         }
     }
 
@@ -227,6 +256,18 @@ impl Child {
         self.grid = Some(placement);
         self
     }
+
+    /// This child with [`Self::priority`] replaced.
+    pub fn with_priority(mut self, priority: Priority) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// This child with [`Self::floor`] replaced.
+    pub fn with_floor(mut self, floor: f32) -> Self {
+        self.floor = Some(floor);
+        self
+    }
 }
 
 impl std::fmt::Debug for Child {
@@ -238,6 +279,8 @@ impl std::fmt::Debug for Child {
             .field("widget", &self.widget.id())
             .field("size", &self.size)
             .field("grid", &self.grid)
+            .field("priority", &self.priority)
+            .field("floor", &self.floor)
             .finish()
     }
 }
@@ -304,6 +347,12 @@ pub struct Container {
     /// existing `Container` built before this field keeps bubbling an
     /// unclaimed press outward to its own ancestors untouched.
     pub clickable: bool,
+    /// What happens, for [`Flow::Row`]/[`Flow::Column`], to a child the
+    /// adapt pass can't fit even at its own [`Child::floor`] — see
+    /// `crate::adapt`'s module doc. Defaults to [`Overflow::Clip`]: an
+    /// existing `Container` built before this field adapts exactly as it
+    /// always has (nothing ever sheds into [`Self::menu_projection`]).
+    pub overflow: Overflow,
 }
 
 impl Container {
@@ -321,6 +370,7 @@ impl Container {
             role: A11yRole::Group,
             focus: FocusPolicy::Flow,
             clickable: false,
+            overflow: Overflow::default(),
         }
     }
 
@@ -369,6 +419,12 @@ impl Container {
     /// This container with [`Self::clickable`] replaced.
     pub fn with_clickable(mut self, clickable: bool) -> Self {
         self.clickable = clickable;
+        self
+    }
+
+    /// This container with [`Self::overflow`] replaced.
+    pub fn with_overflow(mut self, overflow: Overflow) -> Self {
+        self.overflow = overflow;
         self
     }
 
@@ -624,10 +680,12 @@ impl Container {
         geometry.content_rect
     }
 
-    /// Each child's rect inside `rect`, in declaration order — the
-    /// shared geometry [`Primitive::layout`]/[`Primitive::measure`]
-    /// build on.
-    fn child_rects(&self, ctx: &LayoutCtx, rect: Rect) -> Vec<Rect> {
+    /// Each child's rect inside `rect`, in declaration order, plus the
+    /// adapt pass's own report for [`Flow::Row`]/[`Flow::Column`] (`None`
+    /// for [`Flow::Grid`], which has no main axis to shed a child along,
+    /// and for a [`StackStyle::wrap`] stack, which wraps instead) — the shared geometry [`Primitive::layout`]/
+    /// [`Primitive::measure`] build on.
+    fn child_rects(&self, ctx: &LayoutCtx, rect: Rect) -> (Vec<Rect>, Option<AdaptReport>) {
         let style = Self::resolved_style(ctx.style(), ctx.style_override());
         let border = self.border_width(&style, ctx.units());
         let band = self.caption_band(ctx.line_height);
@@ -637,26 +695,23 @@ impl Container {
         match &self.flow {
             Flow::Row | Flow::Column => {
                 let horizontal = self.horizontal();
-                let sizing: Vec<StackChild> = self.children.iter().map(|c| c.size).collect();
-                stack_rects(
-                    area,
-                    &sizing,
-                    self.style,
-                    horizontal,
-                    ctx.char_width,
-                    ctx.line_height,
-                    &mut |i| {
-                        self.children[i]
-                            .widget
-                            .measure(ctx, Size::new(area.width, area.height))
-                    },
-                )
+                // A wrapping stack moves a child that doesn't fit onto the
+                // next line instead of overflowing, so there is nothing for
+                // the adapt pass to collapse or shed.
+                if self.style.wrap {
+                    let rects = self.stacked_child_rects(ctx, area, horizontal, None);
+                    return (rects, None);
+                }
+                let report = self.adapt_report(ctx, area, horizontal);
+                let rects = self.stacked_child_rects(ctx, area, horizontal, Some(&report));
+                (rects, Some(report))
             }
             Flow::Grid { columns, rows } => {
                 let grid = resolve_grid_tracks(columns, rows, area);
                 let total_cols = grid.first().map(Vec::len).unwrap_or(0);
                 let mut auto_idx = 0usize;
-                self.children
+                let rects = self
+                    .children
                     .iter()
                     .map(|child| {
                         let (r0, c0, r1, c1) = match child.grid {
@@ -678,9 +733,171 @@ impl Container {
                         };
                         grid_span_rect(&grid, r0, c0, r1, c1)
                     })
-                    .collect()
+                    .collect();
+                (rects, None)
             }
         }
+    }
+
+    /// Run `crate::adapt`'s pass over every [`Self::children`] entry's own
+    /// main-axis extent, resolved from the same
+    /// [`crate::layout::stack::MainAxisSpec`]
+    /// [`stack_rects`] lays it out by, so [`Self::stacked_child_rects`] and
+    /// [`Self::menu_projection`] agree on exactly what shed:
+    ///
+    /// - a [`SectionSize::Fixed`] child counts its quantised fixed size;
+    /// - a [`SectionSize::Content`] child counts its measurement
+    ///   ([`DynWidget::measure`]);
+    /// - a [`SectionSize::Percent`]/[`SectionSize::Weight`]/
+    ///   [`SectionSize::EqualShare`] child counts only its `min` (or
+    ///   `0.0`): [`stack_rects`] shrinks it into whatever room is left, so
+    ///   it never overflows on its own account;
+    ///
+    /// and every natural size and [`Child::floor`] is clamped by the
+    /// child's own `min`/`max` exactly as [`stack_rects`] clamps it.
+    /// [`LayoutCtx::density`] at [`Density::Compact`] tightens the gap
+    /// between children to `0.0` before the pass runs, on top of whatever
+    /// [`Self::style`]'s own gap already is — a host under room pressure
+    /// gets the tighter packing for free, before any child needs to
+    /// collapse or shed at all.
+    fn adapt_report(&self, ctx: &LayoutCtx, area: Rect, horizontal: bool) -> AdaptReport {
+        let gap = if horizontal {
+            quantise_spacing_horizontal(self.style.gap, ctx.char_width)
+        } else {
+            quantise_spacing_vertical(self.style.gap, ctx.line_height)
+        };
+        let gap = if ctx.density() == Density::Compact {
+            0.0
+        } else {
+            gap
+        };
+        let available = if horizontal { area.width } else { area.height };
+        let candidates: Vec<AdaptCandidate> = self
+            .children
+            .iter()
+            .map(|child| {
+                let spec =
+                    stack_child_main_spec(&child.size, horizontal, ctx.char_width, ctx.line_height);
+                let raw = match spec.size {
+                    SectionSize::Fixed(v) => v as f32,
+                    SectionSize::Content => child
+                        .widget
+                        .measure(ctx, Size::new(area.width, area.height))
+                        .main(horizontal)
+                        .unwrap_or(0.0),
+                    SectionSize::Percent(_) | SectionSize::Weight(_) | SectionSize::EqualShare => {
+                        0.0
+                    }
+                };
+                let natural = apply_min_max(&spec, raw);
+                let mut candidate = AdaptCandidate::new(natural, child.priority);
+                if let Some(floor) = child.floor {
+                    // A floor is a size constraint like `Fixed`/`min`/`max`,
+                    // not a gap: round it up the same way `stacked_child_rects`
+                    // rounds up a `SectionSize::Fixed`, then clamp it the way
+                    // `stack_rects` clamps the collapsed child's fixed size,
+                    // so the report and the rects agree on exactly how much
+                    // room it needs.
+                    let floor = if horizontal {
+                        quantise_horizontal(floor, ctx.char_width)
+                    } else {
+                        quantise_vertical(floor, ctx.line_height)
+                    };
+                    candidate = candidate.with_floor(apply_min_max(&spec, floor));
+                }
+                candidate
+            })
+            .collect();
+        adapt(&candidates, available, gap, self.overflow)
+    }
+
+    /// [`Self::children`]'s own rects once `report` (`None`: every child
+    /// shown) has decided which ones
+    /// collapse to [`Child::floor`] or shed out of the main flow — the
+    /// [`AdaptState::Overflowed`] ones are dropped from the
+    /// [`stack_rects`] call entirely (so the ones left behind share
+    /// exactly the space freed up, not a zero-size slot) and get a
+    /// zero-size rect here instead, at `area`'s own origin; a
+    /// [`AdaptState::Collapsed`] one keeps its slot but sized to its own
+    /// floor ([`SectionSize::Fixed`]) instead of [`Child::size`].
+    fn stacked_child_rects(
+        &self,
+        ctx: &LayoutCtx,
+        area: Rect,
+        horizontal: bool,
+        report: Option<&AdaptReport>,
+    ) -> Vec<Rect> {
+        let state = |i: usize| {
+            report
+                .and_then(|r| r.states.get(i).copied())
+                .unwrap_or(AdaptState::Shown)
+        };
+        let kept: Vec<usize> = (0..self.children.len())
+            .filter(|&i| state(i) != AdaptState::Overflowed)
+            .collect();
+        let sizing: Vec<StackChild> = kept
+            .iter()
+            .map(|&i| {
+                let child = &self.children[i];
+                if state(i) == AdaptState::Collapsed {
+                    StackChild {
+                        // A floor is a size constraint: round up, not to
+                        // the nearest unit, so a fractional-pixel floor
+                        // never comes out smaller than what was asked
+                        // for.
+                        size: SectionSize::Fixed(child.floor.unwrap_or(0.0).max(0.0).ceil() as u16),
+                        min: child.size.min,
+                        max: child.size.max,
+                    }
+                } else {
+                    child.size
+                }
+            })
+            .collect();
+        let style = if ctx.density() == Density::Compact {
+            StackStyle {
+                gap: 0.0,
+                ..self.style
+            }
+        } else {
+            self.style
+        };
+        let kept_rects = stack_rects(
+            area,
+            &sizing,
+            style,
+            horizontal,
+            ctx.char_width,
+            ctx.line_height,
+            &mut |local_i| {
+                self.children[kept[local_i]]
+                    .widget
+                    .measure(ctx, Size::new(area.width, area.height))
+            },
+        );
+        let mut rects = vec![Rect::new(area.x, area.y, 0.0, 0.0); self.children.len()];
+        for (local_i, &orig_i) in kept.iter().enumerate() {
+            rects[orig_i] = kept_rects[local_i];
+        }
+        rects
+    }
+
+    /// Read-only view of which of [`Self::children`] [`Overflow::Menu`]
+    /// shed out of the main flow in `layout`'s own adapt pass — the list a
+    /// caller renders as a popup's
+    /// [`crate::popup::ContentRouting::Content`] when it wants "click to
+    /// see the rest" instead of [`AdaptReport::floor_reached`]'s silent
+    /// clip (`docs/decisions/DECISIONS.md` D-041). Empty when
+    /// [`Self::overflow`] is [`Overflow::Clip`], `layout` is a
+    /// [`Flow::Grid`]'s own (no adapt pass ran), or nothing shed.
+    /// `layout` must be this container's own [`Primitive::layout`]
+    /// result: children are looked up by index, and a layout from another
+    /// container is not detected.
+    pub fn menu_projection<'a>(&'a self, layout: &ContainerLayout) -> Vec<&'a Child> {
+        let Some(report) = &layout.adapt else {
+            return Vec::new();
+        };
+        report.shed().filter_map(|i| self.children.get(i)).collect()
     }
 }
 
@@ -752,6 +969,11 @@ struct ChromeGeometry {
 pub struct ContainerLayout {
     pub area: Rect,
     pub children: Vec<PlacedChildLayout>,
+    /// [`Container::layout`]'s own adapt-pass report for
+    /// [`Flow::Row`]/[`Flow::Column`] — `None` for [`Flow::Grid`], which
+    /// has no main axis to run `crate::adapt`'s pass along. See
+    /// [`Container::menu_projection`].
+    pub adapt: Option<AdaptReport>,
 }
 
 /// One child's resolved placement, as [`Container::layout`] stored it.
@@ -814,7 +1036,7 @@ impl Primitive for Container {
     /// [`ContainerLayout`] for [`Primitive::paint`]/
     /// [`Primitive::children`] to read back rather than re-derive.
     fn layout(&self, ctx: &LayoutCtx, rect: Rect) -> ContainerLayout {
-        let rects = self.child_rects(ctx, rect);
+        let (rects, adapt) = self.child_rects(ctx, rect);
         let children = self
             .children
             .iter()
@@ -827,6 +1049,7 @@ impl Primitive for Container {
         ContainerLayout {
             area: rect,
             children,
+            adapt,
         }
     }
 
@@ -1034,8 +1257,73 @@ mod tests {
         LayoutCtx::new(1.0, 1.0, false)
     }
 
+    /// A ctx whose metrics are already `> 1.0` — the "pixel-native" path
+    /// [`quantise_spacing_horizontal`]/[`quantise_horizontal`] (and their
+    /// vertical counterparts) special-case to skip the portable-px-to-cell
+    /// division entirely, so a test built on this ctx can assert exact
+    /// literal widths instead of working backward through that division.
+    fn pixel_ctx() -> LayoutCtx<'static> {
+        LayoutCtx::new(100.0, 100.0, false)
+    }
+
     fn leaf(id: &str) -> TextDisplay {
         TextDisplay::new(WidgetId::new(id))
+    }
+
+    /// A leaf with a fixed natural size on both axes — controllable input
+    /// for the adapt-pass tests below, unlike an empty [`TextDisplay`]
+    /// (always `0.0`-wide).
+    #[derive(Debug, Clone)]
+    struct FixedWidth {
+        id: WidgetId,
+        width: f32,
+    }
+
+    impl FixedWidth {
+        fn new(id: &str, width: f32) -> Self {
+            Self {
+                id: WidgetId::new(id),
+                width,
+            }
+        }
+    }
+
+    impl A11yPrimitive for FixedWidth {
+        fn a11y_info(&self) -> A11yInfo {
+            A11yInfo::default()
+        }
+    }
+
+    impl Primitive for FixedWidth {
+        type Layout = Rect;
+        type Event = Never;
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.id)
+        }
+
+        fn measure(&self, _ctx: &LayoutCtx, _avail: Size) -> NaturalSize {
+            NaturalSize::new(Some(self.width), Some(1.0))
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(&self, _layout: &Rect, _surface: &mut dyn PaintSurface, _env: &PaintEnv) {}
+    }
+
+    crate::non_interactive!(FixedWidth);
+
+    /// A [`Child`] wrapping [`FixedWidth::new`] at [`SectionSize::Content`]
+    /// sizing, so it actually occupies its own measured `width` when
+    /// [`AdaptState::Shown`] instead of whatever [`StackChild::default`]'s
+    /// equal-share strategy would give it.
+    fn fixed_child(id: &str, width: f32) -> Child {
+        Child::new(FixedWidth::new(id, width)).with_size(StackChild {
+            size: SectionSize::Content,
+            ..StackChild::default()
+        })
     }
 
     #[test]
@@ -1222,6 +1510,268 @@ mod tests {
         let frame_natural = Primitive::measure(&frame, &c, Size::new(100.0, 100.0));
         assert_eq!(frame_natural.width, none_natural.width.map(|w| w + 2.0));
         assert_eq!(frame_natural.height, none_natural.height.map(|h| h + 2.0));
+    }
+
+    /// A row that already fits at every child's natural size never runs
+    /// the adapt pass's collapse/shed steps — every child stays
+    /// [`AdaptState::Shown`] and [`AdaptReport::floor_reached`] is
+    /// `false`, the same as before this field existed.
+    #[test]
+    fn everything_fitting_reports_every_child_shown() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_children([fixed_child("a", 3.0), fixed_child("b", 3.0)]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 20.0, 1.0));
+        let report = layout.adapt.expect("Row always reports an adapt pass");
+        assert_eq!(report.states, vec![AdaptState::Shown, AdaptState::Shown]);
+        assert!(!report.floor_reached);
+    }
+
+    /// Three children, the middle one at [`Priority::LOW`]: once the row
+    /// doesn't fit at natural size, the adapt pass collapses the
+    /// low-priority one to its floor first — the other two stay at their
+    /// own natural width, unchanged.
+    #[test]
+    fn adapt_collapses_the_lowest_priority_child_first() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row).with_children([
+            fixed_child("a", 10.0),
+            fixed_child("b", 10.0)
+                .with_priority(Priority::LOW)
+                .with_floor(2.0),
+            fixed_child("c", 10.0),
+        ]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 24.0, 1.0));
+        let report = layout.adapt.expect("Row always reports an adapt pass");
+        assert_eq!(
+            report.states,
+            vec![AdaptState::Shown, AdaptState::Collapsed, AdaptState::Shown]
+        );
+        assert!(!report.floor_reached);
+        // The collapsed child is sized to its own floor (2.0), not
+        // dropped from the row — it still has a slot, just a narrower one.
+        assert_eq!(layout.children[1].rect.width, 2.0);
+        assert_eq!(layout.children[0].rect.width, 10.0);
+        assert_eq!(layout.children[2].rect.width, 10.0);
+    }
+
+    /// [`Overflow::Clip`] (the default): once every child has collapsed to
+    /// its own floor and the row still doesn't fit, nothing sheds —
+    /// [`AdaptReport::floor_reached`] reports it instead, and
+    /// [`Container::menu_projection`] stays empty.
+    #[test]
+    fn clip_overflow_reports_the_floor_and_projects_nothing() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row).with_children([
+            fixed_child("a", 10.0).with_floor(8.0),
+            fixed_child("b", 10.0).with_floor(8.0),
+        ]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 10.0, 1.0));
+        let report = layout.adapt.as_ref().expect("Row always reports adapt");
+        assert_eq!(
+            report.states,
+            vec![AdaptState::Collapsed, AdaptState::Collapsed]
+        );
+        assert!(report.floor_reached);
+        assert!(container.menu_projection(&layout).is_empty());
+    }
+
+    /// [`Overflow::Menu`]: once every child has collapsed and the row
+    /// still doesn't fit, the lowest-priority child sheds into the
+    /// overflow menu instead of clipping, and
+    /// [`Container::menu_projection`] reports it by reference.
+    #[test]
+    fn menu_overflow_sheds_into_the_projection() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_overflow(Overflow::Menu)
+            .with_children([
+                fixed_child("a", 10.0).with_floor(8.0),
+                fixed_child("b", 10.0)
+                    .with_priority(Priority::LOW)
+                    .with_floor(8.0),
+            ]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 10.0, 1.0));
+        let report = layout.adapt.as_ref().expect("Row always reports adapt");
+        assert_eq!(
+            report.states,
+            vec![AdaptState::Collapsed, AdaptState::Overflowed]
+        );
+        assert!(!report.floor_reached);
+        // The shed child is still laid out (a zero-size rect), never
+        // painted over the surviving one.
+        assert_eq!(layout.children[1].rect.width, 0.0);
+
+        let projected = container.menu_projection(&layout);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].widget.id(), Some(&WidgetId::new("b")));
+    }
+
+    /// A leaf measuring `measured` wide, sized [`SectionSize::Fixed`]`(fixed)`.
+    fn fixed_size_child(id: &str, measured: f32, fixed: u16) -> Child {
+        Child::new(FixedWidth::new(id, measured)).with_size(StackChild {
+            size: SectionSize::Fixed(fixed),
+            ..StackChild::default()
+        })
+    }
+
+    /// A [`SectionSize::Fixed`] child is counted at its fixed size, not
+    /// its (smaller) measurement: two `Fixed(20)` children over 5-wide
+    /// leaves don't fit 30, so [`Overflow::Menu`] sheds one, and the
+    /// surviving rect is the 20 the report counted.
+    #[test]
+    fn fixed_children_adapt_by_their_fixed_size_not_their_measurement() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_overflow(Overflow::Menu)
+            .with_children([
+                fixed_size_child("a", 5.0, 20),
+                fixed_size_child("b", 5.0, 20).with_priority(Priority::LOW),
+            ]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 30.0, 1.0));
+        let report = layout.adapt.as_ref().expect("Row always reports adapt");
+        assert_eq!(
+            report.states,
+            vec![AdaptState::Shown, AdaptState::Overflowed]
+        );
+        assert!(!report.floor_reached);
+        assert_eq!(layout.children[0].rect.width, 20.0);
+        assert_eq!(layout.children[1].rect.width, 0.0);
+        let projected = container.menu_projection(&layout);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].widget.id(), Some(&WidgetId::new("b")));
+    }
+
+    /// The reverse: a `Fixed(2)` child whose leaf measures 50 only ever
+    /// takes 2, so a 10-wide row of it and a 5-wide sibling fits with
+    /// nothing collapsed or shed.
+    #[test]
+    fn small_fixed_child_with_a_large_measurement_is_not_shed() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_overflow(Overflow::Menu)
+            .with_children([
+                fixed_size_child("a", 50.0, 2)
+                    .with_priority(Priority::LOW)
+                    .with_floor(1.0),
+                fixed_child("b", 5.0),
+            ]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 10.0, 1.0));
+        let report = layout.adapt.as_ref().expect("Row always reports adapt");
+        assert_eq!(report.states, vec![AdaptState::Shown, AdaptState::Shown]);
+        assert!(!report.floor_reached);
+        assert_eq!(layout.children[0].rect.width, 2.0);
+        assert_eq!(layout.children[1].rect.width, 5.0);
+    }
+
+    /// A collapsed child's `min` wins over a smaller [`Child::floor`] in
+    /// both the report and the rect: the floor counted is the clamped 6,
+    /// so a 12-wide row of two 10-wide children floored at 2 (min 6) still
+    /// can't fit and sheds one under [`Overflow::Menu`].
+    #[test]
+    fn collapsed_floor_is_clamped_by_min_in_report_and_rects() {
+        let min_child = |id: &str| {
+            Child::new(FixedWidth::new(id, 10.0))
+                .with_size(StackChild {
+                    size: SectionSize::Content,
+                    min: Some(7.0),
+                    max: None,
+                })
+                .with_floor(2.0)
+        };
+        let container = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_overflow(Overflow::Menu)
+            .with_children([min_child("a"), min_child("b").with_priority(Priority::LOW)]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 12.0, 1.0));
+        let report = layout.adapt.as_ref().expect("Row always reports adapt");
+        assert_eq!(
+            report.states,
+            vec![AdaptState::Collapsed, AdaptState::Overflowed]
+        );
+        assert!(!report.floor_reached);
+        // Collapsed to its floor, clamped up to its min — 7, not 2.
+        assert_eq!(layout.children[0].rect.width, 7.0);
+        assert_eq!(layout.children[1].rect.width, 0.0);
+    }
+
+    /// Flexible (default [`SectionSize::EqualShare`]) children share the
+    /// room [`stack_rects`] has without overflowing it, so the adapt pass
+    /// never reports the floor for them, however wide their leaves measure.
+    #[test]
+    fn flexible_children_never_reach_the_floor() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row).with_children([
+            Child::new(FixedWidth::new("a", 50.0)),
+            Child::new(FixedWidth::new("b", 50.0)),
+        ]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 10.0, 1.0));
+        let report = layout.adapt.as_ref().expect("Row always reports adapt");
+        assert_eq!(report.states, vec![AdaptState::Shown, AdaptState::Shown]);
+        assert!(!report.floor_reached);
+        assert_eq!(layout.children[0].rect.width, 5.0);
+        assert_eq!(layout.children[1].rect.width, 5.0);
+    }
+
+    /// A [`StackStyle::wrap`] row wraps a child that doesn't fit onto the
+    /// next line instead of shedding it: no adapt report, nothing
+    /// projected, every child laid out at its own size.
+    #[test]
+    fn wrapping_row_skips_the_adapt_pass() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_style(StackStyle {
+                wrap: true,
+                ..StackStyle::default()
+            })
+            .with_overflow(Overflow::Menu)
+            .with_children([
+                fixed_child("a", 8.0).with_floor(4.0),
+                fixed_child("b", 8.0)
+                    .with_priority(Priority::LOW)
+                    .with_floor(4.0),
+            ]);
+        let layout = Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 10.0, 4.0));
+        assert!(layout.adapt.is_none());
+        assert!(container.menu_projection(&layout).is_empty());
+        assert_eq!(layout.children[0].rect.width, 8.0);
+        assert_eq!(layout.children[1].rect.width, 8.0);
+        assert!(layout.children[1].rect.y > layout.children[0].rect.y);
+    }
+
+    /// [`Density::Compact`] tightens the gap between children to `0.0`
+    /// before the adapt pass runs, on top of [`StackStyle::gap`] — a host
+    /// under room pressure gets the gap back without any child needing to
+    /// collapse.
+    #[test]
+    fn compact_density_zeroes_the_gap_before_adapting() {
+        let container = Container::new(WidgetId::new("row"), Flow::Row)
+            .with_style(StackStyle {
+                gap: 1.0,
+                ..StackStyle::default()
+            })
+            .with_children([fixed_child("a", 5.0), fixed_child("b", 5.0)]);
+        // Natural total with the 1.0 gap is 11.0 — doesn't fit 10.0, so a
+        // comfortable pass reports the floor (nothing to collapse/shed).
+        let comfortable =
+            Primitive::layout(&container, &pixel_ctx(), Rect::new(0.0, 0.0, 10.0, 1.0));
+        assert!(
+            comfortable
+                .adapt
+                .as_ref()
+                .expect("Row always reports adapt")
+                .floor_reached
+        );
+
+        // The same row under Compact density loses the gap (10.0 total)
+        // and fits exactly, with nothing collapsed or shed.
+        let compact_ctx = pixel_ctx().with_density(Density::Compact);
+        let compact = Primitive::layout(&container, &compact_ctx, Rect::new(0.0, 0.0, 10.0, 1.0));
+        let report = compact.adapt.as_ref().expect("Row always reports adapt");
+        assert_eq!(report.states, vec![AdaptState::Shown, AdaptState::Shown]);
+        assert!(!report.floor_reached);
+
+        // The rects the Compact pass actually hands back agree with the
+        // report: no gap between them, and both fit inside the 10.0-wide
+        // area instead of overflowing it.
+        assert_eq!(compact.children.len(), 2);
+        let a_rect = compact.children[0].rect;
+        let b_rect = compact.children[1].rect;
+        assert_eq!(a_rect.width, 5.0);
+        assert_eq!(b_rect.width, 5.0);
+        assert_eq!(a_rect.x + a_rect.width, b_rect.x);
+        assert!(b_rect.x + b_rect.width <= 10.0);
     }
 
     /// Cell-grid chrome paint — `BufferCellSurface` over a plain ratatui

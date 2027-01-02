@@ -201,6 +201,26 @@ pub struct LayoutCtx<'a> {
     /// call — see [`Self::with_style_override`] and
     /// [`Self::style_override`].
     style_override: Option<&'a crate::style_override::StyleOverride>,
+    /// The host's own [`Density`] — see [`Self::with_density`] and
+    /// [`Self::density`].
+    density: Density,
+}
+
+/// How tightly a host wants its own UI packed — e.g.
+/// [`Self::Compact`] for a narrow TUI pane. Read by
+/// [`crate::primitives::container::Container`]'s adapt pass
+/// (`crate::adapt`) rather than by any one widget alone, so a future
+/// layout that wants the same "the host asked for less breathing room"
+/// signal reads this field instead of inventing a second one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Density {
+    /// Every widget's own spacing, unchanged — the default for a
+    /// [`LayoutCtx`] no caller has set [`Density::Compact`] on.
+    #[default]
+    Comfortable,
+    /// The host is tight on room: a container narrows the gap it leaves
+    /// between its own children before it starts shedding any of them.
+    Compact,
 }
 
 /// Prints the three scalar metrics plus whether a text measurer is
@@ -217,13 +237,14 @@ impl std::fmt::Debug for LayoutCtx<'_> {
             .field("scroll_px", &self.paint_state().scroll_px())
             .field("style_context", &self.style_context)
             .field("style_override", &self.style_override.is_some())
+            .field("density", &self.density)
             .finish()
     }
 }
 
-/// Compares the three scalar metrics and the attached paint state's
-/// [`PaintState::scroll_px`], the one paint-state answer a layout
-/// resolves geometry from. The measurer is excluded: two function
+/// Compares the three scalar metrics, [`Self::density`] and the attached
+/// paint state's [`PaintState::scroll_px`], the one paint-state answer a
+/// layout resolves geometry from. The measurer is excluded: two function
 /// pointers to the same backend's [`crate::Backend::measure_text`] are
 /// not reliably equal, and a `Primitive` caching "did this frame's
 /// metrics change?" asks about the metrics, not about the closure that
@@ -233,6 +254,7 @@ impl PartialEq for LayoutCtx<'_> {
         self.line_height == other.line_height
             && self.char_width == other.char_width
             && self.nerd_fonts_enabled == other.nerd_fonts_enabled
+            && self.density == other.density
             && self.paint_state().scroll_px() == other.paint_state().scroll_px()
     }
 }
@@ -261,6 +283,7 @@ impl LayoutCtx<'static> {
             paint_state: None,
             style_context: None,
             style_override: None,
+            density: Density::default(),
         }
     }
 }
@@ -490,6 +513,22 @@ impl<'a> LayoutCtx<'a> {
     /// that never reads this sizes exactly as it always has.
     pub fn style_override(&self) -> Option<&'a crate::style_override::StyleOverride> {
         self.style_override
+    }
+
+    /// This ctx with `density` replacing [`Density::Comfortable`] — a host
+    /// that knows its own viewport is tight (e.g. a narrow TUI pane) sets
+    /// this once before laying its tree out, so every container's adapt
+    /// pass reads the same signal instead of each one needing its own
+    /// narrow-host heuristic.
+    pub fn with_density(self, density: Density) -> Self {
+        Self { density, ..self }
+    }
+
+    /// The [`Density`] attached with [`Self::with_density`], else
+    /// [`Density::Comfortable`] — a `Primitive::layout` that never reads
+    /// this sizes exactly as it always has.
+    pub fn density(&self) -> Density {
+        self.density
     }
 
     /// The style attached with [`Self::with_style`], else
@@ -2627,6 +2666,21 @@ mod tests {
         let ctx = crate::style::StyleContext::default().with_gap_scale(2.0);
         let scaled = bare.with_style_context(ctx);
         assert_eq!(scaled.style_context(), ctx);
+    }
+
+    /// [`LayoutCtx::density`] defaults to [`Density::Comfortable`] and is
+    /// replaced verbatim by [`LayoutCtx::with_density`] — and, since it's
+    /// part of what a `Primitive` caches "did this frame's metrics
+    /// change?" against, two otherwise-identical ctxs at different
+    /// densities are unequal.
+    #[test]
+    fn layout_ctx_density_defaults_comfortable_and_is_replaced_verbatim() {
+        let bare = LayoutCtx::new(16.0, 8.0, false);
+        assert_eq!(bare.density(), Density::Comfortable);
+
+        let compact = bare.with_density(Density::Compact);
+        assert_eq!(compact.density(), Density::Compact);
+        assert_ne!(bare, compact);
     }
 
     /// The record keeps a copy of the state each widget painted with,

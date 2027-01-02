@@ -50,6 +50,7 @@ impl AppLogic for ContainerApp {
 mod tui {
     use super::*;
     use quadraui::tui::testing::TuiDriver;
+    use quadraui::{Overflow, Priority};
 
     const RECT: Rect = Rect::new(0.0, 0.0, 20.0, 4.0);
 
@@ -285,6 +286,110 @@ mod tui {
             driver.app().events.is_empty(),
             "a press a non-focusable widget consumed must not reach app.handle as a raw event: {:?}",
             driver.app().events
+        );
+    }
+
+    /// A row whose three leaves don't fit at their natural width: the
+    /// adapt pass collapses the middle, [`Priority::LOW`] leaf to its own
+    /// floor first, leaving the outer two at full natural width — so both
+    /// outer leaves still paint in full through the real `TuiBackend`
+    /// (not a synthetic surface) despite not fitting without the
+    /// collapse, while the middle one no longer paints its full label.
+    #[test]
+    fn tui_adapt_collapses_the_lowest_priority_leaf_to_its_floor() {
+        fn content_leaf(id: &str, text: &str) -> Child {
+            Child::new(leaf(id, text)).with_size(quadraui::layout::stack::StackChild {
+                size: quadraui::SectionSize::Content,
+                min: None,
+                max: None,
+            })
+        }
+
+        let root = Container::new(WidgetId::new("row"), Flow::Row).with_children([
+            content_leaf("a", "AAAAAAAAAA"),
+            content_leaf("b", "BBBBBBBBBB")
+                .with_priority(Priority::LOW)
+                .with_floor(8.0),
+            content_leaf("c", "CCCCCCCCCC"),
+        ]);
+        // Every leaf's own natural width reserves room for
+        // `TextDisplay`'s wrap-continuation marker on top of its label,
+        // so the row's natural total is more than 30 cells — collapsing
+        // only `b` (to its 1-cell floor) is what makes it fit.
+        let rect = Rect::new(0.0, 0.0, 30.0, 1.0);
+        let driver = TuiDriver::new(ContainerApp { root, rect }, 30, 1);
+
+        let a = driver
+            .find("AAAAAAAAAA")
+            .unwrap_or_else(|| panic!("A painted in full:\n{}", driver.screen()));
+        let c = driver.find("CCCCCCCCCC").unwrap_or_else(|| {
+            panic!(
+                "C painted in full (b must collapse for it to fit):\n{}",
+                driver.screen()
+            )
+        });
+        assert!(
+            a.0 < c.0,
+            "a must still paint left of c:\n{}",
+            driver.screen()
+        );
+        assert!(
+            driver.find("BBBBBBBBBB").is_none(),
+            "b must no longer paint its full label once collapsed:\n{}",
+            driver.screen()
+        );
+    }
+
+    fn overflow_menu_row() -> Container {
+        fn content_leaf(id: &str, text: &str) -> Child {
+            Child::new(leaf(id, text))
+                .with_size(quadraui::layout::stack::StackChild {
+                    size: quadraui::SectionSize::Content,
+                    min: None,
+                    max: None,
+                })
+                .with_floor(8.0)
+        }
+        Container::new(WidgetId::new("row"), Flow::Row)
+            .with_overflow(Overflow::Menu)
+            .with_children([
+                content_leaf("a", "AAAAAAAAAA"),
+                content_leaf("b", "BBBBBBBBBB").with_priority(Priority::LOW),
+            ])
+    }
+
+    /// An [`Overflow::Menu`] row whose leaves still don't fit once every
+    /// one has collapsed to its own floor: the lowest-priority leaf sheds
+    /// out of the row entirely — it never paints — and
+    /// `Container::menu_projection` reports it by reference for a caller
+    /// to render elsewhere.
+    #[test]
+    fn tui_overflow_menu_sheds_the_lowest_priority_leaf_out_of_the_row() {
+        // Both collapsed to their 1-cell floor is still 2 cells — doesn't
+        // fit a 1-cell-wide row, so the LOW leaf must shed instead.
+        let rect = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let driver = TuiDriver::new(
+            ContainerApp {
+                root: overflow_menu_row(),
+                rect,
+            },
+            1,
+            1,
+        );
+        assert!(
+            driver.find("B").is_none(),
+            "the shed leaf must never paint:\n{}",
+            driver.screen()
+        );
+
+        let root = overflow_menu_row();
+        let layout =
+            quadraui::Primitive::layout(&root, &quadraui::LayoutCtx::new(1.0, 1.0, false), rect);
+        let projected = root.menu_projection(&layout);
+        assert_eq!(
+            projected.first().and_then(|c| c.widget.id()),
+            Some(&WidgetId::new("b")),
+            "menu_projection must report the shed leaf by reference"
         );
     }
 
