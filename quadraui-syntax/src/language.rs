@@ -409,6 +409,74 @@ impl SyntaxLanguage {
         }
     }
 
+    /// Tree-sitter node kinds [`Syntax::indent_depths`] treats as one
+    /// indent level: a container that opens on one line and, for
+    /// anything nested inside it, closes on a later one — a brace/bracket
+    /// block, a JSON object/array, an HTML element's open-to-close-tag
+    /// span. A language with no entry here (including one whose
+    /// indentation isn't container-nested at all, like Python/YAML —
+    /// see [`Self::preserves_indent_depth`]) always falls back to
+    /// [`Syntax::indent_depths`]'s own bracket heuristic.
+    ///
+    /// Deliberately its own table rather than reusing
+    /// [`Self::fold_node_kinds`]: the two overlap (both name "one level
+    /// of nesting") but don't coincide — HTML's `element` nests deeply
+    /// enough to be worth indenting through without yet having a fold
+    /// button of its own, and `block_comment`
+    /// ([`Self::fold_node_kinds`]'s own entry for Rust) is content to
+    /// leave untouched, never a level to indent *into*.
+    pub(crate) fn indent_node_kinds(&self) -> &'static [&'static str] {
+        #[allow(unreachable_patterns)]
+        match *self {
+            #[cfg(feature = "rust")]
+            Self::Rust => &[
+                "block",
+                "declaration_list",
+                "field_declaration_list",
+                "enum_variant_list",
+            ],
+            #[cfg(feature = "javascript")]
+            Self::JavaScript => &["statement_block", "object", "array", "class_body"],
+            #[cfg(feature = "typescript")]
+            Self::TypeScript => &["statement_block", "object", "array", "class_body"],
+            #[cfg(feature = "typescript")]
+            Self::TypeScriptReact => &["statement_block", "object", "array", "class_body"],
+            #[cfg(feature = "c")]
+            Self::C => &["compound_statement", "initializer_list"],
+            #[cfg(feature = "cpp")]
+            Self::Cpp => &[
+                "compound_statement",
+                "field_declaration_list",
+                "initializer_list",
+            ],
+            #[cfg(feature = "json")]
+            Self::Json => &["object", "array"],
+            #[cfg(feature = "html")]
+            Self::Html => &["element"],
+            _ => &[],
+        }
+    }
+
+    /// Whether this language's own indentation is meaningful — re-indenting
+    /// must never change how deeply a line is nested, only normalise which
+    /// characters (tabs/spaces) express that depth. Python and YAML: both
+    /// use leading whitespace itself to mark block/mapping structure, so
+    /// changing a line's indent *width* would change the program/document,
+    /// not just how it looks (`:h indent-python` has the same caveat —
+    /// vim's own `=` ships no built-in Python indenter either). A language
+    /// without delimiter-free, whitespace-carries-structure blocks returns
+    /// `false` here unconditionally; [`Self::indent_node_kinds`] (or the
+    /// bracket fallback) decides its depth instead.
+    pub(crate) fn preserves_indent_depth(&self) -> bool {
+        match *self {
+            #[cfg(feature = "python")]
+            Self::Python => true,
+            #[cfg(feature = "yaml")]
+            Self::Yaml => true,
+            _ => false,
+        }
+    }
+
     /// The built-in highlight query: captures are theme-scope names
     /// (`keyword`, `string`, `function.call`, …), never colours.
     pub fn query_source(&self) -> &'static str {

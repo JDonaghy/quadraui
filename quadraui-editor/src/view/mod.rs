@@ -172,6 +172,27 @@ impl View {
         self.keymap.name()
     }
 
+    /// This view's own current [`Keymap::indent_settings`] — the
+    /// `shiftwidth`/`tabstop`/`expandtab` a host's re-indenter (vim's
+    /// `=`, driven through [`crate::Document::reindent_lines`]) builds
+    /// its [`crate::indent::IndentSettings`] from, kept in step with
+    /// whichever keymap `:set`'s own options through, the same way
+    /// [`Self::keymap_name`] is.
+    pub fn indent_settings(&self) -> crate::keymap::VimHostContext {
+        self.keymap.indent_settings()
+    }
+
+    /// Tells this view's [`Keymap`] about an undo step a host committed on
+    /// its own, outside [`Keymap::handle_key`] — a re-indent driven by
+    /// [`crate::Document::reindent_lines`] from outside vim's own `=`
+    /// dispatch (the neutral [`Self::indent_settings`] caller's own menu
+    /// action, say), the same way [`crate::Editor::run_command_line`]
+    /// reports an ex command's edit. `target` is where `u` on that step
+    /// should land the cursor — see [`Keymap::note_host_undo_step`].
+    pub fn note_host_undo_step(&mut self, target: Pos) {
+        self.keymap.note_host_undo_step(target);
+    }
+
     /// Swaps which [`Keymap`] drives this view, keeping [`Self::selections`]
     /// exactly as it was — the vim <-> VS Code runtime switch. `keymap` is
     /// only actually installed when no [`Self::parked_keymap`] of the same

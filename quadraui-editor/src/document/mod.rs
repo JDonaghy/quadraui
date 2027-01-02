@@ -707,6 +707,64 @@ impl Document {
         false
     }
 
+    /// Re-indents `start_line..=end_line` as one undo step — the
+    /// buffer-only half of `EditorWidget`'s `=`: no cursor movement, and
+    /// nothing else about [`crate::Editor`]'s own state (that's the
+    /// app-layer caller's job, the same split [`crate::keymap::VimKeymap`]
+    /// already draws for `<`/`>`). Each line's new depth comes from the
+    /// attached [`Syntax`]'s own parse tree when one answers
+    /// ([`Syntax::indent_depths`]), from [`Syntax::preserves_indent_depth`]
+    /// keeping it unchanged for a whitespace-significant language
+    /// (Python, YAML — normalising only which characters express it), or
+    /// otherwise from [`crate::indent::reindent_lines`]'s own bracket
+    /// heuristic. Returns whether anything actually changed.
+    pub fn reindent_lines(
+        &mut self,
+        start_line: usize,
+        end_line: usize,
+        settings: &crate::indent::IndentSettings,
+    ) -> bool {
+        #[cfg(feature = "syntax")]
+        let preserve_depth = self
+            .syntax
+            .as_ref()
+            .is_some_and(Syntax::preserves_indent_depth);
+        #[cfg(not(feature = "syntax"))]
+        let preserve_depth = false;
+
+        #[cfg(feature = "syntax")]
+        let depth_plan = self
+            .syntax
+            .as_ref()
+            .and_then(|s| s.indent_depths(start_line, end_line));
+        #[cfg(not(feature = "syntax"))]
+        let depth_plan: Option<Vec<Option<usize>>> = None;
+
+        #[cfg(feature = "syntax")]
+        let opaque = if preserve_depth {
+            self.syntax
+                .as_ref()
+                .and_then(|s| s.opaque_content_lines(start_line, end_line))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "syntax"))]
+        let opaque: Option<Vec<bool>> = None;
+
+        self.begin_undo_group();
+        let changed = crate::indent::reindent_lines(
+            self,
+            start_line,
+            end_line,
+            settings,
+            depth_plan.as_deref(),
+            opaque.as_deref(),
+            preserve_depth,
+        );
+        self.end_undo_group();
+        changed
+    }
+
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             buffer: self.buffer.clone(),
@@ -2278,6 +2336,146 @@ mod tests {
                 elapsed_ms < BOUND_MS,
                 "undo on a 100k-line file took {elapsed_ms:.3}ms, over the {BOUND_MS}ms bound"
             );
+        }
+    }
+
+    /// `Document::reindent_lines` — the buffer-only half of `EditorWidget`'s
+    /// `=`. Each test reindents a badly-indented fixture once, confirms the
+    /// result, then reindents it a second time to confirm that pass is a
+    /// no-op — the "idempotent" half of the issue's own acceptance bar.
+    mod reindent {
+        use super::*;
+
+        fn settings(shiftwidth: usize) -> crate::indent::IndentSettings {
+            crate::indent::IndentSettings {
+                shiftwidth,
+                tabstop: shiftwidth,
+                expandtab: true,
+            }
+        }
+
+        #[cfg(feature = "syntax")]
+        #[test]
+        fn rust_nested_blocks() {
+            use quadraui_syntax::{Syntax, SyntaxLanguage};
+            let mut doc = Document::from_text(
+                "fn main() {\nlet x = 1;\n  if x == 1 {\nprintln!(\"{}\", x);\n}\n}\n",
+                UndoKind::Linear,
+            );
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+            let last = doc.line_count() - 1;
+            assert!(doc.reindent_lines(0, last, &settings(4)));
+            assert_eq!(
+                doc.text(),
+                "fn main() {\n    let x = 1;\n    if x == 1 {\n        println!(\"{}\", x);\n    }\n}\n"
+            );
+            assert!(!doc.reindent_lines(0, last, &settings(4)));
+        }
+
+        #[cfg(feature = "syntax")]
+        #[test]
+        fn javascript_object_literal() {
+            use quadraui_syntax::{Syntax, SyntaxLanguage};
+            let mut doc =
+                Document::from_text("const o = {\nfoo: 1,\n  bar: 2,\n};\n", UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::JavaScript));
+            let last = doc.line_count() - 1;
+            assert!(doc.reindent_lines(0, last, &settings(2)));
+            assert_eq!(doc.text(), "const o = {\n  foo: 1,\n  bar: 2,\n};\n");
+            assert!(!doc.reindent_lines(0, last, &settings(2)));
+        }
+
+        #[cfg(feature = "syntax")]
+        #[test]
+        fn c_nested_braces() {
+            use quadraui_syntax::{Syntax, SyntaxLanguage};
+            let mut doc = Document::from_text(
+                "int main() {\nif (x) {\nreturn 1;\n  }\n}\n",
+                UndoKind::Linear,
+            );
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::C));
+            let last = doc.line_count() - 1;
+            assert!(doc.reindent_lines(0, last, &settings(4)));
+            assert_eq!(
+                doc.text(),
+                "int main() {\n    if (x) {\n        return 1;\n    }\n}\n"
+            );
+            assert!(!doc.reindent_lines(0, last, &settings(4)));
+        }
+
+        #[cfg(feature = "syntax")]
+        #[test]
+        fn json_object_and_array() {
+            use quadraui_syntax::{Syntax, SyntaxLanguage};
+            let mut doc = Document::from_text(
+                "{\n\"a\": [\n1,\n  2\n  ],\n\"b\": 2\n}\n",
+                UndoKind::Linear,
+            );
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Json));
+            let last = doc.line_count() - 1;
+            assert!(doc.reindent_lines(0, last, &settings(2)));
+            assert_eq!(
+                doc.text(),
+                "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": 2\n}\n"
+            );
+            assert!(!doc.reindent_lines(0, last, &settings(2)));
+        }
+
+        #[cfg(feature = "syntax")]
+        #[test]
+        fn html_nested_elements() {
+            use quadraui_syntax::{Syntax, SyntaxLanguage};
+            let mut doc = Document::from_text("<div>\n<p>\nhi\n</p>\n</div>\n", UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Html));
+            let last = doc.line_count() - 1;
+            assert!(doc.reindent_lines(0, last, &settings(2)));
+            assert_eq!(doc.text(), "<div>\n  <p>\n    hi\n  </p>\n</div>\n");
+            assert!(!doc.reindent_lines(0, last, &settings(2)));
+        }
+
+        #[test]
+        fn plain_text_with_no_syntax_attached_uses_the_bracket_fallback() {
+            let mut doc = Document::from_text("{\nfoo\nbar\n}\n", UndoKind::Linear);
+            let last = doc.line_count() - 1;
+            assert!(doc.reindent_lines(0, last, &settings(2)));
+            assert_eq!(doc.text(), "{\n  foo\n  bar\n}\n");
+            assert!(!doc.reindent_lines(0, last, &settings(2)));
+        }
+
+        #[cfg(feature = "syntax")]
+        #[test]
+        fn python_keeps_its_own_line_depths() {
+            use quadraui_syntax::{Syntax, SyntaxLanguage};
+            let mut doc = Document::from_text("if x:\n\tpass\n", UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Python));
+            assert!(doc.reindent_lines(0, 1, &settings(4)));
+            // Still one level deep — only the character expressing it
+            // changed (a tab became 4 spaces).
+            assert_eq!(doc.text(), "if x:\n    pass\n");
+        }
+
+        #[cfg(feature = "syntax")]
+        #[test]
+        fn yaml_keeps_its_own_line_depths() {
+            use quadraui_syntax::{Syntax, SyntaxLanguage};
+            let mut doc = Document::from_text("a:\n\tb: 1\n", UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Yaml));
+            assert!(doc.reindent_lines(0, 1, &settings(2)));
+            assert_eq!(doc.text(), "a:\n  b: 1\n");
+        }
+
+        #[cfg(feature = "syntax")]
+        #[test]
+        fn reindenting_a_whole_range_is_one_undo_step() {
+            use quadraui_syntax::{Syntax, SyntaxLanguage};
+            let mut doc =
+                Document::from_text("fn f() {\nlet x = 1;\nlet y = 2;\n}\n", UndoKind::Linear);
+            doc.attach_syntax(Syntax::new_for_language(SyntaxLanguage::Rust));
+            let last = doc.line_count() - 1;
+            assert!(doc.reindent_lines(0, last, &settings(4)));
+            assert_eq!(doc.text(), "fn f() {\n    let x = 1;\n    let y = 2;\n}\n");
+            assert!(doc.undo());
+            assert_eq!(doc.text(), "fn f() {\nlet x = 1;\nlet y = 2;\n}\n");
         }
     }
 }

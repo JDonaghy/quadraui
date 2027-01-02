@@ -61,6 +61,7 @@ pub mod decorations;
 pub mod document;
 pub mod ex;
 pub mod host;
+pub mod indent;
 pub mod keymap;
 pub mod registers;
 pub mod view;
@@ -79,6 +80,7 @@ pub use ex::{
     line_matches_compiled, CompiledSearch, ExState,
 };
 pub use host::EditorHost;
+pub use indent::IndentSettings;
 pub use keymap::mapping::{MapMode, Mapping, MappingTable, Resolution, Rhs};
 pub use keymap::{Keymap, VimKeymap, VsCodeKeymap};
 pub use registers::{GlobalMarks, Registers};
