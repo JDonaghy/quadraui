@@ -286,16 +286,20 @@ impl FocusTree {
     /// *before* taking `&mut self` — `backend.focus_tree_mut()` and
     /// `backend` itself can't be borrowed at once otherwise.
     pub(crate) fn adopt_rebuilt(&mut self, rebuilt: Self) {
-        let keep_focus = self.focused.as_ref().is_some_and(|cur| {
-            rebuilt
-                .stops
-                .iter()
-                .any(|stop| stop.address == *cur || (cur.1.is_none() && stop.address.0 == cur.0))
-        });
+        let keep_focus = self.focused.as_ref().is_some_and(|cur| rebuilt.holds(cur));
         self.stops = rebuilt.stops;
         if !keep_focus {
             self.focused = None;
         }
+    }
+
+    /// Whether `address` is one of this tree's stops — or, for a
+    /// whole-widget address (`sub` is `None`), whether any stop belongs to
+    /// that widget. The test [`Self::adopt_rebuilt`] keeps focus by.
+    pub(crate) fn holds(&self, address: &FocusAddress) -> bool {
+        self.stops.iter().any(|stop| {
+            stop.address == *address || (address.1.is_none() && stop.address.0 == address.0)
+        })
     }
 
     /// Rebuild the tab order from this frame's [`FrameTree`] in place: if

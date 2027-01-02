@@ -37,10 +37,29 @@
 //!   any other close request: it emits the event that makes the app clear
 //!   the descriptor field, or clears its own state.
 //!
-//! The content widget only paints and names its sub-parts
-//! ([`crate::interactive::Interactive::sub_regions`]); its own `handle` is
-//! never called. The owner holds the behaviour, so one widget's popup
-//! logic stays in one `handle`.
+//! # Who the content belongs to
+//!
+//! [`Popup::routing`] names who receives the events that land on the
+//! popup while it is open:
+//!
+//! - [`ContentRouting::Owner`] (the default): the content widget only
+//!   paints and names its sub-parts
+//!   ([`crate::interactive::Interactive::sub_regions`]); its own `handle`
+//!   is never called. The owner holds the behaviour, so one widget's
+//!   popup logic stays in one `handle`. A `ComboBox`'s list and a menu
+//!   bar's menus work this way.
+//! - [`ContentRouting::Content`]: the content is a live widget. It roots
+//!   a subtree of its own — hit-tested, focused and routed by the
+//!   runtime like any frame-tree node, with its own focus scope while
+//!   focus is inside it — and reports its own events under its own id.
+//!   A popup its content opens belongs to the content, not the root
+//!   owner. A popup holding the controls of a collapsed group works this
+//!   way.
+//!
+//! Either way the owner still receives
+//! [`crate::interactive::RoutedEvent::PopupDismissed`]: routing changes
+//! where the content's events go while the popup is open, not who learns
+//! it closed.
 
 use std::cell::RefCell;
 
@@ -74,6 +93,23 @@ pub enum PopupSide {
     Before,
     /// Covering the anchor's top-left corner.
     Over,
+}
+
+/// Who receives the events that land on a popup while it is open — see
+/// [`Popup::routing`] and the module doc's "Who the content belongs to".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ContentRouting {
+    /// The owner receives every event as
+    /// [`crate::interactive::RoutedEvent::PopupEvent`], resolved against
+    /// the content's sub-regions; the content only paints.
+    #[default]
+    Owner,
+    /// The content receives its own events, as a live widget rooting its
+    /// own subtree and focus scope. Needs content with an id
+    /// ([`DynWidget::id`]); content without one is routed as
+    /// [`Self::Owner`].
+    Content,
 }
 
 /// Which gestures close a popup on the runtime's behalf.
@@ -165,6 +201,8 @@ pub struct Popup {
     pub z: i32,
     /// Which gestures dismiss it on the runtime's behalf.
     pub dismiss: PopupDismiss,
+    /// Who receives the events that land on it while it is open.
+    pub routing: ContentRouting,
     /// What the popup shows. Painted through
     /// [`crate::DrawsPrimitives::draw_dyn`] in the popup's resolved rect;
     /// its [`crate::interactive::Interactive::sub_regions`] name the
@@ -182,6 +220,7 @@ impl std::fmt::Debug for Popup {
             .field("side", &self.side)
             .field("z", &self.z)
             .field("dismiss", &self.dismiss)
+            .field("routing", &self.routing)
             .field("content", &self.content.id())
             .finish()
     }
@@ -189,7 +228,8 @@ impl std::fmt::Debug for Popup {
 
 impl Popup {
     /// A popup showing `content` at `size`, below `anchor`, at `z` 0,
-    /// dismissed by an outside press or Escape.
+    /// dismissed by an outside press or Escape, with its events routed
+    /// to the owner.
     pub fn new(key: PopupKey, anchor: Rect, size: Size, content: impl DynWidget) -> Self {
         Self {
             key,
@@ -198,6 +238,7 @@ impl Popup {
             side: PopupSide::default(),
             z: 0,
             dismiss: PopupDismiss::default(),
+            routing: ContentRouting::default(),
             content: Box::new(content),
         }
     }
@@ -217,6 +258,12 @@ impl Popup {
     /// This popup with its dismissal rules replaced.
     pub fn dismiss(mut self, dismiss: PopupDismiss) -> Self {
         self.dismiss = dismiss;
+        self
+    }
+
+    /// This popup with its content routing replaced.
+    pub fn routing(mut self, routing: ContentRouting) -> Self {
+        self.routing = routing;
         self
     }
 
@@ -285,6 +332,8 @@ pub struct OpenPopup {
     pub z: i32,
     /// Which gestures dismiss it — see [`Popup::dismiss`].
     pub dismiss: PopupDismiss,
+    /// Who receives its events — see [`Popup::routing`].
+    pub routing: ContentRouting,
     /// What the popup shows — see [`Popup::content`].
     pub content: Box<dyn DynWidget>,
 }
@@ -297,6 +346,7 @@ impl std::fmt::Debug for OpenPopup {
             .field("rect", &self.rect)
             .field("z", &self.z)
             .field("dismiss", &self.dismiss)
+            .field("routing", &self.routing)
             .finish_non_exhaustive()
     }
 }
@@ -312,8 +362,26 @@ impl OpenPopup {
             rect,
             z: popup.z,
             dismiss: popup.dismiss,
+            routing: popup.routing,
             content: popup.content,
         }
+    }
+
+    /// The content's id when the content receives its own events
+    /// ([`ContentRouting::Content`] with content that has an id), `None`
+    /// when the owner receives them.
+    pub fn content_target(&self) -> Option<WidgetId> {
+        match self.routing {
+            ContentRouting::Content => self.content.id().copied(),
+            ContentRouting::Owner => None,
+        }
+    }
+
+    /// Who receives the events aimed at popups this popup's content
+    /// opens: the content itself when it is live
+    /// ([`Self::content_target`]), the owner otherwise.
+    pub fn nested_owner(&self) -> WidgetId {
+        self.content_target().unwrap_or(self.owner)
     }
 }
 
@@ -384,7 +452,10 @@ pub struct PopupRouting {
 /// - A press, release, double-click or wheel over a popup reaches the
 ///   popup's owner as [`crate::interactive::RoutedEvent::PopupEvent`] and
 ///   is claimed whatever the owner answers: nothing under a popup
-///   receives an event that landed on it.
+///   receives an event that landed on it. Over a popup whose content
+///   receives its own events ([`OpenPopup::content_target`]) the event
+///   reaches the content directly, unwrapped, in popup-local
+///   coordinates.
 /// - A press outside every popup dismisses, topmost first, each popup
 ///   that allows it ([`PopupDismiss::outside_click`]) and whose owner the
 ///   press also missed (`on_owner`) — the owner's own press handling
@@ -426,13 +497,16 @@ pub fn route_popup_event<B: crate::Backend + ?Sized>(
                 .into_iter()
                 .find(|(r, _)| r.contains(local))
                 .map(|(_, sub)| sub);
-            (
-                popup.owner,
-                RoutedEvent::PopupEvent {
-                    popup: popup.key,
-                    event: Box::new(make(sub, local)),
-                },
-            )
+            match popup.content_target() {
+                Some(content) => (content, make(sub, local)),
+                None => (
+                    popup.owner,
+                    RoutedEvent::PopupEvent {
+                        popup: popup.key,
+                        event: Box::new(make(sub, local)),
+                    },
+                ),
+            }
         })
     };
     let pointer = |kind: PointerKind, mods: Modifiers| {
@@ -590,7 +664,9 @@ const MAX_POPUP_DEPTH: usize = 8;
 /// A popup opened by a popup's content (a submenu) belongs to the root
 /// popup's owner: the owner built that content, so it receives the
 /// nested popup's events and dismissals under the key the content chose,
-/// and picks content keys that do not collide with its own. A nested
+/// and picks content keys that do not collide with its own. Content that
+/// receives its own events ([`ContentRouting::Content`]) owns the popups
+/// it opens instead ([`OpenPopup::nested_owner`]). A nested
 /// popup is placed against its parent's rect and never stacks below its
 /// parent: its z is raised to the parent's when lower.
 pub(crate) fn with_nested_popups<B: crate::Backend + ?Sized>(
@@ -611,7 +687,8 @@ pub(crate) fn with_nested_popups<B: crate::Backend + ?Sized>(
                 content.popups(state, layout.as_ref())
             });
             for popup in popups {
-                let mut open = OpenPopup::resolve(parent.owner, parent.rect, popup, viewport);
+                let mut open =
+                    OpenPopup::resolve(parent.nested_owner(), parent.rect, popup, viewport);
                 open.z = open.z.max(parent.z);
                 next.push(open);
             }
@@ -786,6 +863,71 @@ mod tests {
             ["d", "b", "a", "c"].map(WidgetId::new).to_vec(),
             "lowest z first, ties in arrival order"
         );
+    }
+
+    /// [`Blank`] with an id, so it can receive its own events.
+    #[derive(Debug)]
+    struct Named(WidgetId);
+
+    impl crate::a11y::A11yPrimitive for Named {
+        fn a11y_info(&self) -> crate::a11y::A11yInfo {
+            crate::a11y::A11yInfo::default()
+        }
+    }
+
+    impl Primitive for Named {
+        type Layout = Rect;
+        type Event = ();
+
+        fn id(&self) -> Option<&WidgetId> {
+            Some(&self.0)
+        }
+
+        fn layout(&self, _ctx: &LayoutCtx, rect: Rect) -> Rect {
+            rect
+        }
+
+        fn paint(
+            &self,
+            _layout: &Rect,
+            _surface: &mut dyn crate::paint_surface::PaintSurface,
+            _env: &crate::PaintEnv,
+        ) {
+        }
+    }
+
+    crate::non_interactive!(Named);
+
+    fn open_with(content: impl DynWidget, routing: ContentRouting) -> OpenPopup {
+        OpenPopup::resolve(
+            WidgetId::new("owner"),
+            Rect::new(0.0, 0.0, 10.0, 1.0),
+            Popup::new(PopupKey(0), Rect::default(), Size::new(1.0, 1.0), content).routing(routing),
+            VIEWPORT,
+        )
+    }
+
+    #[test]
+    fn owner_routing_is_the_default_and_keeps_events_with_the_owner() {
+        let open = open("owner", 0, 0);
+        assert_eq!(open.routing, ContentRouting::Owner);
+        let named = open_with(Named(WidgetId::new("content")), ContentRouting::Owner);
+        assert_eq!(named.content_target(), None);
+        assert_eq!(named.nested_owner(), WidgetId::new("owner"));
+    }
+
+    #[test]
+    fn content_routing_sends_events_and_nested_popups_to_the_content() {
+        let live = open_with(Named(WidgetId::new("content")), ContentRouting::Content);
+        assert_eq!(live.content_target(), Some(WidgetId::new("content")));
+        assert_eq!(live.nested_owner(), WidgetId::new("content"));
+    }
+
+    #[test]
+    fn content_routing_without_a_content_id_falls_back_to_the_owner() {
+        let anonymous = open_with(Blank, ContentRouting::Content);
+        assert_eq!(anonymous.content_target(), None);
+        assert_eq!(anonymous.nested_owner(), WidgetId::new("owner"));
     }
 
     #[test]
