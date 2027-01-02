@@ -77,6 +77,7 @@ import type {
   StyleValue,
   TabBarSegment as TabBarSegmentDescriptor,
   TabChrome as TabChromeDescriptor,
+  TabItem as TabItemDescriptor,
   TerminalCell as TerminalCellDescriptor,
   TerminalScrollbar as TerminalScrollbarDescriptor,
   TextDisplayLine as TextDisplayLineDescriptor,
@@ -838,6 +839,94 @@ export function Tabs(tabs: TabSpec[], options: TabsOptions = {}): Node {
   });
   const children = { tabs: tabs.map((spec) => spec.content) };
   return sized({ kind: "tabs", id, callbacks, children, build }, options);
+}
+
+export interface TabBarOptions extends LayoutOptions, DragRoleOptions {
+  id?: string;
+  activeAccent?: Color;
+  compact?: boolean;
+  /** Bar-wide switch hiding every tab's close button (the wire's `show_tab_close`). */
+  showTabClose?: boolean;
+  /** Index of the first visible tab when the strip overflows. */
+  scrollOffset?: number;
+  rightSegments?: TabBarSegmentDescriptor[];
+  /** Fires on `TabBarEvent::TabActivated` (a click). */
+  onActivate?: (index: number) => void;
+  /** Fires on `TabBarEvent::TabClosed` -- this leaf's own close button, only painted when `showTabClose` and the tab's own `isClosable` both hold. This node never removes the tab itself; the caller still owns `tabs`. */
+  onClose?: (index: number) => void;
+  /**
+   * Fires once a press-drag-release gesture moves one tab within this bar
+   * (`TabBarEvent::TabReordered`) -- the strip already reflects the drag by
+   * the time this fires, so the caller reorders its own `tabs` list to keep
+   * the next render in sync.
+   */
+  onReorder?: (fromIndex: number, toIndex: number) => void;
+  /** Fires on `TabBarEvent::ButtonClicked` -- a click on a `rightSegments` entry, with that segment's own `id`. Never activates or closes a tab. */
+  onButtonClick?: (id: WidgetId) => void;
+  /** Fires on a right-click on a tab's body (`TabBarEvent::ContextMenuRequested`), with that tab's index and the click's position. */
+  onContextMenu?: (index: number, position: Point) => void;
+  /** Fires on a middle-click on a tab's body (`TabBarEvent::TabMiddleClicked`), the conventional "close this tab" gesture. */
+  onMiddleClick?: (index: number) => void;
+}
+
+/**
+ * A standalone `tab_bar` leaf: just the strip, with no per-tab `content`
+ * subtree of its own -- unlike {@link Tabs}, which pairs the same strip
+ * with each tab's own content panel. `tabs` is a plain array of raw
+ * {@link TabItemDescriptor} objects (`{label, is_active, is_closable,
+ * is_dirty, is_preview}`), per this module's own policy of not
+ * re-validating a wire-typed shape your type checker already knows.
+ *
+ * {@link TabBarOptions.onActivate}/{@link TabBarOptions.onClose}/
+ * {@link TabBarOptions.onReorder}/{@link TabBarOptions.onButtonClick}/
+ * {@link TabBarOptions.onContextMenu}/{@link TabBarOptions.onMiddleClick}
+ * answer the same `TabBarEvent` shapes {@link Tabs}' own strip does --
+ * both wire kinds share one `UiEvent::TabBar` shape. {@link
+ * DragRoleOptions.draggable}/{@link DragRoleOptions.dropTarget} and their
+ * `onDragStart`/`onDragOver`/`onDrop` are the generic drag-gesture surface
+ * {@link TableOptions} documents -- distinct from `onReorder`'s own
+ * within-bar `TabReordered`: this is the gesture a `tab_bar` marked both
+ * `draggable` and `dropTarget` fires for the same press, e.g. to drag a
+ * tab out into another bar entirely.
+ */
+export function TabBar(tabs: TabItemDescriptor[], options: TabBarOptions = {}): Node {
+  const {
+    id = null,
+    activeAccent,
+    compact,
+    showTabClose,
+    scrollOffset,
+    rightSegments,
+    onActivate,
+    onClose,
+    onReorder,
+    onButtonClick,
+    onContextMenu,
+    onMiddleClick,
+  } = options;
+
+  function build(nodeId: string, _children: Record<string, unknown>): Record<string, unknown> {
+    const payload: Record<string, unknown> = { id: nodeId, tabs };
+    if (activeAccent !== undefined) payload.active_accent = activeAccent;
+    if (compact !== undefined) payload.compact = compact;
+    if (showTabClose !== undefined) payload.show_tab_close = showTabClose;
+    if (scrollOffset !== undefined) payload.scroll_offset = scrollOffset;
+    if (rightSegments !== undefined) payload.right_segments = rightSegments;
+    const wire: Record<string, unknown> = { id: nodeId, tab_bar: payload };
+    dragRoleWire(wire, options);
+    return wire;
+  }
+
+  const callbacks = callbacksFrom({
+    on_activate: onActivate as AnyCallback | undefined,
+    on_close: onClose as AnyCallback | undefined,
+    on_reorder: onReorder as AnyCallback | undefined,
+    on_button_click: onButtonClick as AnyCallback | undefined,
+    on_context_menu: onContextMenu as AnyCallback | undefined,
+    on_middle_click: onMiddleClick as AnyCallback | undefined,
+    ...dragRoleCallbacks(options),
+  });
+  return sized({ kind: "tab_bar", id, callbacks, children: {}, build }, options);
 }
 
 // --- leaves -----------------------------------------------------------------
